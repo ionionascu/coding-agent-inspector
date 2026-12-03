@@ -1,0 +1,359 @@
+// Browser test: the real binary (scratch ports and data folder) and the real page in headless
+// Chrome, driven over the DevTools protocol. Covers what only a real DOM shows: live updates over
+// the websocket with no reload, session and row order, rows that open and close on their own,
+// and the graph route.
+//
+// Needs a built binary (`cargo build`; override with INSPECTOR_BIN) and Chrome (override with
+// CHROME). Skipped when Chrome is not found.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+
+const root = path.resolve(import.meta.dirname, '../..');
+const BIN = process.env.INSPECTOR_BIN || path.join(root, 'target/debug/coding-agent-inspector');
+const CHROME = [process.env.CHROME, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(p => p && fs.existsSync(p));
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const freePort = () => new Promise(res => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+
+let server, chrome, page, ui, otlp, dataDir, chromeDir;
+
+// ------------------------------------------------------------------ OTLP
+const attr = (k, v) => typeof v === 'number' ? { key: k, value: { intValue: String(v) } } : { key: k, value: { stringValue: String(v) } };
+let seq = 0;
+function rec(session, name, ts, attrs = {}) {
+  seq++;
+  return { timeUnixNano: String(BigInt(ts) * 1_000_000n), attributes: [attr('event.name', name), attr('session.id', session),
+    attr('event.sequence', seq), attr('event.timestamp', new Date(ts).toISOString()), ...Object.entries(attrs).map(([k, v]) => attr(k, v))] };
+}
+async function post(...records) {
+  const r = await fetch(`http://127.0.0.1:${otlp}/v1/logs`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: records }] }] }) });
+  assert.equal(r.status, 200);
+}
+
+// ------------------------------------------------------------------ DevTools protocol
+async function connectPage(port) {
+  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  const ws = new WebSocket(targets.find(t => t.type === 'page').webSocketDebuggerUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+  let id = 0;
+  const pending = new Map(), errors = [];
+  ws.onmessage = m => {
+    const msg = JSON.parse(m.data);
+    if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+    if (msg.method === 'Runtime.exceptionThrown') errors.push(msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text);
+  };
+  const send = (method, params = {}) => new Promise(res => { const i = ++id; pending.set(i, res); ws.send(JSON.stringify({ id: i, method, params })); });
+  const evaluate = async expr => {
+    const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
+    if (r.result?.exceptionDetails) throw new Error(`${expr}: ${r.result.exceptionDetails.exception?.description}`);
+    return r.result.result.value;
+  };
+  return { ws, send, evaluate, errors };
+}
+
+async function waitFor(expr, what = expr, ms = 10000) {
+  const end = Date.now() + ms;
+  let last;
+  while (Date.now() < end) {
+    last = await page.evaluate(expr).catch(e => e.message);
+    if (last) return last;
+    await sleep(50);
+  }
+  assert.fail(`timed out waiting for ${what} (last value: ${JSON.stringify(last)})`);
+}
+
+// ------------------------------------------------------------------ setup
+before(async () => {
+  if (!CHROME) return;
+  assert.ok(fs.existsSync(BIN), `${BIN} not found: run \`cargo build\` first (or set INSPECTOR_BIN)`);
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cai-e2e-'));
+  chromeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cai-e2e-chrome-'));
+  [ui, otlp] = [await freePort(), await freePort()];
+  server = spawn(BIN, ['--ui-port', ui, '--otlp-port', otlp, '--data-dir', dataDir], { stdio: 'ignore' });
+  for (let i = 0; ; i++) {
+    try { if ((await fetch(`http://127.0.0.1:${ui}/api/info`)).ok) break; } catch {}
+    assert.ok(i < 200, 'server did not start');
+    await sleep(50);
+  }
+  chrome = spawn(CHROME, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    '--remote-debugging-port=0', `--user-data-dir=${chromeDir}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const devPort = await new Promise((res, rej) => {
+    let buf = '';
+    chrome.stderr.on('data', d => { buf += d; const m = /DevTools listening on ws:\/\/[^:]+:(\d+)\//.exec(buf); if (m) res(Number(m[1])); });
+    chrome.on('exit', () => rej(new Error('Chrome exited: ' + buf)));
+  });
+  page = await connectPage(devPort);
+  await page.send('Runtime.enable');
+});
+
+const stop = p => p && p.exitCode == null && p.signalCode == null
+  ? new Promise(res => { p.once('exit', res); p.kill(); }) : Promise.resolve();
+
+after(async () => {
+  page?.ws.close();
+  await Promise.all([stop(chrome), stop(server)]);
+  for (const d of [dataDir, chromeDir]) if (d) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+});
+
+// ------------------------------------------------------------------ the test
+const rows = sid => `[...document.querySelectorAll('section.session')].find(s => s.querySelector('.m')?.textContent.startsWith(${JSON.stringify(sid)}))`;
+const rowInfo = sid => `[...${rows(sid)}.querySelectorAll('.row')].map(r => r.querySelector('.badge').textContent + (r.classList.contains('open') ? ':open' : ''))`;
+const click = (sid, i) => page.evaluate(`${rows(sid)}.querySelectorAll('.row')[${i}].querySelector('.r-main').click()`);
+
+test('live list, row toggles and graph in a real browser', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now();
+  await post(rec('sess-old', 'user_prompt', now - 60000, { prompt: 'older session' }));
+  await post(
+    rec('sess-new', 'user_prompt', now - 20000, { prompt: 'newer session' }),
+    rec('sess-new', 'api_request_body', now - 19000, { request_body_id: 'rb1', model: 'claude-opus-5-5' }),
+    rec('sess-new', 'api_response_body', now - 18000, { request_body_id: 'rb1', request_id: 'rq1' }),
+    rec('sess-new', 'api_request', now - 18000, { request_id: 'rq1', model: 'claude-opus-5-5', cost_usd: 0.25, input_tokens: 10, output_tokens: 5 }),
+    rec('sess-new', 'tool_decision', now - 17000, { tool_use_id: 'tu1', request_id: 'rq1', tool_name: 'Bash', decision: 'accept', source: 'config', tool_parameters: '{"full_command":"ls"}' }),
+    rec('sess-new', 'tool_result', now - 16000, { tool_use_id: 'tu1', request_id: 'rq1', tool_name: 'Bash', success: 'true' }),
+  );
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/` });
+  await waitFor(`document.getElementById('conn')?.textContent === 'live'`, 'the websocket');
+  await waitFor(`document.querySelectorAll('section.session').length === 2`, 'two sessions');
+
+  // Sessions newest first; the newest is open; rows oldest first.
+  assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('section.session .s-title .t')].map(t => t.firstChild.textContent)`),
+    ['newer session', 'older session']);
+  assert.deepEqual(await page.evaluate(rowInfo('sess-new')), ['prompt', 'api', 'tool']);
+  assert.match(await page.evaluate(`document.getElementById('stats').textContent`), /^2 sessions · 1 API calls · \$0\.250 · 7 events$/);
+
+  // Each row opens and closes on its own, even though the tool row carries the API call's request_id.
+  await click('sess-new', 1);
+  await waitFor(`${rowInfo('sess-new')}.join() === 'prompt,api:open,tool'`, 'API row open');
+  await click('sess-new', 2);
+  await waitFor(`${rowInfo('sess-new')}.join() === 'prompt,api:open,tool:open'`, 'tool row open');
+  await click('sess-new', 1);
+  await waitFor(`${rowInfo('sess-new')}.join() === 'prompt,api,tool:open'`, 'API row closed alone');
+  // The open tool row shows its details, fetched from the server.
+  await waitFor(`!!${rows('sess-new')}.querySelector('.row.open .r-detail') && !${rows('sess-new')}.querySelector('.row.open .r-detail').textContent.includes('loading')`, 'tool details');
+
+  // Live update: no reload, new rows appear at the bottom.
+  await page.evaluate(`window.__sameDocument = true`);
+  await post(rec('sess-new', 'api_request', Date.now() - 1000, { request_id: 'rq2', model: 'claude-opus-5-5', cost_usd: 0.25 }));
+  await waitFor(`${rowInfo('sess-new')}.length === 4`, 'the live row');
+  assert.deepEqual(await page.evaluate(rowInfo('sess-new')), ['prompt', 'api', 'tool:open', 'api']);
+  assert.equal(await page.evaluate(`window.__sameDocument`), true, 'the page reloaded');
+  // An API row opened under its request_id stays open when its response body links it to a request_body_id.
+  await click('sess-new', 3);
+  await waitFor(`${rowInfo('sess-new')}[3] === 'api:open'`, 'live row open');
+  await post(rec('sess-new', 'api_response_body', Date.now() - 500, { request_body_id: 'rb2', request_id: 'rq2' }));
+  await waitFor(`${rows('sess-new')}.querySelectorAll('.row')[3]?.querySelector('.sum')?.textContent === '(no text)'`, 'the merged row');
+  assert.deepEqual(await page.evaluate(rowInfo('sess-new')), ['prompt', 'api', 'tool:open', 'api:open']);
+
+  // A new session goes to the top, live.
+  await post(rec('sess-newest', 'user_prompt', Date.now(), { prompt: 'newest session' }));
+  await waitFor(`document.querySelector('section.session .s-title .t')?.firstChild.textContent === 'newest session'`, 'the new session on top');
+
+  // The links between views (◎ Visual here, ← Sessions on the graph) use the accent colour, unlike plain buttons.
+  const navLook = sel => `(() => { const a = getComputedStyle(document.querySelector(${JSON.stringify(sel)})), b = getComputedStyle(document.getElementById('expandAll'));
+    const accent = getComputedStyle(document.body).getPropertyValue('--accent').trim();
+    const rgb = h => 'rgb(' + [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)).join(', ') + ')';
+    return { border: a.borderTopColor === rgb(accent), bg: a.backgroundColor !== b.backgroundColor, text: a.color !== b.color, bold: +a.fontWeight >= 600 }; })()`;
+  const tinted = { border: true, bg: true, text: true, bold: true };
+  assert.deepEqual(await page.evaluate(navLook('section.session .s-totals a.btn')), tinted, 'the Visual link');
+
+  // The graph route draws the session without a reload.
+  await page.evaluate(`location.hash = '#/graph/sess-new'`);
+  await waitFor(`!document.getElementById('graphView').hidden && document.querySelectorAll('#gNodes > *').length >= 4`, 'the graph');
+  assert.deepEqual(await page.evaluate(navLook('#graphView .g-bar a.btn')), tinted, 'the Sessions link');
+  assert.match(await page.evaluate(`document.getElementById('gTotals').textContent`), /2 API calls · \$0\.500/);
+  assert.equal(await page.evaluate(`window.__sameDocument`), true);
+  await page.evaluate(`location.hash = '#/'`);
+  await waitFor(`document.getElementById('graphView').hidden`, 'back to the list');
+
+  // No uncaught script errors along the way.
+  assert.deepEqual(page.errors, []);
+});
+
+test('a call whose response was never logged stops being in flight once a later call ends', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  // "continue" request bodies, as Claude Code writes them: each names the message it builds on.
+  const raw = path.join(dataDir, 'raw-bodies');
+  const body = (rb, prev) => {
+    fs.writeFileSync(path.join(raw, rb + '.request.json'), JSON.stringify({ model: 'claude-opus-5-5',
+      thread: { type: 'continue', previous_message_id: prev }, messages: [{ role: 'user', content: 'go on ' + rb }] }));
+    return { request_body_id: rb, model: 'claude-opus-5-5', query_source: 'repl_main_thread', body_ref: path.join(raw, rb + '.request.json') };
+  };
+  const now = Date.now(), sid = 'sess-lost';
+  // rb-a got no response event: the inspector was down when it came, and so was the call after it.
+  await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'lost call' }), rec(sid, 'api_request_body', now - 8000, body('rb-a', 'msg_0')));
+
+  await page.evaluate(`location.hash = '#/graph/${sid}'`);
+  const pending = `[...document.querySelectorAll('#graphView .elbl')].map(l => l.querySelector('.l1')?.textContent || '').filter(t => t.includes('in flight'))`;
+  const inFlight = `${pending}.length > 0`;
+  await waitFor(`!document.getElementById('graphView').hidden && ${inFlight}`, 'the call in flight');
+
+  await post(rec(sid, 'api_request_body', now - 3000, body('rb-c', 'msg_lost')));
+  await waitFor(`${pending}.join() === '⏳ 2 in flight'`, 'two calls in flight');
+  await post(rec(sid, 'api_response_body', now - 1000, { request_body_id: 'rb-c', request_id: 'rq-c', model: 'claude-opus-5-5', query_source: 'repl_main_thread' }));
+  await waitFor(`!${inFlight}`, 'no call in flight');
+
+  // The list shows the lost call as over, not waiting.
+  await page.evaluate(`location.hash = '#/'`);
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  await waitFor(`${rows(sid)}?.querySelectorAll('.row')[1]?.querySelector('.sum .l1')?.textContent.includes('∅ no response logged')`, 'the lost call row');
+  assert.deepEqual(page.errors, []);
+});
+
+test('a prompt suggestion with no end stops being in flight once the next prompt is sent', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now(), sid = 'sess-suggestion';
+  // Claude Code drafted the next prompt in the background, then dropped it without logging an end.
+  await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'first' }),
+    rec(sid, 'api_request', now - 7000, { request_id: 'q1', model: 'claude-opus-5-5', query_source: 'repl_main_thread', duration_ms: 1000 }),
+    rec(sid, 'api_request_body', now - 6000, { request_body_id: 'rb-s', model: 'claude-opus-5-5', query_source: 'prompt_suggestion' }));
+
+  await page.evaluate(`location.hash = '#/graph/${sid}'`);
+  const inFlight = `[...document.querySelectorAll('#graphView .elbl')].some(l => (l.querySelector('.l1')?.textContent || '').includes('in flight'))`;
+  await waitFor(`!document.getElementById('graphView').hidden && ${inFlight}`, 'the suggestion in flight');
+  await post(rec(sid, 'user_prompt', now - 1000, { prompt: 'second' }));
+  await waitFor(`!${inFlight}`, 'no call in flight');
+
+  await page.evaluate(`location.hash = '#/'`);
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  await waitFor(`[...${rows(sid)}?.querySelectorAll('.row .sum .l1') || []].some(l => l.textContent.includes('the suggestion was dropped'))`, 'the dropped suggestion row');
+  assert.deepEqual(page.errors, []);
+});
+
+test('a tool call whose result was never logged stops running once its agent sends its next request', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now(), sid = 'sess-lost-tool';
+  const ask = (rq, ts) => rec(sid, 'api_request', ts, { request_id: rq, model: 'claude-opus-5-5', query_source: 'repl_main_thread', duration_ms: 500 });
+  // The Bash call's tool_result came while the inspector was down.
+  await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'lost tool result' }), ask('q1', now - 8000),
+    rec(sid, 'tool_decision', now - 8200, { tool_use_id: 'u1', request_id: 'q1', tool_name: 'Bash', decision: 'accept', source: 'config', tool_parameters: '{"full_command":"sleep 1"}' }));
+
+  await page.evaluate(`location.hash = '#/graph/${sid}'`);
+  const running = `[...document.querySelectorAll('#graphView .elbl')].some(l => (l.querySelector('.l1')?.textContent || '').includes('running'))`;
+  await waitFor(`!document.getElementById('graphView').hidden && ${running}`, 'the tool call running');
+  // A request from another query source says nothing; the main thread's next request ends it.
+  await post(rec(sid, 'api_request', now - 4000, { request_id: 'qc', model: 'claude-haiku-5-5', query_source: 'auto_mode_classifier', duration_ms: 100 }));
+  await waitFor(`document.querySelector('#graphView').textContent.toLowerCase().includes('haiku')`, 'the classifier call drawn');
+  assert.ok(await page.evaluate(running), 'the classifier call must not end the tool call');
+  await post(ask('q2', now - 1000));
+  await waitFor(`!${running}`, 'no tool call running');
+
+  // The list shows the tool call as over, not running.
+  await page.evaluate(`location.hash = '#/'`);
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  await waitFor(`[...${rows(sid)}.querySelectorAll('.row')].some(r => r.textContent.includes('∅ no result logged'))`, 'the lost tool row');
+  assert.deepEqual(page.errors, []);
+});
+
+test('auto-arrange puts the icons on a grid, keeps arranging new icons, and stops when an icon is dragged', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const sid = 'sess-arrange', now = Date.now();
+  await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'arrange me' }),
+    rec(sid, 'api_request', now - 8000, { request_id: 'q1', model: 'claude-opus-5-5', input_tokens: 10, output_tokens: 5 }),
+    rec(sid, 'tool_result', now - 7000, { tool_use_id: 'u1', request_id: 'q1', tool_name: 'Read', success: 'true' }));
+  await page.evaluate(`location.hash = '#/graph/${sid}'`);
+  const icon = key => `document.querySelector('#gNodes > g[data-key=${JSON.stringify(key)}]')`;
+  await waitFor(`!document.getElementById('graphView').hidden && !!${icon('tool:read')}`, 'the graph');
+  const pressed = `document.getElementById('gArrange').getAttribute('aria-pressed')`;
+  assert.equal(await page.evaluate(pressed), 'false');
+  // Every icon on the arrangement's grid (250 × 210, from Claude Code's icon), once the icons have glided there.
+  const onGrid = `(() => {
+    const at = g => g.getAttribute('transform').match(/translate\\(([-\\d.e]+) ([-\\d.e]+)\\)/).slice(1).map(Number);
+    const [mx, my] = at(${icon('main')});
+    return [...document.querySelectorAll('#gNodes > g')].every(g => { const [x, y] = at(g);
+      return Math.abs((x - mx) / 250 - Math.round((x - mx) / 250)) < 1e-6 && Math.abs((y - my) / 210 - Math.round((y - my) / 210)) < 1e-6; });
+  })()`;
+  assert.equal(await page.evaluate(onGrid), false, 'the default layout is not on the grid');
+
+  await page.evaluate(`document.getElementById('gArrange').click()`);
+  assert.equal(await page.evaluate(pressed), 'true');
+  await waitFor(onGrid, 'the icons on the grid');
+  assert.equal(await page.evaluate(`localStorage.getItem('ccv.graph.arrange')`), '1');
+
+  // A new icon is arranged as it appears.
+  await post(rec(sid, 'tool_result', Date.now() - 1000, { tool_use_id: 'u2', request_id: 'q1', tool_name: 'Grep', success: 'true' }));
+  await waitFor(`!!${icon('tool:search')}`, 'the new icon');
+  await waitFor(onGrid, 'the new icon on the grid');
+
+  // The choice is kept across reloads.
+  await page.send('Page.reload');
+  await waitFor(`document.getElementById('conn')?.textContent === 'live' && !!${icon('tool:search')}`, 'the reloaded graph');
+  assert.equal(await page.evaluate(pressed), 'true');
+  await waitFor(onGrid, 'the icons on the grid after a reload');
+
+  // Dragging an icon hands the layout back to the user: auto-arrange turns off and the icon stays where it was dropped.
+  const [cx, cy] = await page.evaluate(`(() => { const r = ${icon('tool:search')}.querySelector('.body').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+  const mouse = (type, x, y) => page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
+  await mouse('mousePressed', cx, cy);
+  for (let i = 1; i <= 5; i++) await mouse('mouseMoved', cx + i * 13, cy + i * 7);
+  await mouse('mouseReleased', cx + 65, cy + 35);
+  await waitFor(`${pressed} === 'false'`, 'auto-arrange off after a drag');
+  assert.equal(await page.evaluate(onGrid), false, 'the dragged icon stays off the grid');
+  assert.equal(await page.evaluate(`localStorage.getItem('ccv.graph.arrange')`), '0');
+  await page.evaluate(`location.hash = '#/'`);
+  assert.deepEqual(page.errors, []);
+});
+
+test('the list shows the 20 most recent sessions, and Show more / Show all list the rest', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  await page.evaluate(`location.hash = '#/'`);
+  // 45 sessions, later than any event the earlier tests sent: page-01 is the oldest of them.
+  const now = Date.now() + 60000;
+  const ids = Array.from({ length: 45 }, (_, i) => `page-${String(i + 1).padStart(2, '0')}`);
+  const titles = list => list.map(s => 'paged ' + s);
+  await post(...ids.map((sid, i) => rec(sid, 'user_prompt', now + i * 100, { prompt: 'paged ' + sid })));
+  const visible = `[...document.querySelectorAll('section.session')].filter(s => !s.hidden).map(s => s.querySelector('.s-title .t')?.firstChild.textContent)`;
+  const more = `(() => { const m = document.getElementById('more'); return m.hidden ? null : [...m.children].filter(c => !c.hidden).map(c => c.textContent).join(' | '); })()`;
+  await waitFor(`${visible}[0] === 'paged page-45'`, 'the new sessions');
+  const total = await page.evaluate(`document.querySelectorAll('section.session').length`);
+  assert.ok(total > 45, `the earlier tests' sessions are listed too (${total})`);
+
+  // The 20 newest are shown, newest first; the rest wait behind Show more.
+  assert.deepEqual(await page.evaluate(visible), titles(ids.slice(25).reverse()));
+  assert.equal(await page.evaluate(more), `Showing 20 of ${total} sessions | Show 20 more | Show all ${total}`);
+  assert.match(await page.evaluate(`document.getElementById('stats').textContent`), new RegExp(`^${total} sessions · `));
+  // The bar sits below the last shown session.
+  assert.equal(await page.evaluate(`[...document.querySelectorAll('section.session')].filter(s => !s.hidden).at(-1).getBoundingClientRect().bottom
+    <= document.getElementById('more').getBoundingClientRect().top`), true);
+
+  // A new session arrives live: it goes on top and the oldest shown one leaves the page.
+  await post(rec('page-46', 'user_prompt', now + 9000, { prompt: 'paged page-46' }));
+  await waitFor(`${visible}[0] === 'paged page-46'`, 'the live session on top');
+  assert.deepEqual(await page.evaluate(visible), titles([...ids, 'page-46'].slice(26).reverse()));
+
+  // Show more adds 20; once 20 or fewer are left, it names how many and Show all goes away.
+  await page.evaluate(`document.getElementById('moreNext').click()`);
+  await waitFor(`${visible}.length === 40`, 'the next 20 sessions');
+  assert.deepEqual(await page.evaluate(visible), titles([...ids, 'page-46'].slice(6).reverse()));
+  assert.equal(await page.evaluate(more), `Showing 40 of ${total + 1} sessions | Show ${total + 1 - 40} more`);
+  await page.evaluate(`document.getElementById('moreNext').click()`);
+  await waitFor(`${visible}.length === ${total + 1}`, 'every session');
+  assert.equal(await page.evaluate(more), null, 'nothing more to show');
+
+  // After a reload the list starts at 20 again; Show all lists every session at once.
+  await page.send('Page.reload');
+  await waitFor(`document.getElementById('conn')?.textContent === 'live' && ${visible}.length === 20`, 'the reloaded list');
+  await page.evaluate(`document.getElementById('moreAll').click()`);
+  await waitFor(`${visible}.length === ${total + 1}`, 'every session');
+  assert.equal(await page.evaluate(more), null);
+
+  // The filter searches every session, and the limit counts only the sessions that match.
+  await page.send('Page.reload');
+  await waitFor(`document.getElementById('conn')?.textContent === 'live' && ${visible}.length === 20`, 'the reloaded list');
+  const filter = q => page.evaluate(`(() => { const q = document.getElementById('q'); q.value = ${JSON.stringify(q)}; q.dispatchEvent(new Event('input')); })()`);
+  await filter('paged page-0');
+  await waitFor(`${visible}.join() === ${JSON.stringify(titles(ids.slice(0, 9).reverse()).join())}`, 'the old matching sessions');
+  assert.equal(await page.evaluate(more), null);
+  await filter('paged page');
+  await waitFor(`${visible}.length === 20 && ${visible}[0] === 'paged page-46'`, 'the first 20 matches');
+  assert.equal(await page.evaluate(more), 'Showing 20 of 46 sessions | Show 20 more | Show all 46');
+  await filter('');
+  await waitFor(`${visible}.length === 20`, 'the first page again');
+  assert.deepEqual(page.errors, []);
+});

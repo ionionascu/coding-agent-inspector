@@ -1,0 +1,1109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Coding Agent Inspector</title>
+<style>
+:root {
+  --bg: #0f1115; --panel: #161a21; --panel2: #1c212a; --border: #2a313c; --text: #e3e7ee;
+  --muted: #8b95a5; --accent: #d97757; --accent-text: #f0a080; --blue: #5b9cf5; --green: #4cc38a; --red: #ef5b5b;
+  --yellow: #e5b454; --purple: #a98bf0; --cyan: #4fc1d1; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: light) {
+  :root { --bg: #f5f6f8; --panel: #fff; --panel2: #f0f2f5; --border: #dde1e7; --text: #1d232c; --muted: #66707f; --accent-text: #a8482a; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+header { position: sticky; top: 0; z-index: 10; display: flex; gap: 10px; align-items: center; padding: 10px 16px;
+  background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+header h1 { font-size: 15px; margin: 0 8px 0 0; }
+.byline { color: var(--muted); font-size: 11px; }
+.byline a { color: inherit; }
+.conn { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: var(--panel2); color: var(--muted); }
+.conn::before { content: "●"; margin-right: 5px; }
+.conn.on::before { color: var(--green); } .conn.off::before { color: var(--red); }
+#stats { color: var(--muted); font-size: 12px; }
+.spacer { flex: 1; }
+input[type=search] { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px; width: 260px; }
+button { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px; }
+button:hover { border-color: var(--muted); }
+label.chk { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 4px; cursor: pointer; }
+main { padding: 12px 16px 60px; }
+#setup { margin: 12px 16px 0; padding: 12px 16px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
+#setup h2 { font-size: 14px; margin: 0 0 6px; }
+#setup p { margin: 6px 0; color: var(--muted); }
+pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break: break-word; }
+.code { background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; max-height: 420px; overflow: auto; }
+
+.session { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 12px; overflow: hidden; }
+.s-head { display: flex; gap: 12px; align-items: center; padding: 9px 12px; cursor: pointer; user-select: none; }
+.s-head:hover { background: var(--panel2); }
+.caret { color: var(--muted); width: 12px; transition: transform .1s; }
+.session.open .caret { transform: rotate(90deg); }
+.s-title { flex: 1; min-width: 0; }
+.s-title .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.s-title .m { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.live { color: var(--green); font-size: 11px; margin-left: 6px; }
+.s-totals { display: flex; gap: 14px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.s-totals b { color: var(--text); font-weight: 600; }
+.s-body { border-top: 1px solid var(--border); }
+.session:not(.open) .s-body { display: none; }
+
+.grid { display: grid; grid-template-columns: 74px 84px minmax(0, 1fr) 150px 150px 70px 62px; gap: 10px; align-items: start; padding: 6px 12px; }
+.r-headrow span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 1150px) { .grid { grid-template-columns: 62px 72px minmax(0, 1fr) 105px 120px 58px 52px; gap: 8px; } .s-totals { gap: 8px; } }
+@media (max-width: 800px) { .grid { grid-template-columns: 58px 66px minmax(0, 1fr) 56px; } .grid > :nth-child(4), .grid > :nth-child(5), .grid > :nth-child(7) { display: none; } }
+.r-headrow { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; background: var(--panel2); }
+.row { border-top: 1px solid var(--border); }
+.row:first-of-type { border-top: none; }
+.r-main { cursor: pointer; }
+.r-main:hover { background: var(--panel2); }
+.row.open > .r-main { background: var(--panel2); }
+.row.flash > .r-main { animation: flash 1.6s ease-out; }
+@keyframes flash { from { background: color-mix(in srgb, var(--accent) 28%, transparent); } to { background: transparent; } }
+.time { color: var(--muted); font: 12px var(--mono); }
+.num { font: 12px var(--mono); text-align: right; white-space: nowrap; }
+.tok { font: 11.5px var(--mono); color: var(--muted); white-space: nowrap; }
+.tok b { color: var(--text); font-weight: 500; }
+.model { font: 11.5px var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge { display: inline-block; font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 4px; letter-spacing: .03em;
+  border: 1px solid currentColor; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.b-prompt { color: var(--blue); } .b-api { color: var(--accent); } .b-tool { color: var(--purple); }
+.b-error { color: var(--red); } .b-event { color: var(--muted); } .b-span { color: var(--cyan); }
+/* A refusal is filled, so it never reads as an ordinary error; a fallback to another model is yellow. */
+.b-refusal { color: #fff; background: var(--red); border-color: var(--red); } .b-fallback { color: var(--yellow); }
+.row.k-refused > .r-main { box-shadow: inset 3px 0 0 var(--red); }
+.row.k-fallback > .r-main { box-shadow: inset 3px 0 0 var(--yellow); }
+.s-totals .refused b, .s-totals .refused { color: var(--red); } .s-totals .fellback b, .s-totals .fellback { color: var(--yellow); }
+.callout { border: 1px solid var(--border); border-left: 4px solid var(--red); border-radius: 6px; padding: 8px 10px; margin: 4px 0 12px; background: var(--panel); }
+.callout.fallback { border-left-color: var(--yellow); }
+.callout .ct { font-weight: 600; margin-bottom: 4px; }
+.callout.refused .ct { color: var(--red); } .callout.fallback .ct { color: var(--yellow); }
+.block.fallback { border-left: 3px solid var(--yellow); padding-left: 8px; }
+.sum { min-width: 0; }
+.sum .l1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sum .l2 { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pill { display: inline-block; font-size: 10.5px; padding: 0 5px; border-radius: 3px; background: var(--panel2); border: 1px solid var(--border); color: var(--muted); margin-right: 5px; }
+.ok { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--yellow); }
+.toolname { font-family: var(--mono); color: var(--purple); }
+
+.r-detail { padding: 6px 12px 14px 12px; border-top: 1px dashed var(--border); background: var(--bg); }
+.tabs { display: flex; gap: 2px; margin: 4px 0 10px; border-bottom: 1px solid var(--border); }
+.tab { padding: 5px 12px; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tab.active { color: var(--text); border-bottom-color: var(--accent); }
+.kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 14px; font-size: 12px; margin-bottom: 10px; }
+.kv .k { color: var(--muted); font-family: var(--mono); }
+.kv .v { font-family: var(--mono); word-break: break-word; white-space: pre-wrap; }
+.kv .v pre { max-height: 300px; overflow: auto; }
+h4 { margin: 12px 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+details.msg, details.blk { border: 1px solid var(--border); border-radius: 6px; margin: 6px 0; background: var(--panel); }
+details.msg > summary, details.blk > summary { cursor: pointer; padding: 5px 9px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+details.msg > summary b { color: var(--text); }
+details.msg[open] > summary { border-bottom: 1px solid var(--border); }
+.msg-body { padding: 8px 9px; }
+.block { margin: 6px 0; }
+.block .bh { font-size: 11px; color: var(--muted); margin-bottom: 3px; font-family: var(--mono); }
+.block.text pre { max-height: 500px; overflow: auto; }
+.block.tool_use { border-left: 3px solid var(--purple); padding-left: 8px; }
+.block.tool_result { border-left: 3px solid var(--cyan); padding-left: 8px; }
+.block.tool_result.err { border-left-color: var(--red); }
+.block.thinking { border-left: 3px solid var(--yellow); padding-left: 8px; color: var(--muted); }
+.role-user > summary b { color: var(--blue) !important; } .role-assistant > summary b { color: var(--accent) !important; }
+.evhead { font-size: 12px; margin: 10px 0 4px; }
+.muted { color: var(--muted); }
+.empty { text-align: center; color: var(--muted); padding: 50px 0; }
+#more { display: flex; gap: 10px; align-items: center; justify-content: center; color: var(--muted); font-size: 12px; margin: -48px 16px 60px; }
+#more[hidden] { display: none; }
+.toolbar { display: flex; gap: 8px; margin-bottom: 8px; }
+/* Links that move between views (◎ Visual, ← Sessions) are tinted with the accent colour, so they stand out from the plain buttons. */
+a.btn { background: color-mix(in srgb, var(--accent) 16%, var(--panel2)); color: var(--accent-text); border: 1px solid var(--accent);
+  border-radius: 6px; padding: 3px 9px; font-size: 12px; font-weight: 600; text-decoration: none; white-space: nowrap; }
+a.btn:hover, a.btn:focus-visible { background: var(--accent); color: #14100e; }
+header h1 a { color: inherit; text-decoration: none; }
+
+/* ---------------- graph view (#/graph/<session>) */
+body.route-graph { height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+body.route-graph .list-only, body.route-graph #sessions, body.route-graph #empty, body.route-graph #more { display: none !important; }
+body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* leave the board most of the height */
+#graphView { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#graphView[hidden], #gPanel[hidden], #gEmpty[hidden] { display: none; }
+.g-bar { display: flex; gap: 10px; align-items: center; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--panel); }
+.g-bar > * { flex: none; }
+.g-bar select { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; width: 220px; font-size: 12px; }
+.g-bar > #gTitle { flex: 1 1 auto; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.g-bar button.on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--panel2)); font-weight: 600; }
+#gTotals { color: var(--muted); font-size: 12px; white-space: nowrap; }
+@media (max-width: 1100px) { #gTotals { display: none; } }
+#gStage { position: relative; flex: 1; min-height: 0; background:
+  radial-gradient(circle, color-mix(in srgb, var(--muted) 22%, transparent) 1px, transparent 1.2px) 0 0 / 22px 22px, var(--bg); }
+#gSvg { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; user-select: none; }
+#gSvg.panning { cursor: grabbing; }
+#gEmpty { position: absolute; inset: 40% 0 auto; }
+.g-hint { position: absolute; left: 12px; bottom: 10px; color: var(--muted); font-size: 11.5px; background: color-mix(in srgb, var(--panel) 85%, transparent);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; line-height: 1.6; pointer-events: none; }
+.g-hint i { display: inline-block; width: 18px; height: 3px; border-radius: 2px; vertical-align: middle; margin: 0 4px 0 8px; }
+.g-hint i:first-of-type { margin-left: 0; }
+#gPanel { position: absolute; top: 10px; right: 10px; bottom: 10px; width: min(420px, 45vw); overflow: auto; background: var(--panel);
+  border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 6px 24px rgba(0,0,0,.25); }
+#gPanel .ghead { position: sticky; top: 0; display: flex; align-items: center; gap: 8px; padding: 9px 12px; background: var(--panel2); border-bottom: 1px solid var(--border); }
+#gPanel .ghead b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#gPanel .gbody { padding: 10px 12px; }
+.gclose { padding: 0 8px; font-size: 16px; line-height: 20px; }
+.gtable { border-collapse: collapse; width: 100%; font-size: 12px; margin-bottom: 8px; }
+.gtable th { text-align: left; color: var(--muted); font-weight: 500; border-bottom: 1px solid var(--border); padding: 3px 6px 3px 0; }
+.gtable td { padding: 3px 6px 3px 0; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; }
+.gtable .path { word-break: break-all; }
+.gcall { padding: 4px 0; border-bottom: 1px solid var(--border); font-size: 12px; }
+.gcall .mono { font-family: var(--mono); font-size: 11.5px; overflow-wrap: anywhere; }
+
+.gn { cursor: grab; }
+.gn.dragging { cursor: grabbing; }
+.gn .halo { fill: transparent; stroke: none; }
+.gn:hover .halo, .gn.sel .halo { fill: color-mix(in srgb, var(--accent) 14%, transparent); stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 3 3; }
+.gn .body { fill: var(--panel); stroke: var(--border); stroke-width: 2; }
+.gn.k-main .body { stroke: var(--accent); stroke-width: 3; fill: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
+.gn.k-tool .body { stroke: var(--purple); fill: color-mix(in srgb, var(--purple) 8%, var(--panel)); }
+.gn.k-user .body { stroke: var(--blue); }
+.gn .spark { fill: none; stroke-linecap: round; }
+.gn .icon { fill: none; stroke: var(--text); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.gn.k-user .icon { stroke: var(--blue); }
+.gn .model-ini { font: 700 24px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; }
+.gn .lbl { fill: var(--text); font-size: 12.5px; font-weight: 600; text-anchor: middle; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; }
+.gn .sub { fill: var(--muted); font-size: 11px; text-anchor: middle; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; }
+.gn.st-done .body, .gn.st-stopped .body { opacity: .75; }
+.gn.st-failed .body { stroke: var(--red) !important; }
+.gn .spin { fill: none; stroke-width: 2; stroke-dasharray: 10 8; animation: gspin 2.4s linear infinite; }
+.gn .badge-dot.done { fill: var(--green); } .gn .badge-dot.failed { fill: var(--red); }
+.gn .badge-txt { fill: #fff; font-size: 10px; font-weight: 700; text-anchor: middle; }
+.gn.appear { animation: gappear .6s ease-out; }
+@keyframes gspin { to { stroke-dashoffset: -72; } }
+@keyframes gappear { from { opacity: 0; } to { opacity: 1; } }
+
+.edge { fill: none; stroke-linecap: round; opacity: .85; transition: opacity .15s; }
+.edge.dim, .elbl.dim { opacity: .12; }
+.e-mout { stroke: var(--accent); } .e-min { stroke: var(--green); }
+.e-tout { stroke: var(--purple); } .e-tin { stroke: var(--cyan); } .e-tin.has-fail { stroke: color-mix(in srgb, var(--cyan) 55%, var(--red)); }
+.e-tout.rej { stroke: color-mix(in srgb, var(--purple) 45%, var(--red)); }
+.e-spawn { stroke: var(--yellow); } .e-join { stroke: var(--yellow); stroke-dasharray: 2 5; }
+.e-user, .e-reply { stroke: var(--blue); }
+.e-shell { stroke: var(--muted); stroke-dasharray: 9 3 2 3; }
+.edge.live { stroke-dasharray: 7 6; animation: gdash .7s linear infinite; }
+.edge.pulse { animation: gpulse 1.6s ease-out; }
+.edge.live.pulse { animation: gdash .7s linear infinite, gpulse 1.6s ease-out; }
+@keyframes gdash { to { stroke-dashoffset: -13; } }
+@keyframes gpulse { 0% { opacity: 1; filter: drop-shadow(0 0 5px currentColor); stroke-width: 7; } 100% { opacity: .85; } }
+.mk-mout { fill: var(--accent); } .mk-min { fill: var(--green); } .mk-tout { fill: var(--purple); } .mk-tin { fill: var(--cyan); }
+.mk-spawn, .mk-join { fill: var(--yellow); } .mk-user, .mk-reply { fill: var(--blue); } .mk-shell { fill: var(--muted); }
+.elbl { font: 11px var(--mono); text-anchor: middle; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; pointer-events: visiblePainted; }
+.elbl .l1 { fill: var(--text); font-weight: 600; }
+.elbl .l2 { fill: var(--muted); font-size: 10px; }
+.elbl .l2.bad { fill: var(--red); }
+.elbl.l-mout .l1 { fill: var(--accent); } .elbl.l-min .l1 { fill: var(--green); }
+.elbl.l-tout .l1 { fill: var(--purple); } .elbl.l-tin .l1 { fill: var(--cyan); }
+.elbl.l-spawn .l1, .elbl.l-join .l1 { fill: var(--yellow); } .elbl.l-user .l1, .elbl.l-reply .l1 { fill: var(--blue); }
+.elbl.l-shell .l1 { fill: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1><a href="#/" title="All sessions">Coding Agent Inspector</a></h1>
+    <div class="byline">Alpha preview · By <a href="https://www.linkedin.com/in/ionionascu/" target="_blank" rel="noreferrer">Ion Ionascu</a></div>
+  </div>
+  <span id="conn" class="conn off">connecting…</span>
+  <span id="stats"></span>
+  <span class="spacer"></span>
+  <input id="q" class="list-only" type="search" placeholder="Filter (text, tool, model, session id)…">
+  <label class="chk list-only" title="Show trace spans that are not attached to an API call or tool row"><input type="checkbox" id="showSpans"> spans</label>
+  <label class="chk list-only" title="Also show low-level events (plugin/MCP/hook/settings)"><input type="checkbox" id="showAll"> minor events</label>
+  <button id="expandAll" class="list-only">Expand all</button>
+  <button id="collapseAll" class="list-only">Collapse all</button>
+  <button id="setupBtn">Setup</button>
+</header>
+<div id="setup" hidden></div>
+<main id="sessions"></main>
+<div id="more" hidden><span id="moreText"></span><button id="moreNext"></button><button id="moreAll"></button></div>
+<div id="empty" class="empty" hidden>No data yet. Start Claude Code with the environment variables from <b>Setup</b>.</div>
+<section id="graphView" hidden>
+  <div class="g-bar">
+    <a class="btn" href="#/" title="Back to the list of sessions">← Sessions</a>
+    <select id="gSession" title="Switch session"></select>
+    <span id="gTitle"></span><span id="gLive" class="live"></span>
+    <span id="gTotals"></span>
+    <button id="gZoomOut" title="Zoom out">−</button><button id="gZoomIn" title="Zoom in">+</button>
+    <button id="gFit" title="Fit everything in view">Fit</button>
+    <button id="gArrange" aria-pressed="false" title="Auto-arrange: place the icons so that arrows cross as little as possible and run around icons, and keep doing it as new icons appear (dragging an icon turns it off)">Auto-arrange</button>
+    <button id="gReset" title="Forget the positions you dragged icons to">Reset layout</button>
+  </div>
+  <div id="gStage">
+    <svg id="gSvg" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="mk-mout" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-mout" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="mk-min" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-min" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="mk-tout" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-tout" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="mk-tin" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-tin" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="mk-spawn" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-spawn" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="mk-join" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-join" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="mk-user" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-user" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="mk-reply" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-reply" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="mk-shell" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-shell" d="M0 0L10 5L0 10z"/></marker>
+      </defs>
+      <g id="gViewport"><g id="gEdges"></g><g id="gNodes"></g><g id="gLabels"></g></g>
+    </svg>
+    <div id="gEmpty" class="empty" hidden></div>
+    <div class="g-hint">
+      <i style="background:var(--accent)"></i>tokens sent to a model <i style="background:var(--green)"></i>tokens received
+      <i style="background:var(--purple)"></i>tool calls <i style="background:var(--cyan)"></i>tool results
+      <i style="background:var(--yellow)"></i>subagent start / result
+      <i style="background:var(--muted)"></i>files a terminal command names to read / write / search (inferred from its text)<br>
+      Drag icons to move them · drag the background to pan · scroll to zoom · click an icon for details · dashed moving lines are in flight
+    </div>
+    <div id="gPanel" hidden></div>
+  </div>
+</section>
+
+<script src="/graph.js"></script>
+<script>
+'use strict';
+// ------------------------------------------------------------------ state
+const S = {
+  events: new Map(),          // id -> lite event
+  sessions: new Map(),        // sid -> session model
+  openSessions: new Map(),    // sid -> bool (explicit user choice)
+  openRows: new Set(),        // row alias keys that are open
+  tabs: new Map(),            // row key -> active tab
+  full: new Map(),            // id -> full event (promise or value)
+  q: '', showSpans: false, showAll: false, live: false,
+  limit: 20,                  // the list shows at most this many sessions (newest first); "Show more" raises it
+};
+const PAGE_SIZE = 20;
+const sessEls = new Map();    // sid -> {el, head, body}
+const rowEls = new Map();     // sid|key -> {el, sig}
+
+// ------------------------------------------------------------------ helpers
+function el(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  if (props) for (const [k, v] of Object.entries(props)) {
+    if (v == null || v === false) continue;
+    if (k === 'class') e.className = v;
+    else if (k === 'text') e.textContent = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const k of kids.flat(Infinity)) {
+    if (k == null || k === false) continue;
+    e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  }
+  return e;
+}
+const num = v => (v == null || v === '' || isNaN(Number(v))) ? null : Number(v);
+const pad = (n, w = 2) => String(n).padStart(w, '0');
+function fmtTime(ms) { const d = new Date(ms); return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; }
+function fmtDate(ms) { return new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }); }
+function fmtTok(n) { if (n == null) return '–'; if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + 'M'; if (n >= 1e4) return (n / 1e3).toFixed(0) + 'k'; if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k'; return String(n); }
+function fmtCost(c) { if (c == null) return ''; if (c === 0) return '$0'; return c < 0.01 ? '$' + c.toFixed(4) : '$' + c.toFixed(c < 1 ? 3 : 2); }
+function fmtDur(ms) { if (ms == null) return ''; if (ms < 1000) return Math.round(ms) + 'ms'; if (ms < 60000) return (ms / 1000).toFixed(1) + 's'; return Math.floor(ms / 60000) + 'm' + pad(Math.round(ms % 60000 / 1000)) + 's'; }
+function oneLine(s, n = 220) { if (s == null) return ''; s = String(s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n) + '…' : s; }
+function tryJson(s) { if (typeof s !== 'string') return s; const t = s.trim(); if (!(t.startsWith('{') || t.startsWith('['))) return s; try { return JSON.parse(t); } catch { return s; } }
+function pretty(v) { return typeof v === 'string' ? v : JSON.stringify(v, null, 2); }
+function copy(text, btn) { navigator.clipboard.writeText(text).then(() => { const o = btn.textContent; btn.textContent = 'Copied'; setTimeout(() => btn.textContent = o, 1000); }); }
+function stripReminders(s) { return String(s).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim(); }
+
+const STD_KEYS = new Set(['session.id', 'event.name', 'event.timestamp', 'event.sequence', 'prompt.id', 'terminal.type', 'organization.id',
+  'user.id', 'user.email', 'user.account_uuid', 'user.account_id', 'app.version', 'app.entrypoint', 'otel.scope', 'otel.severity',
+  'workspace.host_paths', 'ccr.session.id', 'span.type']);
+const isStd = k => STD_KEYS.has(k) || k.startsWith('vcs.') || k.startsWith('user.') || k.startsWith('anthropic.');
+
+// ------------------------------------------------------------------ model
+function addEvents(list) {
+  for (const e of list) {
+    if (S.events.has(e.id)) continue;
+    S.events.set(e.id, e);
+    let s = S.sessions.get(e.session_id);
+    if (!s) { s = { id: e.session_id, events: [], dirty: true }; S.sessions.set(e.session_id, s); }
+    s.events.push(e); s.dirty = true;
+  }
+  scheduleRender();
+}
+
+function evKey(e) { return [e.ts_ms, e.seq ?? 0, e.id]; }
+function cmpEv(a, b) { const x = evKey(a), y = evKey(b); return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; }
+
+const API_EVENTS = new Set(['api_request_body', 'api_response_body', 'api_request', 'assistant_response', 'api_error', 'api_refusal', 'api_retries_exhausted']);
+const TOOL_EVENTS = new Set(['tool_decision', 'tool_result']);
+
+function buildSession(s) {
+  s.events.sort(cmpEv);
+  const rq2rb = new Map();
+  const logged = new Set();   // request ids of model calls recorded by a log event
+  for (const e of s.events) {
+    if (e.name === 'api_response_body' && e.attrs.request_id && e.attrs.request_body_id) rq2rb.set(e.attrs.request_id, e.attrs.request_body_id);
+    if (e.kind === 'log' && (e.name === 'api_request' || e.name === 'api_error')) for (const k of ['request_id', 'client_request_id']) if (e.attrs[k]) logged.add(e.attrs[k]);
+  }
+  const rows = [], byKey = new Map();
+  for (const e of s.events) {
+    const a = e.attrs || {};
+    let key = null, type = null;
+    const isSpan = e.kind === 'span';
+    if ((!isSpan && API_EVENTS.has(e.name)) || (isSpan && e.name === 'claude_code.llm_request' && a.request_id)) {
+      const rb = a.request_body_id || rq2rb.get(a.request_id);
+      key = rb ? 'api:rb:' + rb : (a.request_id ? 'api:rq:' + a.request_id : null);
+      type = 'api';
+    } else if ((!isSpan && TOOL_EVENTS.has(e.name)) || (isSpan && a.tool_use_id && e.name.startsWith('claude_code.tool'))) {
+      key = a.tool_use_id ? 'tool:' + a.tool_use_id : null; type = 'tool';
+    } else if (!isSpan && e.name === 'user_prompt') type = 'prompt';
+    else type = isSpan ? 'span' : 'event';
+    // A span that belongs to an API or tool call makes that row even when no log event records the call.
+    const keyed = key != null;
+    if (!key) key = 'ev:' + e.id;
+    let row = byKey.get(key);
+    if (!row) { row = { key, type: isSpan && !keyed ? 'span' : type, events: [], ts: e.ts_ms, aliases: new Set([key]) }; byKey.set(key, row); rows.push(row); }
+    if (!isSpan) row.type = type;             // a log event decides the row type
+    row.events.push(e);
+    // Aliases keep an API row open when its key moves from api:rq to api:rb (the response
+    // body links the two). Only API events add them: tool events also carry request_id (of
+    // the response that asked for the tool), and must not share the parent call's open state.
+    if (type === 'api') {
+      if (a.request_id) row.aliases.add('api:rq:' + a.request_id);
+      if (a.request_body_id) row.aliases.add('api:rb:' + a.request_body_id);
+    }
+  }
+  rows.sort((x, y) => x.ts - y.ts);
+  // A model call whose end was never logged, but that its agent has moved past, is not waiting.
+  const calls = [];
+  for (const r of rows) {
+    const req = r.type === 'api' && r.events.find(e => e.name === 'api_request_body' && e.kind === 'log');
+    if (!req) continue;
+    // Any other event of the call ends it, except a refusal the API retried on another model.
+    const ended = r.events.some(e => e.name !== 'api_request_body' && !(e.name === 'api_refusal' && truthy(e.attrs.server_fallback_hop)));
+    calls.push({ id: r.key, ts: req.ts_ms, who: Graph.canonAgent(req.attrs.agent_id) || '', qsrc: req.attrs.query_source, pos: Graph.convPos(req.summary), ended });
+  }
+  const gone = Graph.supersededCalls(calls);
+  // A prompt suggestion with no end is dropped once the user sends a prompt (log or span).
+  const promptTimes = s.events.filter(e => e.name === 'user_prompt' || (e.kind === 'span' && e.name === 'claude_code.interaction')).map(e => e.ts_ms);
+  const dropped = Graph.dismissedSuggestions(calls, promptTimes);
+  // A tool call with no result whose agent has since sent its next model request is over too.
+  const rqSrc = new Map(), rqWho = new Map(), sends = [], tools = [];
+  for (const e of s.events) {
+    const a = e.attrs || {};
+    if (a.request_id && a.query_source) rqSrc.set(a.request_id, a.query_source);
+    if (a.request_id && a.agent_id) rqWho.set(a.request_id, Graph.canonAgent(a.agent_id));
+    if (e.kind === 'log' && (e.name === 'api_request_body' || e.name === 'api_request' || e.name === 'api_error')) {
+      const ts = Graph.sentAt(e);
+      if (ts != null) sends.push({ ts, who: Graph.canonAgent(a.agent_id) || '', qsrc: a.query_source });
+    } else if (e.kind === 'span' && e.name === 'claude_code.llm_request') {
+      sends.push({ ts: e.ts_ms, who: Graph.canonAgent(a.agent_id) || '', qsrc: a.query_source });
+    }
+  }
+  for (const r of rows) {
+    const logOf = name => r.events.find(e => e.name === name && e.kind === 'log');
+    const d = r.type === 'tool' && !logOf('tool_result') && logOf('tool_decision');
+    if (!d) continue;
+    const rq = d.attrs.request_id;
+    tools.push({ id: r.key, ts: d.ts_ms, who: Graph.canonAgent(d.attrs.agent_id) || rqWho.get(rq) || '', qsrc: rqSrc.get(rq) });
+  }
+  const toolsOver = Graph.finishedTools(tools, sends);
+  let refused = 0, fellBack = 0;
+  for (const r of rows) {
+    r.superseded = gone.has(r.key) || toolsOver.has(r.key) || dropped.has(r.key);
+    r.dropped = dropped.has(r.key);
+    r.view = rowView(r);
+    if (r.view.refusal?.kind === 'refused') refused++;
+    else if (r.view.refusal?.kind === 'fallback') fellBack++;
+  }
+
+  // session stats
+  let cost = 0, tin = 0, tout = 0, tcr = 0, tcw = 0, prompts = 0, apis = 0, title = null, last = 0, first = Infinity;
+  const models = new Set(); let meta = {};
+  for (const e of s.events) {
+    first = Math.min(first, e.ts_ms); last = Math.max(last, e.end_ts_ms || e.ts_ms, e.ts_ms);
+    const a = e.attrs || {};
+    // A model call recorded only by its claude_code.llm_request span counts too (spans have no cost).
+    const spanOnly = e.kind === 'span' && e.name === 'claude_code.llm_request' && String(a.success) !== 'false'
+      && !logged.has(a.request_id) && !logged.has(a.client_request_id);
+    if ((e.name === 'api_request' && e.kind === 'log') || spanOnly) {
+      cost += num(a.cost_usd) || 0; tin += num(a.input_tokens) || 0; tout += num(a.output_tokens) || 0;
+      tcr += num(a.cache_read_tokens) || 0; tcw += num(a.cache_creation_tokens) || 0; apis++;
+      if (a.model) models.add(a.model);
+    }
+    if (e.name === 'user_prompt' && e.kind === 'log') {
+      prompts++;
+      const p = a.prompt ?? a.prompt_text;
+      if (!title && p && p !== '<REDACTED>') title = p;
+    }
+    if (!meta.version && e.resource?.['service.version']) meta.version = e.resource['service.version'];
+    if (!meta.service && e.resource?.['service.name']) meta.service = e.resource['service.name'];
+    if (!meta.terminal && a['terminal.type']) meta.terminal = a['terminal.type'];
+    if (!meta.entry && a['app.entrypoint']) meta.entry = a['app.entrypoint'];
+  }
+  Object.assign(s, { rows, cost, tin, tout, tcr, tcw, prompts, apis, title, last, first, models: [...models], meta, refused, fellBack, dirty: false });
+}
+
+function first(row, name, kind = 'log') { return row.events.find(e => e.name === name && e.kind === kind); }
+const truthy = v => v === true || String(v) === 'true';
+const baseModel = m => String(m || '').replace(/\[[^\]]*\]$/, '');   // claude-opus-5-5[1m] -> claude-opus-5-5
+
+// Whether a model call was refused, or refused and then answered by another model.
+// - Claude Code logs every refusal as api_refusal. With server_fallback_hop=true the API's
+//   server-side fallback already retried it on another model, which answered: a fallback.
+//   Otherwise the call ended in the refusal (also stop_reason "refusal" in the body or span).
+// - The response body shows a fallback by its `fallback` blocks (from -> to), by a
+//   fallback_message attempt in usage.iterations, or by a model other than the one requested.
+// - stop_details (body only) holds the category, explanation and recommended_model: the model
+//   the API suggests retrying on when its own fallback could not run.
+function refusalInfo(row, rs, qs, sa) {
+  const refs = row.events.filter(e => e.name === 'api_refusal' && e.kind === 'log');
+  const hops = refs.filter(e => truthy(e.attrs.server_fallback_hop)), finals = refs.filter(e => !truthy(e.attrs.server_fallback_hop));
+  const refused = finals.length > 0 || rs.stop_reason === 'refusal' || sa.stop_reason === 'refusal';
+  const fb = Array.isArray(rs.fallbacks) ? rs.fallbacks : [];
+  const asked = qs.model || fb[0]?.from || hops[0]?.attrs?.model;
+  const served = fb.length ? fb[fb.length - 1].to || rs.model : rs.model;
+  const switched = !!(asked && served && baseModel(asked) !== baseModel(served));
+  if (!refused && !(hops.length || fb.length || rs.fallback_served || switched)) return null;
+  const sd = rs.stop_details || {}, fa = finals[0]?.attrs || {};
+  const info = {
+    kind: refused ? 'refused' : 'fallback',
+    category: sd.category ?? fa.category ?? null, hasCategory: truthy(fa.has_category),
+    explanation: sd.explanation ?? null, hasExplanation: truthy(fa.has_explanation),
+    recommended: sd.recommended_model ?? null,
+    hops: fb.length ? fb.map(f => ({ from: f.from, to: f.to })) : hops.map(e => ({ from: e.attrs.model, to: null })),
+    asked, served,
+  };
+  // The model that refused: the final refusal event names it; else the last model the request reached.
+  info.model = (refused ? served || fa.model : asked || hops[0]?.attrs?.model) || '';
+  if (!refused && !info.hops.length) info.hops = [{ from: asked, to: served }];
+  return info;
+}
+
+function refusalLine(rf) {
+  if (rf.kind === 'refused') {
+    const bits = [`🚫 refused${rf.model ? ' by ' + rf.model : ''}`];
+    const before = rf.hops.map(h => h.from).filter(m => m && m !== rf.model);
+    if (before.length) bits[0] += ` (fallback after ${before.join(', ')} refused)`;
+    if (rf.category) bits.push(`category ${rf.category}`);
+    else if (rf.hasCategory) bits.push('has a category (set OTEL_LOG_TOOL_DETAILS=1 to log it)');
+    if (rf.explanation) bits.push('“' + oneLine(rf.explanation, 200) + '”');
+    if (rf.recommended) bits.push(`➜ suggests retrying on ${rf.recommended}`);
+    return bits.join(' · ');
+  }
+  return '↪ ' + rf.hops.map(h => `${h.from || 'the requested model'} refused → ${h.to ? 'answered by ' + h.to : 'retried on another model'}`).join(' · ');
+}
+
+function toolParamsPreview(a) {
+  const p = tryJson(a.tool_parameters), i = tryJson(a.tool_input);
+  const o = (p && typeof p === 'object') ? p : {};
+  const ii = (i && typeof i === 'object') ? i : {};
+  const pick = o.full_command || o.bash_command || ii.command || ii.file_path || o.file_path || ii.pattern || ii.url || ii.query
+    || ii.description || ii.prompt || o.skill_name || o.mcp_tool_name || ii.path || ii.notebook_path || ii.skill;
+  if (pick) return String(pick);
+  const src = Object.keys(ii).length ? ii : o;
+  const parts = Object.entries(src).filter(([, v]) => v != null && v !== '').slice(0, 3).map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`);
+  return parts.join(' ');
+}
+
+function eventSummary(e) {
+  const a = e.attrs || {};
+  const parts = [];
+  for (const [k, v] of Object.entries(a)) {
+    if (isStd(k) || v == null || v === '') continue;
+    parts.push(`${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`);
+    if (parts.length >= 8) break;
+  }
+  return parts.join('  ');
+}
+
+function rowView(row) {
+  const v = { time: row.ts, badge: row.type, cls: 'b-' + row.type, l1: '', l2: '', model: '', tokens: null, cost: null, dur: null, search: '' };
+  if (row.type === 'prompt') {
+    const a = first(row, 'user_prompt').attrs;
+    const p = a.prompt ?? a.prompt_text;
+    v.badge = 'prompt';
+    v.l1 = (p && p !== '<REDACTED>') ? oneLine(p, 400) : `(prompt hidden, ${a.prompt_length ?? '?'} chars, set OTEL_LOG_USER_PROMPTS=1)`;
+    if (a.command_name) v.l2 = `/${a.command_name}` + (a.command_source ? ` (${a.command_source})` : '');
+  } else if (row.type === 'api') {
+    const req = first(row, 'api_request_body'), resp = first(row, 'api_response_body'), ar = first(row, 'api_request');
+    const asr = first(row, 'assistant_response'), err = first(row, 'api_error') || first(row, 'api_retries_exhausted');
+    const span = first(row, 'claude_code.llm_request', 'span');
+    const rs = resp?.summary || {}, qs = req?.summary || {};
+    const a = ar?.attrs || {};
+    v.badge = 'api';
+    v.model = a.model || rs.model || qs.model || span?.attrs?.model || err?.attrs?.model || '';
+    const qsrc = a.query_source || req?.attrs?.query_source || resp?.attrs?.query_source || span?.attrs?.query_source;
+    const u = rs.usage || {}, sa = span?.attrs || {};
+    v.tokens = {
+      in: num(a.input_tokens) ?? num(u.input_tokens) ?? num(sa.input_tokens), out: num(a.output_tokens) ?? num(u.output_tokens) ?? num(sa.output_tokens),
+      cr: num(a.cache_read_tokens) ?? num(u.cache_read_input_tokens) ?? num(sa.cache_read_tokens),
+      cw: num(a.cache_creation_tokens) ?? num(u.cache_creation_input_tokens) ?? num(sa.cache_creation_tokens),
+    };
+    const stop = rs.stop_reason || sa.stop_reason;
+    v.cost = num(a.cost_usd);
+    v.dur = num(a.duration_ms) ?? num(span?.attrs?.duration_ms);
+    const tools = (rs.tool_uses || []).map(t => t.name);
+    const text = rs.text || (asr && asr.attrs.response && asr.attrs.response !== '<REDACTED>' ? asr.attrs.response : '');
+    const l1 = [];
+    const rf = refusalInfo(row, rs, qs, sa);
+    v.refusal = rf;
+    if (rf) {
+      v.cls = rf.kind === 'refused' ? 'b-refusal' : 'b-fallback';
+      v.badge = rf.kind === 'refused' ? 'refused' : 'fallback';
+      l1.push(refusalLine(rf));
+      if (rf.kind === 'refused') v.model = rf.model || v.model;
+      else if (rf.served && baseModel(rf.served) !== baseModel(v.model)) v.model = '↪ ' + rf.served;
+      v.modelTitle = rf.kind === 'fallback' ? `asked for ${rf.asked || '?'}, answered by ${rf.served || 'another model'}` : null;
+    } else if (err) { v.cls = 'b-error'; v.badge = 'api error'; l1.push(`${err.attrs.status_code ?? ''} ${err.attrs.error ?? ''}`.trim()); }
+    else if (span && !ar && String(sa.success) === 'false') { v.cls = 'b-error'; v.badge = 'api error'; l1.push(`${sa.status_code ?? ''} ${sa.error ?? ''}`.trim()); }
+    if (tools.length) l1.push('→ ' + tools.join(', '));
+    if (text) l1.push(oneLine(text, 300));
+    if (!l1.length) l1.push(resp || ar || span ? (stop ? `(${stop})` : '(no text)')
+      : row.dropped ? '∅ no response logged (the next prompt was sent, so the suggestion was dropped)'
+      : row.superseded ? '∅ no response logged (a later call has already ended)' : '⏳ waiting for response…');
+    v.l1 = l1.join('  ');
+    v.stop = stop;
+    v.qsrc = qsrc;
+    const ut = qs.last_user_text ? stripReminders(qs.last_user_text) : '';
+    const l2 = [];
+    if (qs.n_messages != null) l2.push(`${qs.n_messages} msgs`);
+    if (qs.last_user_tool_results) l2.push(`${qs.last_user_tool_results} tool result${qs.last_user_tool_results > 1 ? 's' : ''}`);
+    if (ut) l2.push('“' + oneLine(ut, 200) + '”');
+    v.l2 = l2.join(' · ');
+    v.search = tools.join(' ') + ' ' + (rs.text || '') + ' ' + (qs.last_user_text || '') + (rf ? ' refusal ' + (rf.asked || '') + ' ' + (rf.served || '') : '');
+  } else if (row.type === 'tool') {
+    const d = first(row, 'tool_decision'), r = first(row, 'tool_result');
+    const a = { ...(d?.attrs || {}), ...(r?.attrs || {}) };
+    const sp = row.events.find(e => e.kind === 'span' && e.name === 'claude_code.tool') || row.events.find(e => e.kind === 'span');
+    const ex = row.events.find(e => e.kind === 'span' && e.name === 'claude_code.tool.execution');
+    const sa = sp?.attrs || {};
+    const name = a.tool_name || sa.tool_name || 'tool';
+    v.badge = 'tool'; v.tool = name;
+    v.l1 = toolParamsPreview(a) || String(sa.full_command || sa.file_path || sa.skill_name || sa.subagent_type || '');
+    v.dur = num(a.duration_ms) ?? num(sa.duration_ms);
+    const l2 = [];
+    if (d) l2.push(`${d.attrs.decision ?? ''} (${d.attrs.source ?? d.attrs.decision_source ?? ''})`);
+    if (r) l2.push(String(r.attrs.success) === 'true' ? '✓ success' : `✗ failed${r.attrs.error ? ': ' + oneLine(r.attrs.error, 160) : ''}`);
+    else if (d?.attrs?.decision === 'reject') {}
+    else if (ex?.attrs?.success != null) l2.push(String(ex.attrs.success) === 'true' ? '✓ success' : `✗ failed${ex.attrs.error ? ': ' + oneLine(ex.attrs.error, 160) : ''}`);
+    else if (d) l2.push(row.superseded ? '∅ no result logged (its agent has already sent its next request)' : 'running…');
+    if (r?.attrs?.tool_result_size_bytes != null) l2.push(`${fmtTok(num(r.attrs.tool_result_size_bytes))}B result`);
+    v.l2 = l2.join(' · ');
+    v.failed = (r && String(r.attrs.success) !== 'true') || d?.attrs?.decision === 'reject' || (d?.attrs?.decision !== 'reject' && !r && ex != null && String(ex.attrs?.success) === 'false');
+    v.search = name;
+  } else if (row.type === 'span') {
+    const e = row.events[0];
+    v.badge = e.name.replace(/^claude_code\./, '');
+    v.l1 = eventSummary(e);
+    v.dur = e.end_ts_ms ? e.end_ts_ms - e.ts_ms : null;
+    v.model = e.attrs?.model || '';
+  } else {
+    const e = row.events[0];
+    v.badge = e.name;
+    if (/error|refusal|exhausted/.test(e.name)) v.cls = 'b-error';
+    v.l1 = eventSummary(e);
+    // A subagent served by more than one model (for example after a refusal fallback).
+    if (e.name === 'subagent_completed' && truthy(e.attrs?.model_swapped)) {
+      v.cls = 'b-fallback'; v.refusal = { kind: 'fallback' };
+      v.l1 = `↪ model switched${e.attrs.model ? ' from ' + e.attrs.model : ''}${e.attrs.final_model ? ' to ' + e.attrs.final_model : ''}  ` + v.l1;
+    }
+    v.dur = num(e.attrs?.duration_ms);
+    v.model = e.attrs?.model || '';
+    v.cost = num(e.attrs?.cost_usd);
+  }
+  v.search = (v.badge + ' ' + v.l1 + ' ' + v.l2 + ' ' + v.model + ' ' + (v.search || '')).toLowerCase();
+  return v;
+}
+
+const MINOR = new Set(['hook_registered', 'hook_execution_start', 'hook_execution_complete', 'hook_plugin_metrics', 'plugin_loaded', 'plugin_installed',
+  'managed_settings_resolved', 'retention_sweep', 'feedback_survey', 'auth', 'mcp_server_connection', 'skill_activated', 'permission_mode_changed']);
+
+function rowVisible(r) {
+  if (r.type === 'span' && !S.showSpans) return false;
+  if (!S.showAll && r.type === 'event' && MINOR.has(r.events[0].name)) return false;
+  if (S.q && !r.view.search.includes(S.q)) return false;
+  return true;
+}
+
+// ------------------------------------------------------------------ rendering
+let renderQueued = false;
+function scheduleRender() { if (!renderQueued) { renderQueued = true; requestAnimationFrame(render); } }
+
+// The list's page: which sessions (newest first) the filter matches, with the rows to draw for
+// each, and which of them are shown. Only the first S.limit matching sessions are shown.
+function listPage(list) {
+  let matching = 0;
+  const items = list.map(s => {
+    const rows = s.rows.filter(rowVisible);
+    const sidMatch = !!S.q && (s.id.toLowerCase().includes(S.q) || (s.title || '').toLowerCase().includes(S.q));
+    const match = !S.q || rows.length > 0 || sidMatch;
+    const shown = match && matching < S.limit;
+    if (match) matching++;
+    // A session found by its id or title alone shows all its rows (spans only when ticked).
+    return { s, shown, rows: S.q && !rows.length && sidMatch ? s.rows.filter(r => r.type !== 'span' || S.showSpans) : rows };
+  });
+  return { items, matching, shown: Math.min(matching, S.limit) };
+}
+
+function showMore(all) { S.limit = all ? Infinity : S.limit + PAGE_SIZE; scheduleRender(); }
+
+function isSessionOpen(sid, idx) { return S.openSessions.has(sid) ? S.openSessions.get(sid) : idx === 0; }
+
+// ------------------------------------------------------------------ routes
+// #/ is the list of sessions; #/graph/<session id> is the visual view of one session.
+// An id that is not valid percent-encoding (typed or pasted by hand) is kept as written.
+function parseRoute(hash = location.hash) {
+  const m = hash.match(/^#\/graph\/(.+)$/);
+  if (!m) return { graph: false };
+  try { return { graph: true, sid: decodeURIComponent(m[1]) }; } catch { return { graph: true, sid: m[1] }; }
+}
+let route = parseRoute();
+let listScroll = 0, restoreScroll = false;
+window.addEventListener('hashchange', () => {
+  const was = route;
+  if (!was.graph) listScroll = window.scrollY;
+  route = parseRoute();
+  if (was.graph && !route.graph) restoreScroll = true;
+  scheduleRender();
+});
+
+function render() {
+  renderQueued = false;
+  for (const s of S.sessions.values()) if (s.dirty) buildSession(s);
+  const list = [...S.sessions.values()].sort((a, b) => b.last - a.last);
+  // Setup opens by itself once while there is no data, and closes by itself when the first
+  // session arrives, unless the user opened or closed it in between.
+  if (S.loaded && !list.length && !setupAutoDone) { setupAutoDone = true; if (!setupShown) toggleSetup(true, true); }
+  if (list.length && setupAuto) toggleSetup(false);
+  document.body.classList.toggle('route-graph', route.graph);
+  document.getElementById('graphView').hidden = !route.graph;
+  if (route.graph) {
+    renderStats(list);
+    document.title = 'Visual · Coding Agent Inspector';
+    Graph.render(list, route.sid);
+    return;
+  }
+  document.title = 'Coding Agent Inspector';
+  const main = document.getElementById('sessions');
+  const pg = listPage(list);
+  let i = 0;
+  for (const { s, shown, rows } of pg.items) {
+    let se = sessEls.get(s.id);
+    if (!se) se = createSessionEl(s.id);
+    se.el.hidden = !shown;
+    const open = isSessionOpen(s.id, i);
+    se.el.classList.toggle('open', open);
+    if (shown) {
+      renderSessionHead(s, se.head);
+      if (open) renderRows(s, se.body, rows);
+    }
+    if (main.children[i] !== se.el) main.insertBefore(se.el, main.children[i] || null);
+    i++;
+  }
+  renderMore(pg);
+  renderStats(list);
+  document.getElementById('empty').hidden = list.length > 0;
+  if (restoreScroll) { restoreScroll = false; window.scrollTo(0, listScroll); }
+}
+
+function renderMore({ matching, shown }) {
+  const rest = matching - shown;
+  document.getElementById('more').hidden = rest <= 0;
+  if (rest <= 0) return;
+  document.getElementById('moreText').textContent = `Showing ${shown} of ${matching} sessions`;
+  document.getElementById('moreNext').textContent = `Show ${Math.min(rest, PAGE_SIZE)} more`;
+  const all = document.getElementById('moreAll');
+  all.hidden = rest <= PAGE_SIZE;   // Show more already shows them all
+  all.textContent = `Show all ${matching}`;
+}
+
+function renderStats(list) {
+  let tc = 0, ta = 0;
+  for (const s of list) { tc += s.cost; ta += s.apis; }
+  document.getElementById('stats').textContent = `${list.length} sessions · ${ta} API calls · ${fmtCost(tc) || '$0'} · ${S.events.size} events`;
+}
+
+function createSessionEl(sid) {
+  const head = el('div', { class: 's-head' });
+  const body = el('div', { class: 's-body' });
+  const sec = el('section', { class: 'session' }, head, body);
+  head.addEventListener('click', () => {
+    const idx = [...document.getElementById('sessions').children].indexOf(sec);
+    S.openSessions.set(sid, !isSessionOpen(sid, idx));
+    scheduleRender();
+  });
+  const se = { el: sec, head, body };
+  sessEls.set(sid, se);
+  return se;
+}
+
+function renderSessionHead(s, head) {
+  const recent = Date.now() - s.last < 120000;
+  const metaBits = [s.id, fmtDate(s.first) + ' → ' + fmtTime(s.last), s.meta.service, s.meta.version && 'v' + s.meta.version, s.meta.entry, s.meta.terminal, s.models.join(', ')].filter(Boolean);
+  head.replaceChildren(
+    el('span', { class: 'caret', text: '▶' }),
+    el('div', { class: 's-title' },
+      el('div', { class: 't' }, s.title ? oneLine(s.title, 160) : (s.id === 'unknown' ? '(no session id)' : 'Session ' + s.id.slice(0, 8)),
+        recent ? el('span', { class: 'live', text: '● active' }) : null),
+      el('div', { class: 'm', text: metaBits.join('  ·  ') })),
+    el('div', { class: 's-totals' },
+      el('span', null, el('b', { text: s.prompts }), ' prompts'),
+      el('span', null, el('b', { text: s.apis }), ' calls'),
+      el('span', { title: `input ${s.tin} · output ${s.tout} · cache read ${s.tcr} · cache write ${s.tcw}` },
+        el('b', { text: fmtTok(s.tin + s.tcr + s.tcw) }), ' in / ', el('b', { text: fmtTok(s.tout) }), ' out'),
+      el('span', null, el('b', { text: fmtCost(s.cost) || '$0' })),
+      s.refused ? el('span', { class: 'refused', title: 'Model calls that ended in a refusal (stop_reason "refusal"). Type "refused" in the filter to list them.' }, el('b', { text: s.refused }), ' refused') : null,
+      s.fellBack ? el('span', { class: 'fellback', title: 'Model calls that a model refused and another model then answered (server-side fallback). Type "fallback" in the filter to list them.' }, el('b', { text: s.fellBack }), ' fallback') : null,
+      el('a', { class: 'btn', href: '#/graph/' + encodeURIComponent(s.id), title: 'Show this session as a diagram of agents, models and tools (Cmd/Ctrl-click: new tab)',
+        onclick: ev => ev.stopPropagation() }, '◎ Visual')));
+}
+
+function renderRows(s, body, rows) {
+  if (!body.firstChild) body.append(el('div', { class: 'grid r-headrow' }, ...['time', 'type', 'summary', 'model', 'tokens in/out (cache)'].map(t => el('span', { text: t, title: t === 'tokens in/out (cache)' ? 'uncached input / output tokens (cache read / cache write)' : null })), el('span', { class: 'num', text: 'cost' }), el('span', { class: 'num', text: 'time' })));
+  const wanted = [];
+  for (const r of rows) {
+    const id = s.id + '|' + r.key;
+    const open = [...r.aliases].some(k => S.openRows.has(s.id + '|' + k));
+    const sig = r.events.map(e => e.id).join(',') + (open ? '|o' : '|c');
+    let re = rowEls.get(id);
+    if (!re || re.sig !== sig) {
+      const fresh = !re && S.live;
+      const elx = buildRowEl(s, r, open);
+      if (fresh || (re && re.sig.split('|')[0] !== sig.split('|')[0])) elx.classList.add('flash');
+      if (re) re.el.replaceWith(elx);
+      re = { el: elx, sig }; rowEls.set(id, re);
+    }
+    wanted.push(re.el);
+  }
+  // reconcile children after the header row
+  let cur = body.children[1] || null;
+  for (const w of wanted) {
+    if (cur === w) { cur = cur.nextElementSibling; continue; }
+    body.insertBefore(w, cur);
+  }
+  while (cur) { const n = cur.nextElementSibling; cur.remove(); cur = n; }
+}
+
+function tokCell(t) {
+  if (!t || (t.in == null && t.out == null)) return el('span', { class: 'tok' });
+  return el('span', { class: 'tok', title: `input ${t.in ?? '–'}, output ${t.out ?? '–'}, cache read ${t.cr ?? '–'}, cache write ${t.cw ?? '–'}` },
+    el('b', { text: fmtTok(t.in) }), '/', el('b', { text: fmtTok(t.out) }),
+    (t.cr || t.cw) ? ` (${fmtTok(t.cr || 0)}/${fmtTok(t.cw || 0)})` : '');
+}
+
+function buildRowEl(s, r, open) {
+  const v = r.view;
+  const sumKids = [];
+  const l1 = el('div', { class: 'l1' });
+  if (v.qsrc && v.qsrc !== 'main') l1.append(el('span', { class: 'pill', text: v.qsrc }));
+  if (v.stop && v.stop !== 'end_turn' && v.stop !== 'tool_use' && !(v.stop === 'refusal' && v.refusal)) l1.append(el('span', { class: 'pill warn', text: v.stop }));
+  if (v.tool) l1.append(el('span', { class: 'toolname' + (v.failed ? ' bad' : ''), text: v.tool }), ' ');
+  l1.append(v.l1 || '');
+  sumKids.push(l1);
+  if (v.l2) sumKids.push(el('div', { class: 'l2', text: v.l2 }));
+  const mainRow = el('div', { class: 'grid r-main' },
+    el('span', { class: 'time', text: fmtTime(v.time), title: new Date(v.time).toISOString() }),
+    el('span', null, el('span', { class: 'badge ' + v.cls, text: v.badge, title: v.badge })),
+    el('div', { class: 'sum' }, sumKids),
+    el('span', { class: 'model', text: v.model || '', title: v.modelTitle || v.model || '' }),
+    tokCell(v.tokens),
+    el('span', { class: 'num', text: fmtCost(v.cost) }),
+    el('span', { class: 'num muted', text: fmtDur(v.dur) }));
+  const row = el('div', { class: 'row' + (open ? ' open' : '') + (v.refusal ? ' k-' + v.refusal.kind : '') }, mainRow);
+  mainRow.addEventListener('click', () => {
+    if (window.getSelection().toString()) return;   // don't toggle when selecting text
+    const isOpen = [...r.aliases].some(k => S.openRows.has(s.id + '|' + k));
+    for (const k of r.aliases) isOpen ? S.openRows.delete(s.id + '|' + k) : S.openRows.add(s.id + '|' + k);
+    scheduleRender();
+  });
+  if (open) {
+    const det = el('div', { class: 'r-detail' }, el('div', { class: 'muted', text: 'loading…' }));
+    row.append(det);
+    buildDetail(r, det);
+  }
+  return row;
+}
+
+// ------------------------------------------------------------------ details
+function fetchFull(e) {
+  if (!e.has_payload && !e.truncated) return Promise.resolve(e);
+  let p = S.full.get(e.id);
+  if (!p) {
+    p = fetch('/api/events/' + e.id).then(r => r.ok ? r.json() : Promise.reject(r.statusText)).catch(err => ({ ...e, attrs: { ...e.attrs, 'inspector.fetch_error': String(err) } }));
+    S.full.set(e.id, p);
+  }
+  return p;
+}
+
+async function buildDetail(r, det) {
+  const evs = await Promise.all(r.events.map(fetchFull));
+  const tabsDef = [['overview', 'Overview', () => overviewTab(r, evs)]];
+  const req = evs.find(e => e.name === 'api_request_body'), resp = evs.find(e => e.name === 'api_response_body');
+  if (req) tabsDef.push(['request', 'Request', () => requestTab(req)]);
+  if (resp) tabsDef.push(['response', 'Response', () => responseTab(resp)]);
+  const spanOut = evs.filter(e => e.kind === 'span' && e.span?.events?.length);
+  if (spanOut.length) tabsDef.push(['span', 'Span events', () => spanTab(spanOut)]);
+  tabsDef.push(['raw', 'Raw JSON', () => rawTab(evs)]);
+  let active = S.tabs.get(r.key) || 'overview';
+  if (!tabsDef.some(t => t[0] === active)) active = 'overview';
+  const content = el('div');
+  const tabs = el('div', { class: 'tabs' });
+  const show = (id) => {
+    active = id; S.tabs.set(r.key, id);
+    for (const t of tabs.children) t.classList.toggle('active', t.dataset.id === id);
+    content.replaceChildren(tabsDef.find(t => t[0] === id)[2]());
+  };
+  for (const [id, label] of tabsDef) {
+    const t = el('div', { class: 'tab', text: label, 'data-id': id });
+    t.addEventListener('click', ev => { ev.stopPropagation(); show(id); });
+    tabs.append(t);
+  }
+  det.replaceChildren(tabs, content);
+  show(active);
+}
+
+function kvGrid(obj, filter = () => true) {
+  const g = el('div', { class: 'kv' });
+  for (const [k, raw] of Object.entries(obj)) {
+    if (!filter(k) || raw == null || raw === '') continue;
+    const v = tryJson(raw);
+    const val = typeof v === 'object' ? el('pre', { text: pretty(v) }) : String(v);
+    g.append(el('div', { class: 'k', text: k }), el('div', { class: 'v' }, val));
+  }
+  return g.children.length ? g : el('div', { class: 'muted', text: '(no attributes)' });
+}
+
+function overviewTab(r, evs) {
+  const box = el('div');
+  const rf = r.view.refusal;
+  if (rf?.hops) box.append(refusalCallout(rf, evs));
+  if (r.type === 'api') {
+    const ar = evs.find(e => e.name === 'api_request'), resp = evs.find(e => e.name === 'api_response_body'), req = evs.find(e => e.name === 'api_request_body');
+    const rs = resp?.summary || {}, qs = req?.summary || {};
+    const facts = {
+      model: r.view.model, query_source: r.view.qsrc, stop_reason: rs.stop_reason, cost_usd: ar?.attrs?.cost_usd,
+      duration_ms: ar?.attrs?.duration_ms, input_tokens: ar?.attrs?.input_tokens, output_tokens: ar?.attrs?.output_tokens,
+      cache_read_tokens: ar?.attrs?.cache_read_tokens, cache_creation_tokens: ar?.attrs?.cache_creation_tokens,
+      messages_in_request: qs.n_messages, tools_in_request: qs.n_tools, max_tokens: qs.max_tokens, thinking: qs.thinking, fallbacks_in_request: qs.fallbacks,
+      request_id: ar?.attrs?.request_id || resp?.attrs?.request_id, message_id: rs.id,
+    };
+    box.append(kvGrid(facts));
+    if (rs.tool_uses?.length) {
+      box.append(el('h4', { text: 'Tool calls in response' }));
+      for (const t of rs.tool_uses) box.append(el('div', { class: 'block tool_use' }, el('div', { class: 'bh', text: t.name + '  ' + (t.id || '') }), el('pre', { text: pretty(tryJson(t.input)) })));
+    }
+    if (rs.text) box.append(el('h4', { text: 'Response text (preview)' }), el('pre', { class: 'code', text: rs.text }));
+    if (qs.last_user_text) box.append(el('h4', { text: 'Last user message (preview)' }), el('pre', { class: 'code', text: qs.last_user_text }));
+    if (!req && !resp) box.append(el('p', { class: 'muted', text: 'No raw API bodies for this call. Set OTEL_LOG_RAW_API_BODIES (see Setup) to capture full requests and responses.' }));
+  }
+  for (const e of evs) {
+    box.append(el('div', { class: 'evhead' }, el('span', { class: 'badge ' + (e.kind === 'span' ? 'b-span' : 'b-event'), text: e.name }), ' ',
+      el('span', { class: 'muted', text: new Date(e.ts_ms).toLocaleTimeString() + (e.end_ts_ms ? ` → ${fmtDur(e.end_ts_ms - e.ts_ms)}` : '') })));
+    const attrs = { ...e.attrs };
+    box.append(kvGrid(attrs, k => !isStd(k)));
+    if (e.body != null) box.append(el('pre', { class: 'code', text: pretty(e.body) }));
+  }
+  const std = {};
+  for (const e of evs) for (const [k, v] of Object.entries(e.attrs || {})) if (isStd(k) && !(k in std)) std[k] = v;
+  const resAttrs = evs[0]?.resource || {};
+  box.append(el('details', { class: 'blk' }, el('summary', { text: 'Standard & resource attributes' }), el('div', { class: 'msg-body' }, kvGrid(std), kvGrid(resAttrs))));
+  return box;
+}
+
+function refusalCallout(rf, evs) {
+  const refused = rf.kind === 'refused';
+  const facts = {};
+  if (refused) facts['refused by'] = rf.model;
+  if (rf.asked && !(refused && rf.asked === rf.model)) facts['model asked for'] = rf.asked;
+  if (!refused && rf.served) facts['answered by'] = rf.served;
+  rf.hops.forEach((h, i) => { facts[`fallback ${i + 1}`] = `${h.from || '?'} refused → ${h.to || 'retried on another model'}`; });
+  if (rf.category) facts.category = rf.category;
+  else if (rf.hasCategory) facts.category = '(not logged: set OTEL_LOG_TOOL_DETAILS=1, or OTEL_LOG_RAW_API_BODIES for the body)';
+  if (rf.explanation) facts.explanation = rf.explanation;
+  else if (rf.hasExplanation) facts.explanation = '(not logged: needs OTEL_LOG_RAW_API_BODIES)';
+  if (rf.recommended) facts['recommended model'] = rf.recommended + '  (the API suggests retrying on this model; its own fallback could not run)';
+  const n = evs.filter(e => e.name === 'api_refusal').length;
+  if (n) facts['api_refusal events'] = String(n);
+  return el('div', { class: 'callout ' + rf.kind },
+    el('div', { class: 'ct', text: refused ? '🚫 The model refused this request' : '↪ A model refused; the API answered with another model' }),
+    kvGrid(facts));
+}
+
+function payloadOf(e) {
+  if (e.payload == null) return null;
+  let p = e.payload;
+  if (typeof p === 'string') p = tryJson(p);
+  return p;
+}
+
+function renderBlocks(content) {
+  if (content == null) return [];
+  if (typeof content === 'string') return [el('div', { class: 'block text' }, el('pre', { text: content }))];
+  if (!Array.isArray(content)) return [el('pre', { text: pretty(content) })];
+  return content.map(renderBlock);
+}
+
+function renderBlock(b) {
+  const t = b?.type;
+  const cache = b?.cache_control ? ` · cache_control=${b.cache_control.type}${b.cache_control.ttl ? '/' + b.cache_control.ttl : ''}` : '';
+  if (t === 'text') {
+    const isRem = /^\s*<system-reminder>/.test(b.text || '');
+    if (isRem) return el('details', { class: 'blk' }, el('summary', { text: `system-reminder · ${(b.text || '').length} chars · ${oneLine(stripReminders(b.text) || b.text.replace(/<\/?system-reminder>/g, ''), 120)}` }), el('div', { class: 'msg-body' }, el('pre', { text: b.text })));
+    return el('div', { class: 'block text' }, cache ? el('div', { class: 'bh', text: 'text' + cache }) : null, el('pre', { text: b.text ?? '' }));
+  }
+  if (t === 'tool_use' || t === 'server_tool_use') return el('div', { class: 'block tool_use' }, el('div', { class: 'bh' }, el('span', { class: 'toolname', text: b.name }), `  ${t} · ${b.id || ''}${cache}`), el('pre', { text: pretty(b.input) }));
+  if (t === 'tool_result' || (t && t.endsWith('_tool_result'))) return el('div', { class: 'block tool_result' + (b.is_error ? ' err' : '') }, el('div', { class: 'bh', text: `${t} · ${b.tool_use_id || ''}${b.is_error ? ' · ERROR' : ''}${cache}` }), renderBlocks(b.content));
+  if (t === 'thinking' || t === 'redacted_thinking') return el('div', { class: 'block thinking' }, el('div', { class: 'bh', text: t }), el('pre', { text: b.thinking || '(redacted)' }));
+  if (t === 'fallback') return el('div', { class: 'block fallback' }, el('div', { class: 'bh warn', text: `↪ fallback: ${b.from?.model || '?'} refused → ${b.to?.model || '?'} continues` }));
+  if (t === 'image') return el('div', { class: 'block' }, el('div', { class: 'bh', text: `image (${b.source?.media_type || b.source?.type || ''})` }));
+  if (t === 'document') return el('div', { class: 'block' }, el('div', { class: 'bh', text: `document ${b.title || ''}` }));
+  return el('div', { class: 'block' }, el('div', { class: 'bh', text: t || 'block' }), el('pre', { text: pretty(b) }));
+}
+
+function msgPreview(m) {
+  const c = m.content;
+  if (typeof c === 'string') return oneLine(stripReminders(c) || c, 160);
+  if (!Array.isArray(c)) return '';
+  const parts = c.map(b => b.type === 'text' ? (stripReminders(b.text) ? oneLine(stripReminders(b.text), 120) : '[reminder]')
+    : b.type === 'tool_use' ? `🔧 ${b.name}` : b.type === 'tool_result' ? `↩ result` : `[${b.type}]`);
+  return parts.join(' · ');
+}
+
+function requestTab(e) {
+  const p = payloadOf(e);
+  const box = el('div');
+  if (e.payload_ref) box.append(el('div', { class: 'muted', text: 'file: ' + e.payload_ref }));
+  if (e.attrs?.body_truncated && String(e.attrs.body_truncated) === 'true') box.append(el('p', { class: 'warn', text: 'Body truncated by Claude Code (raise CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH or use OTEL_LOG_RAW_API_BODIES=file:<dir>).' }));
+  if (p == null) return box.append(el('p', { class: 'muted', text: 'Body not available.' }), kvGrid(e.attrs)), box;
+  if (typeof p !== 'object') return box.append(el('pre', { class: 'code', text: String(p) })), box;
+  const top = {};
+  for (const [k, v] of Object.entries(p)) if (!['messages', 'system', 'tools'].includes(k)) top[k] = v;
+  box.append(kvGrid(top));
+  // system
+  const sys = p.system;
+  if (sys) {
+    const blocks = typeof sys === 'string' ? [{ type: 'text', text: sys }] : sys;
+    const len = blocks.reduce((n, b) => n + (b.text?.length || 0), 0);
+    box.append(el('details', { class: 'msg' }, el('summary', null, el('b', { text: 'system' }), ` · ${blocks.length} block(s) · ${len} chars`), el('div', { class: 'msg-body' }, blocks.map(renderBlock))));
+  }
+  // tools
+  if (Array.isArray(p.tools) && p.tools.length) {
+    box.append(el('details', { class: 'msg' }, el('summary', null, el('b', { text: 'tools' }), ` · ${p.tools.length}: ${p.tools.map(t => t.name).join(', ')}`),
+      el('div', { class: 'msg-body' }, p.tools.map(t => el('details', { class: 'blk' }, el('summary', { text: `${t.name} — ${oneLine(t.description || t.type || '', 140)}` }), el('div', { class: 'msg-body' }, el('pre', { text: pretty(t) })))))));
+  }
+  // messages
+  const msgs = Array.isArray(p.messages) ? p.messages : [];
+  box.append(el('h4', { text: `Messages (${msgs.length}), newest at the bottom` }));
+  const openFrom = Math.max(0, msgs.length - 2);
+  if (msgs.length > 2) {
+    const tb = el('div', { class: 'toolbar' });
+    const b1 = el('button', { text: 'Expand all messages' }), b2 = el('button', { text: 'Collapse all' });
+    b1.onclick = ev => { ev.stopPropagation(); box.querySelectorAll('details.msg.m').forEach(d => d.open = true); };
+    b2.onclick = ev => { ev.stopPropagation(); box.querySelectorAll('details.msg.m').forEach(d => d.open = false); };
+    tb.append(b1, b2); box.append(tb);
+  }
+  msgs.forEach((m, i) => {
+    const d = el('details', { class: `msg m role-${m.role}`, open: i >= openFrom }, el('summary', null, el('b', { text: `#${i + 1} ${m.role}` }), ' · ' + msgPreview(m)));
+    // render lazily on first open to keep huge histories fast
+    let rendered = false;
+    const fill = () => { if (!rendered && d.open) { rendered = true; d.append(el('div', { class: 'msg-body' }, renderBlocks(m.content))); } };
+    d.addEventListener('toggle', fill); fill();
+    box.append(d);
+  });
+  return box;
+}
+
+function responseTab(e) {
+  let p = payloadOf(e);
+  const box = el('div');
+  if (e.payload_ref) box.append(el('div', { class: 'muted', text: 'file: ' + e.payload_ref }));
+  if (p == null) return box.append(el('p', { class: 'muted', text: 'Body not available.' }), kvGrid(e.attrs)), box;
+  if (typeof p !== 'object') return box.append(el('pre', { class: 'code', text: String(p) })), box;
+  const top = {};
+  for (const [k, v] of Object.entries(p)) if (k !== 'content') top[k] = v;
+  box.append(kvGrid(top));
+  box.append(el('h4', { text: 'Content' }), el('div', null, renderBlocks(p.content)));
+  return box;
+}
+
+function spanTab(spans) {
+  const box = el('div');
+  for (const s of spans) for (const ev of s.span.events) {
+    box.append(el('div', { class: 'evhead' }, el('span', { class: 'badge b-span', text: ev.name }), ' ', el('span', { class: 'muted', text: s.name })));
+    box.append(kvGrid(ev.attrs || {}));
+  }
+  return box;
+}
+
+function rawTab(evs) {
+  const box = el('div');
+  for (const e of evs) {
+    const txt = JSON.stringify(e, null, 2);
+    const btn = el('button', { text: 'Copy' });
+    btn.addEventListener('click', ev => { ev.stopPropagation(); copy(txt, btn); });
+    box.append(el('details', { class: 'blk' }, el('summary', { text: `${e.kind}: ${e.name} (#${e.id}) · ${txt.length.toLocaleString()} chars` }),
+      el('div', { class: 'msg-body' }, el('div', { class: 'toolbar' }, btn), el('pre', { class: 'code', text: txt }))));
+  }
+  return box;
+}
+
+// ------------------------------------------------------------------ setup panel
+let setupShown = false, setupAuto = false, setupAutoDone = false;
+async function toggleSetup(force, auto = false) {
+  const box = document.getElementById('setup');
+  setupShown = force ?? !setupShown;
+  setupAuto = auto && setupShown;   // opened automatically: close it again when data arrives
+  setupAutoDone = true;
+  box.hidden = !setupShown;
+  if (!setupShown || box.dataset.loaded) return;
+  try {
+    const info = await (await fetch('/api/info')).json();
+    const exports = Object.entries(info.env).map(([k, v]) => `export ${k}=${v}`).join('\n');
+    const settings = JSON.stringify({ env: info.env }, null, 2);
+    const b1 = el('button', { text: 'Copy' }), b2 = el('button', { text: 'Copy' });
+    b1.onclick = () => copy(exports, b1); b2.onclick = () => copy(settings, b2);
+    box.replaceChildren(
+      el('h2', { text: 'Connect Claude Code' }),
+      el('p', null, 'OTLP endpoint: ', el('code', { text: info.otlp_endpoint }), ' · data folder: ', el('code', { text: info.data_dir }), ' (delete its contents to clear; it is reloaded on start).'),
+      el('p', { text: 'Shell (then run claude in the same shell):' }), el('div', { class: 'toolbar' }, b1), el('pre', { class: 'code', text: exports }),
+      el('p', { text: 'Or in ~/.claude/settings.json (user settings; OTEL_LOG_RAW_API_BODIES is ignored in project settings):' }), el('div', { class: 'toolbar' }, b2), el('pre', { class: 'code', text: settings }),
+      el('p', { text: 'Optional: CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 OTEL_TRACES_EXPORTER=otlp OTEL_LOG_TOOL_CONTENT=1 also sends trace spans with tool output (tick "spans" to see unattached spans).' }));
+    box.dataset.loaded = '1';
+  } catch (e) { box.textContent = 'Could not load setup info: ' + e; }
+}
+
+// ------------------------------------------------------------------ websocket
+let backoff = 500;
+function connect() {
+  const conn = document.getElementById('conn');
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws.onopen = () => { conn.className = 'conn on'; conn.textContent = 'live'; backoff = 500; };
+  ws.onmessage = (m) => {
+    const msg = JSON.parse(m.data);
+    if (msg.type === 'snapshot') {
+      S.live = false; S.loaded = true;
+      S.events.clear(); S.sessions.clear(); S.full.clear(); rowEls.clear();
+      for (const se of sessEls.values()) se.el.remove();
+      sessEls.clear();
+      addEvents(msg.events);
+      requestAnimationFrame(() => { S.live = true; });
+    } else if (msg.type === 'events') addEvents(msg.events);
+  };
+  ws.onclose = () => { conn.className = 'conn off'; conn.textContent = 'reconnecting…'; setTimeout(connect, backoff); backoff = Math.min(backoff * 2, 8000); };
+  ws.onerror = () => ws.close();
+}
+
+// ------------------------------------------------------------------ controls
+document.getElementById('q').addEventListener('input', e => { S.q = e.target.value.trim().toLowerCase(); scheduleRender(); });
+document.getElementById('showSpans').addEventListener('change', e => { S.showSpans = e.target.checked; scheduleRender(); });
+document.getElementById('showAll').addEventListener('change', e => { S.showAll = e.target.checked; scheduleRender(); });
+document.getElementById('expandAll').addEventListener('click', () => { for (const sid of S.sessions.keys()) S.openSessions.set(sid, true); scheduleRender(); });
+document.getElementById('collapseAll').addEventListener('click', () => { for (const sid of S.sessions.keys()) S.openSessions.set(sid, false); scheduleRender(); });
+document.getElementById('setupBtn').addEventListener('click', () => toggleSetup());
+document.getElementById('moreNext').addEventListener('click', () => showMore(false));
+document.getElementById('moreAll').addEventListener('click', () => showMore(true));
+setInterval(() => {
+  if (route.graph) { scheduleRender(); return; }   // running/stopped states depend on the clock
+  for (const s of S.sessions.values()) { const se = sessEls.get(s.id); if (se && !se.el.hidden && !s.dirty) renderSessionHead(s, se.head); }
+}, 30000);
+connect();
+</script>
+</body>
+</html>

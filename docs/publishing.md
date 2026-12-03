@@ -1,0 +1,48 @@
+# Publishing Coding Agent Inspector
+
+These settings assume a personal public repository at `ionionascu/coding-agent-inspector`, with Ion as the only account with upstream write or admin access. Public users can fork, open pull requests and file issues with read access. A repository writer can also create a release through GitHub's UI or API, outside the workflow. Keep this in mind when granting write access or installing apps with **Contents: write**. [GitHub release permissions](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository).
+
+## Before the first tag
+
+1. **Review the initial snapshot.** Check the complete staged file list with `git diff --cached --name-only` and the actual staged changes with `git diff --cached`. Include the new workflows, packaging script, both launchers, notices template and docs. The MIT grant in `LICENSE` and the Cargo manifest already name the license. Confirm that you have rights to distribute the sources and screenshot, and that the author details are what you want public. Exclude captures, raw bodies, local Claude settings and secrets. The default `data/`, `.claude/`, `.env` and `target/` paths are ignored. Check any custom capture paths too.
+2. **Bootstrap the repository.** Create an empty personal repository with the name above. Use the reviewed initial commit as the first `main`. With an existing private repository, review everything in its history before changing visibility. Set the default branch to `main`, enable **Issues** under **Settings → General**, and keep public interaction limits off for ordinary contributors. Public repositories can be forked. Enable Actions and wait for the initial CI run so GitHub offers its check name in the ruleset picker.
+3. **Protect CI.** These workflows use GitHub-hosted runners. Under **Settings → Actions → General**, allow the GitHub-owned actions used here, select read-only default workflow permissions, and leave **Allow GitHub Actions to create and approve pull requests** unchecked. Choose **Require approval for all external contributors** for public fork workflows. Inspect workflow changes before allowing a run. Approval to run tests and approval to merge are separate actions. [Actions settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository).
+4. **Protect the branch.** Under **Settings → Rules → Rulesets**, create the two active branch rulesets below. Select the `main` branch in each. Rulesets layer, so the checks in the first still apply when you use the limited bypass in the second. [GitHub rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets).
+5. **Protect tags.** Create two active **tag** rulesets targeting **all tags**. In the first, enable **Restrict creations** and add only **Repository admin** to its bypass list (always allow). In the second, enable **Restrict updates** and **Restrict deletions**, and leave its bypass list empty. You can create a tag deliberately. An existing tag stays fixed, including before the release is published. [Creating rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository).
+6. **Gate publishing.** Create the environment named exactly `release` under **Settings → Environments**. Add only `@ionionascu` as a **Required reviewer**. Leave **Prevent self-review** off so you can approve a tag you pushed. Disable administrator bypass of environment protection rules. Under **Deployment branches and tags**, choose **Selected branches and tags** and add only the **tag** pattern `v*`. Configure this before pushing the first tag. GitHub can automatically create an unknown environment without reviewer protection. Under **Settings → General → Releases**, enable **release immutability** before publishing. [Environment protection](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) · [Release immutability](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/establish-provenance-and-integrity/prevent-release-changes).
+7. **Enable security reporting and alerts.** Under the repository's security settings, enable private vulnerability reporting, Dependabot alerts and security updates, secret scanning and push protection. The checked-in Dependabot configuration also proposes weekly Cargo and Actions updates through PRs. [GitHub security settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-security-and-analysis-settings-for-your-repository).
+
+| Active ruleset for `main` | Settings | Bypass list |
+| --- | --- | --- |
+| Pull requests and CI | Require a pull request before merging (0 approvals in this rule), resolved conversations, and the **CI passed** status check from **GitHub Actions**. Require branches to be up to date. Block force pushes and restrict deletions. | Empty |
+| Owner review | Require a pull request, one approving review, **Require review from Code Owners**, and dismiss stale approvals when new commits are pushed. | **Repository admin → For pull requests only** |
+
+The catch-all in `.github/CODEOWNERS` includes the workflows and CODEOWNERS itself. Approve contributor PRs after their final changes. GitHub prevents authors from approving their own PRs. For your own PR, use your PR-only bypass of the **Owner review** rule to record your decision to merge after **CI passed**. Keep yourself as the sole admin for this setup. [Code owners](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners).
+
+## Cut a release
+
+1. Update the Cargo package version and lockfile in a PR. Merge it after review and CI. Decide on the exact reviewed commit.
+2. From a clean checkout, fetch upstream and inspect the commit and its package version. For the current alpha, the commands below tag the fetched `origin/main`. Use the exact commit SHA instead if releasing an earlier reviewed commit on `main`.
+
+   ```sh
+   git fetch origin main
+   git show --no-patch origin/main
+   git show origin/main:Cargo.toml
+   git tag -a v0.1.0-alpha.1 origin/main -m "Coding Agent Inspector 0.1.0-alpha.1"
+   git push origin refs/tags/v0.1.0-alpha.1
+   ```
+
+3. Open **Actions → Release**. The workflow checks that you created a protected tag, that the tagged commit is on `main`, and that the tag equals `v` plus the Cargo version. It reruns CI at that commit. Review the run, the three native build results and their downloadable archives, then approve **Review deployments → release**. Only the publish job receives a token with repository write permission.
+4. Check the release page for all three archives and `SHA256SUMS`. The CLI uploads assets to a draft before publishing. Alpha, beta and other prerelease versions get GitHub's **Pre-release** label. A failed build or a rejected deployment leaves the release unpublished. If an upload failure leaves a draft behind, inspect and discard that incomplete draft before retrying the job for the same tag. Once published, fixes get a new version and tag. [GitHub CLI release behavior](https://cli.github.com/manual/gh_release_create).
+
+## macOS release credentials
+
+In the protected `release` environment, set the variables `APPLE_TEAM_ID` and `APPLE_ID` to the Developer ID team and the Apple Account used for notarization. Add these environment secrets before approving a release.
+
+| Secret | Contents |
+| --- | --- |
+| `BUILD_CERTIFICATE_BASE64` | A base64-encoded, password-protected PKCS#12 export containing the team's Developer ID Application certificate **and its private key**. In Keychain Access, export the identity from **My Certificates**. |
+| `P12_PASSWORD` | The export password for that PKCS#12 file. |
+| `APPLE_APP_SPECIFIC_PASSWORD` | An app-specific password generated for the notarization service under **Apple Account → Sign-In and Security → App-Specific Passwords**. |
+
+The publish job signs the tested executable in a temporary keychain and submits a ZIP of that executable to Apple. After acceptance it repacks the release tarball and generates checksums for the final downloads. The notary service publishes the ticket online for Gatekeeper. Branch and pull request builds run without signing credentials. Windows downloads are unsigned. [Apple's notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/)

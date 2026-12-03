@@ -1,0 +1,357 @@
+// The list view's model (assets/index.html): how events become rows, row keys, row summaries
+// and session totals.
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { load, log, span, session, reset } from './harness.mjs';
+
+const app = load();
+// Values from the vm context have their own prototypes: compare them as plain JSON.
+const plain = v => JSON.parse(JSON.stringify(v));
+const same = (actual, expected) => assert.deepStrictEqual(plain(actual), expected);
+const keys = s => s.rows.map(r => r.key);
+beforeEach(reset);
+
+test('API events of one call merge into one row keyed by request_body_id, with both aliases', () => {
+  const s = session(app, [
+    log('api_request_body', { request_body_id: 'rb1', model: 'claude-opus-5-5' }, { ts: 100, summary: { model: 'claude-opus-5-5', n_messages: 3, last_user_text: 'do it' } }),
+    log('api_response_body', { request_body_id: 'rb1', request_id: 'rq1' }, { ts: 200, summary: { model: 'claude-opus-5-5', text: 'done', tool_uses: [{ name: 'Bash' }], usage: { output_tokens: 9 } } }),
+    log('api_request', { request_id: 'rq1', model: 'claude-opus-5-5', cost_usd: '0.5', input_tokens: 10, output_tokens: 20, cache_read_tokens: 3, cache_creation_tokens: 4, duration_ms: 900 }, { ts: 210 }),
+    log('assistant_response', { request_id: 'rq1', response: 'done' }, { ts: 211 }),
+    span('claude_code.llm_request', { request_id: 'rq1', model: 'claude-opus-5-5' }, { ts: 100, end: 210 }),
+  ]);
+  same(keys(s), ['api:rb:rb1']);
+  const r = s.rows[0];
+  assert.equal(r.type, 'api');
+  assert.equal(r.events.length, 5);
+  same([...r.aliases].sort(), ['api:rb:rb1', 'api:rq:rq1']);
+  const v = r.view;
+  assert.equal(v.badge, 'api');
+  assert.equal(v.model, 'claude-opus-5-5');
+  same(v.tokens, { in: 10, out: 20, cr: 3, cw: 4 });
+  assert.equal(v.cost, 0.5);
+  assert.equal(v.dur, 900);
+  assert.equal(v.l1, '→ Bash  done');
+  assert.equal(v.l2, '3 msgs · “do it”');
+  assert.equal(s.apis, 1);
+  assert.equal(s.cost, 0.5);
+  same(s.models, ['claude-opus-5-5']);
+});
+
+test('an api_request logged before its response body still joins the request_body_id row', () => {
+  const s = session(app, [
+    log('api_request', { request_id: 'rq1' }, { ts: 300 }),
+    log('api_response_body', { request_body_id: 'rb1', request_id: 'rq1' }, { ts: 310 }),
+  ]);
+  same(keys(s), ['api:rb:rb1']);
+});
+
+test('a request with no response yet waits; one with an api_error shows the error', () => {
+  const s = session(app, [
+    log('api_request_body', { request_body_id: 'rb1' }, { ts: 1 }),
+    log('api_error', { request_id: 'rq9', status_code: 529, error: 'Overloaded', model: 'm' }, { ts: 2 }),
+  ]);
+  assert.equal(s.rows[0].view.l1, '⏳ waiting for response…');
+  assert.equal(s.rows[1].view.badge, 'api error');
+  assert.equal(s.rows[1].view.cls, 'b-error');
+  assert.equal(s.rows[1].view.l1, '529 Overloaded');
+});
+
+test('a request its agent has moved past no longer waits for a response', () => {
+  const cont = (rb, prev, ts, attrs = {}) =>
+    log('api_request_body', { request_body_id: rb, ...attrs }, { ts, summary: { n_messages: 1, previous_message_id: prev } });
+  const s = session(app, [
+    cont('rb1', 'msg_0', 1),                           // its response was never logged
+    cont('rb2', 'msg_0', 2),                           // parallel with rb1: same place
+    cont('rb3', 'msg_lost', 3, { agent_id: 'acompact-3f2c1b4d' }),   // another agent
+    cont('rb4', 'msg_lost', 5),
+    log('api_response_body', { request_body_id: 'rb4', request_id: 'rq4' }, { ts: 6 }),
+    cont('rb6', 'msg_y', 9),
+  ]);
+  const l1 = Object.fromEntries(s.rows.map(r => [r.key, r.view.l1]));
+  const gone = '∅ no response logged (a later call has already ended)', wait = '⏳ waiting for response…';
+  assert.equal(l1['api:rb:rb1'], gone);
+  assert.equal(l1['api:rb:rb2'], gone);
+  assert.equal(l1['api:rb:rb3'], wait);
+  assert.equal(l1['api:rb:rb6'], wait);
+
+  // A refusal the API retried on another model has not ended the later call; a final one has.
+  const refusal = hop => session(app, [
+    cont('rb1', 'msg_0', 1),
+    cont('rb2', 'msg_1', 2),
+    log('api_refusal', { request_body_id: 'rb2', model: 'm', server_fallback_hop: hop }, { ts: 3 }),
+  ]).rows[0].superseded;
+  assert.equal(refusal('true'), false);
+  assert.equal(refusal('false'), true);
+});
+
+test('a prompt suggestion row with no response stops waiting once the next prompt is sent', () => {
+  const s = session(app, [
+    log('api_request_body', { request_body_id: 'rb1', query_source: 'prompt_suggestion' }, { ts: 1 }),
+    log('api_request_body', { request_body_id: 'rb2', query_source: 'prompt_suggestion' }, { ts: 5 }),
+    log('user_prompt', { prompt: 'next' }, { ts: 3 }),
+  ]);
+  const l1 = Object.fromEntries(s.rows.filter(r => r.type === 'api').map(r => [r.key, r.view.l1]));
+  assert.equal(l1['api:rb:rb1'], '∅ no response logged (the next prompt was sent, so the suggestion was dropped)');
+  assert.equal(l1['api:rb:rb2'], '⏳ waiting for response…');
+  // A prompt recorded only by its claude_code.interaction span counts too.
+  const bySpan = session(app, [
+    log('api_request_body', { request_body_id: 'rb1', query_source: 'prompt_suggestion' }, { ts: 1 }),
+    span('claude_code.interaction', { 'prompt.id': 'p1', user_prompt: 'next' }, { ts: 3 }),
+  ]);
+  assert.equal(bySpan.rows.find(r => r.key === 'api:rb:rb1').superseded, true);
+});
+
+test('tool rows are keyed by tool_use_id and never share the parent call\'s open state', () => {
+  const s = session(app, [
+    log('api_response_body', { request_body_id: 'rb1', request_id: 'rq1' }, { ts: 1 }),
+    log('tool_decision', { tool_use_id: 'tu1', request_id: 'rq1', tool_name: 'Bash', decision: 'accept', source: 'config', tool_parameters: '{"full_command":"ls -la"}' }, { ts: 2 }),
+    log('tool_result', { tool_use_id: 'tu1', request_id: 'rq1', tool_name: 'Bash', success: 'true', duration_ms: 12, tool_result_size_bytes: 2048 }, { ts: 3 }),
+    log('tool_decision', { tool_use_id: 'tu2', request_id: 'rq1', tool_name: 'Read', decision: 'accept', source: 'config', tool_input: '{"file_path":"/a.txt"}' }, { ts: 4 }),
+  ]);
+  same(keys(s), ['api:rb:rb1', 'tool:tu1', 'tool:tu2']);
+  same([...s.rows[1].aliases], ['tool:tu1']);
+  const [, done, running] = s.rows.map(r => r.view);
+  assert.equal(done.tool, 'Bash');
+  assert.equal(done.l1, 'ls -la');
+  assert.equal(done.l2, 'accept (config) · ✓ success · 2.0kB result');
+  assert.equal(done.dur, 12);
+  assert.equal(done.failed, false);
+  assert.equal(running.l1, '/a.txt');
+  assert.equal(running.l2, 'accept (config) · running…');
+});
+
+test('a tool row without a result stops running once its agent sends its next request', () => {
+  const ask = (rq, ts, attrs = {}) => log('api_request', { request_id: rq, model: 'm', query_source: 'repl_main_thread', duration_ms: 10, ...attrs }, { ts });
+  const decide = (tu, ts, attrs = {}) => log('tool_decision', { tool_use_id: tu, request_id: 'rq1', tool_name: 'Bash', decision: 'accept', source: 'config', ...attrs }, { ts });
+  const asked = [ask('rq1', 20), decide('tu1', 15), decide('tu2', 16)];
+  const l2 = events => Object.fromEntries(session(app, events).rows.filter(r => r.type === 'tool').map(r => [r.key, r.view.l2]));
+  const run = 'accept (config) · running…', over = 'accept (config) · ∅ no result logged (its agent has already sent its next request)';
+  same(l2(asked), { 'tool:tu1': run, 'tool:tu2': run });
+  same(l2([...asked, log('api_request_body', { request_body_id: 'rb2', query_source: 'repl_main_thread' }, { ts: 30 })]), { 'tool:tu1': over, 'tool:tu2': over });
+  same(l2([...asked, ask('rq2', 50)]), { 'tool:tu1': over, 'tool:tu2': over });
+  same(l2([...asked, span('claude_code.llm_request', { request_id: 'rq2', query_source: 'repl_main_thread' }, { ts: 30 })]), { 'tool:tu1': over, 'tool:tu2': over });
+  // Another query source, or another agent, has not moved past the tool.
+  same(l2([...asked, ask('rq2', 50, { query_source: 'auto_mode_classifier' })]), { 'tool:tu1': run, 'tool:tu2': run });
+  same(l2([...asked, ask('rq2', 50, { agent_id: 'a3f2c1b4d' })]), { 'tool:tu1': run, 'tool:tu2': run });
+  // A subagent's tool, whose decision names no agent, belongs to the agent of its request.
+  const sub = [ask('rq1', 20, { agent_id: 'acompact-3f2c1b4d', query_source: 'compact' }), decide('tu1', 15)];
+  same(l2(sub), { 'tool:tu1': run });
+  same(l2([...sub, ask('rq2', 50, { agent_id: 'a3f2c1b4d', query_source: 'compact' })]), { 'tool:tu1': over });
+});
+
+test('a logged decision without a logged result takes its outcome from the execution span', () => {
+  const s = session(app, [
+    log('tool_decision', { tool_use_id: 'tu1', tool_name: 'Bash', decision: 'accept', source: 'config' }, { ts: 1 }),
+    span('claude_code.tool', { tool_use_id: 'tu1', tool_name: 'Bash' }, { ts: 1, spanId: 'p' }),
+    span('claude_code.tool.execution', { tool_use_id: 'tu1', success: false, error: 'exit 1' }, { ts: 2, parent: 'p' }),
+  ]);
+  same(keys(s), ['tool:tu1']);
+  const v = s.rows[0].view;
+  assert.equal(v.l2, 'accept (config) · ✗ failed: exit 1');
+  assert.equal(v.failed, true);
+});
+
+test('failed and rejected tool calls', () => {
+  const s = session(app, [
+    log('tool_result', { tool_use_id: 'a', tool_name: 'Edit', success: 'false', error: 'no match' }, { ts: 1 }),
+    log('tool_decision', { tool_use_id: 'b', tool_name: 'Bash', decision: 'reject', source: 'user_reject' }, { ts: 2 }),
+  ]);
+  assert.equal(s.rows[0].view.l2, '✗ failed: no match');
+  assert.equal(s.rows[0].view.failed, true);
+  assert.equal(s.rows[1].view.l2, 'reject (user_reject)');
+  assert.equal(s.rows[1].view.failed, true);
+});
+
+test('a span alone makes an API or tool row; other spans stay span rows', () => {
+  const s = session(app, [
+    span('claude_code.llm_request', { request_id: 'rq1', model: 'claude-haiku-5-5', input_tokens: 5, output_tokens: 6, duration_ms: 50, success: true }, { ts: 1 }),
+    span('claude_code.tool', { tool_use_id: 'tu1', tool_name: 'Grep' }, { ts: 2 }),
+    span('claude_code.interaction', { foo: 'bar' }, { ts: 3, end: 13 }),
+  ]);
+  same(s.rows.map(r => r.type), ['api', 'tool', 'span']);
+  assert.equal(s.rows[0].view.model, 'claude-haiku-5-5');
+  same(s.rows[0].view.tokens, { in: 5, out: 6, cr: null, cw: null });
+  assert.equal(s.rows[2].view.badge, 'interaction');
+  assert.equal(s.rows[2].view.dur, 10);
+  // A model call recorded only by its span counts in the totals.
+  assert.equal(s.apis, 1);
+  assert.equal(s.tin, 5);
+});
+
+test('a span that duplicates a logged call is not counted twice; a failed span is not counted', () => {
+  const s = session(app, [
+    log('api_request', { request_id: 'rq1', input_tokens: 10, cost_usd: 1 }, { ts: 1 }),
+    span('claude_code.llm_request', { request_id: 'rq1', input_tokens: 10 }, { ts: 1 }),
+    span('claude_code.llm_request', { request_id: 'rq2', input_tokens: 99, success: 'false', status_code: 500, error: 'boom' }, { ts: 2 }),
+  ]);
+  assert.equal(s.apis, 1);
+  assert.equal(s.tin, 10);
+  assert.equal(s.rows[1].view.badge, 'api error');
+  assert.equal(s.rows[1].view.l1, '500 boom');
+});
+
+test('rows are oldest first and session stats cover the whole session', () => {
+  const s = session(app, [
+    log('user_prompt', { prompt: '<REDACTED>', prompt_length: 5 }, { ts: 50 }),
+    log('user_prompt', { prompt: 'second prompt', command_name: 'review', command_source: 'builtin' }, { ts: 60 }),
+    log('api_request', { request_id: 'b', cost_usd: 0.25, model: 'm2' }, { ts: 40 }),
+    log('api_request', { request_id: 'a', cost_usd: 0.5, model: 'm1' }, { ts: 30 }),
+    span('claude_code.interaction', {}, { ts: 20, end: 99 }),
+  ]);
+  same(s.rows.map(r => r.ts), [20, 30, 40, 50, 60]);
+  assert.equal(s.cost, 0.75);
+  assert.equal(s.prompts, 2);
+  assert.equal(s.title, 'second prompt');
+  assert.equal(s.first, 20);
+  assert.equal(s.last, 99);
+  assert.equal(s.rows[3].view.l1, '(prompt hidden, 5 chars, set OTEL_LOG_USER_PROMPTS=1)');
+  assert.equal(s.rows[4].view.l2, '/review (builtin)');
+});
+
+test('events with equal timestamps keep their sequence order', () => {
+  const s = session(app, [
+    log('user_prompt', { prompt: 'b' }, { ts: 5, seq: 2 }),
+    log('user_prompt', { prompt: 'a' }, { ts: 5, seq: 1 }),
+  ]);
+  same(s.rows.map(r => r.view.l1), ['a', 'b']);
+});
+
+// ------------------------------------------------------------------ refusals and fallbacks
+
+test('a refusal without a fallback hop is "refused", with category and recommendation from the body', () => {
+  const s = session(app, [
+    log('api_request_body', { request_body_id: 'rb1' }, { ts: 1, summary: { model: 'claude-opus-5-5' } }),
+    log('api_response_body', { request_body_id: 'rb1', request_id: 'rq1' }, { ts: 2, summary: { model: 'claude-opus-5-5', stop_reason: 'refusal',
+      stop_details: { category: 'cyber', explanation: 'Not allowed.', recommended_model: 'claude-sonnet-5-5' } } }),
+    log('api_refusal', { request_id: 'rq1', model: 'claude-opus-5-5', has_category: 'true' }, { ts: 3 }),
+  ]);
+  const v = s.rows[0].view;
+  assert.equal(v.badge, 'refused');
+  assert.equal(v.cls, 'b-refusal');
+  assert.equal(v.l1, '🚫 refused by claude-opus-5-5 · category cyber · “Not allowed.” · ➜ suggests retrying on claude-sonnet-5-5');
+  assert.equal(s.refused, 1);
+  assert.match(v.search, /refusal/);
+});
+
+test('a refusal without bodies only says that a category exists', () => {
+  const s = session(app, [log('api_refusal', { request_id: 'rq1', model: 'm', has_category: true }, { ts: 1 })]);
+  assert.equal(s.rows[0].view.l1, '🚫 refused by m · has a category (set OTEL_LOG_TOOL_DETAILS=1 to log it)');
+});
+
+test('a server-side fallback hop is a fallback, not a refusal', () => {
+  const s = session(app, [
+    log('api_refusal', { request_id: 'rq1', model: 'claude-opus-5-5', server_fallback_hop: 'true' }, { ts: 1 }),
+    log('api_request', { request_id: 'rq1', model: 'claude-sonnet-5-5' }, { ts: 2 }),
+  ]);
+  const v = s.rows[0].view;
+  assert.equal(v.badge, 'fallback');
+  assert.equal(v.l1, '↪ claude-opus-5-5 refused → retried on another model');
+  assert.equal(s.fellBack, 1);
+  assert.equal(s.refused, 0);
+});
+
+test('a response body with fallback blocks or another model reads "X refused → answered by Y"', () => {
+  const s = session(app, [
+    log('api_request_body', { request_body_id: 'rb1' }, { ts: 1, summary: { model: 'claude-opus-5-5[1m]' } }),
+    log('api_response_body', { request_body_id: 'rb1', request_id: 'rq1' }, { ts: 2, summary: { model: 'claude-sonnet-5-5',
+      fallbacks: [{ from: 'claude-opus-5-5', to: 'claude-sonnet-5-5' }] } }),
+    log('api_request_body', { request_body_id: 'rb2' }, { ts: 3, summary: { model: 'claude-opus-5-5' } }),
+    log('api_response_body', { request_body_id: 'rb2', request_id: 'rq2' }, { ts: 4, summary: { model: 'claude-haiku-5-5' } }),
+    // Same model, only the context-window suffix differs: not a fallback.
+    log('api_request_body', { request_body_id: 'rb3' }, { ts: 5, summary: { model: 'claude-opus-5-5[1m]' } }),
+    log('api_response_body', { request_body_id: 'rb3', request_id: 'rq3' }, { ts: 6, summary: { model: 'claude-opus-5-5' } }),
+  ]);
+  const [a, b, c] = s.rows.map(r => r.view);
+  assert.equal(a.l1, '↪ claude-opus-5-5 refused → answered by claude-sonnet-5-5');
+  // The row already names the model that answered; the tooltip names the one asked for.
+  assert.equal(a.model, 'claude-sonnet-5-5');
+  assert.equal(a.modelTitle, 'asked for claude-opus-5-5[1m], answered by claude-sonnet-5-5');
+  assert.equal(b.l1, '↪ claude-opus-5-5 refused → answered by claude-haiku-5-5');
+  assert.equal(c.refusal, null);
+  assert.equal(s.fellBack, 2);
+});
+
+test('a refusal that ends after a fallback names the earlier refusals', () => {
+  const s = session(app, [
+    log('api_response_body', { request_body_id: 'rb1', request_id: 'rq1' }, { ts: 1, summary: { model: 'claude-sonnet-5-5', stop_reason: 'refusal',
+      fallbacks: [{ from: 'claude-opus-5-5', to: 'claude-sonnet-5-5' }] } }),
+  ]);
+  assert.equal(s.rows[0].view.l1, '🚫 refused by claude-sonnet-5-5 (fallback after claude-opus-5-5 refused)');
+});
+
+test('subagent_completed with model_swapped is marked as a fallback', () => {
+  const s = session(app, [log('subagent_completed', { model_swapped: 'true', model: 'a', final_model: 'b', agent_type: 'x' }, { ts: 1 })]);
+  const v = s.rows[0].view;
+  assert.equal(v.cls, 'b-fallback');
+  assert.match(v.l1, /^↪ model switched from a to b {2}/);
+});
+
+// ------------------------------------------------------------------ live updates and filters
+
+test('addEvents ignores ids it already has (snapshot plus live overlap)', () => {
+  app.S.events.clear(); app.S.sessions.clear();
+  const e = log('user_prompt', { prompt: 'x' }, { session: 'live' });
+  app.addEvents([e]);
+  app.addEvents([e, log('user_prompt', { prompt: 'y' }, { session: 'live' })]);
+  const s = app.S.sessions.get('live');
+  assert.equal(s.events.length, 2);
+  assert.equal(s.dirty, true);
+  assert.equal(app.S.events.size, 2);
+});
+
+test('rowVisible hides spans, minor events and rows that do not match the filter', () => {
+  const s = session(app, [
+    span('claude_code.interaction', {}, { ts: 1 }),
+    log('hook_execution_start', {}, { ts: 2 }),
+    log('user_prompt', { prompt: 'Fix The Bug' }, { ts: 3 }),
+  ]);
+  const vis = () => s.rows.map(r => app.rowVisible(r));
+  Object.assign(app.S, { q: '', showSpans: false, showAll: false });
+  same(vis(), [false, false, true]);
+  Object.assign(app.S, { showSpans: true, showAll: true });
+  same(vis(), [true, true, true]);
+  app.S.q = 'fix the';
+  same(vis(), [false, false, true]);
+  Object.assign(app.S, { q: '', showSpans: false, showAll: false });
+});
+
+// ------------------------------------------------------------------ helpers
+
+test('formatting helpers', () => {
+  assert.equal(app.fmtTok(null), '–');
+  assert.equal(app.fmtTok(999), '999');
+  assert.equal(app.fmtTok(1500), '1.5k');
+  assert.equal(app.fmtTok(25000), '25k');
+  assert.equal(app.fmtTok(2_500_000), '2.5M');
+  assert.equal(app.fmtTok(25_000_000), '25M');
+  assert.equal(app.fmtCost(null), '');
+  assert.equal(app.fmtCost(0), '$0');
+  assert.equal(app.fmtCost(0.001234), '$0.0012');
+  assert.equal(app.fmtCost(0.5), '$0.500');
+  assert.equal(app.fmtCost(12.345), '$12.35');
+  assert.equal(app.fmtDur(null), '');
+  assert.equal(app.fmtDur(250.4), '250ms');
+  assert.equal(app.fmtDur(1500), '1.5s');
+  assert.equal(app.fmtDur(125000), '2m05s');
+  assert.equal(app.oneLine('  a\n\n b  '), 'a b');
+  assert.equal(app.oneLine('abcdef', 3), 'abc…');
+  assert.equal(app.oneLine(null), '');
+  same(app.tryJson('{"a":1}'), { a: 1 });
+  assert.equal(app.tryJson('{cut'), '{cut');
+  assert.equal(app.tryJson('plain'), 'plain');
+  assert.equal(app.stripReminders('a<system-reminder>x\ny</system-reminder> b'), 'a b');
+  assert.equal(app.baseModel('claude-opus-5-5[1m]'), 'claude-opus-5-5');
+});
+
+test('toolParamsPreview picks the most telling parameter', () => {
+  assert.equal(app.toolParamsPreview({ tool_parameters: '{"full_command":"git status"}' }), 'git status');
+  assert.equal(app.toolParamsPreview({ tool_input: '{"pattern":"TODO","path":"src"}' }), 'TODO');
+  assert.equal(app.toolParamsPreview({ tool_parameters: '{"mcp_server_name":"gh","mcp_tool_name":"list"}' }), 'list');
+  assert.equal(app.toolParamsPreview({ tool_input: '{"a":1,"b":"two","c":null,"d":"","e":[1]}' }), 'a=1 b=two e=[1]');
+  assert.equal(app.toolParamsPreview({}), '');
+});
+
+test('eventSummary lists non-standard attributes only', () => {
+  const e = log('x', { 'event.name': 'x', 'user.id': 'u', 'vcs.branch': 'b', a: 'one', b: 2, c: '', d: null });
+  assert.equal(app.eventSummary(e), 'a=one  b=2');
+});

@@ -1,0 +1,992 @@
+//! The normalized event model stored on disk and sent to the browser, plus
+//! summaries of raw Anthropic API request/response bodies.
+
+use crate::otlp::{RawLog, RawSpan};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Event {
+    #[serde(default)]
+    pub id: u64,
+    /// "log" (an OTel event) or "span".
+    pub kind: String,
+    /// Short event name (e.g. "api_request") or span name (e.g. "claude_code.llm_request").
+    pub name: String,
+    pub ts_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ts_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    pub session_id: String,
+    pub received_ms: i64,
+    #[serde(default)]
+    pub attrs: Map<String, Value>,
+    #[serde(default)]
+    pub resource: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Value>,
+    /// Span details (ids, status, span events).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<Value>,
+    /// Inline raw API body (OTEL_LOG_RAW_API_BODIES=1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    /// Path of the raw API body file (OTEL_LOG_RAW_API_BODIES=file:<dir>).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_ref: Option<String>,
+    /// Compact summary of the raw API body, used for the row view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Value>,
+}
+
+pub const UNKNOWN_SESSION: &str = "unknown";
+
+fn session_of(attrs: &Map<String, Value>, resource: &Map<String, Value>) -> String {
+    fn id(m: &Map<String, Value>) -> Option<&str> {
+        m.get("session.id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    }
+    id(attrs)
+        .or_else(|| id(resource))
+        .unwrap_or(UNKNOWN_SESSION)
+        .to_string()
+}
+
+fn as_i64(v: Option<&Value>) -> Option<i64> {
+    match v? {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn ns_to_ms(ns: u64) -> Option<i64> {
+    (ns > 0).then_some((ns / 1_000_000) as i64)
+}
+
+pub fn from_log(r: RawLog, now_ms: i64) -> Event {
+    let mut attrs = r.attrs;
+    let name = attrs
+        .get("event.name")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some(r.event_name.clone()).filter(|s| !s.is_empty()))
+        .or_else(|| r.body.as_ref().and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "log".to_string());
+    let name = name
+        .strip_prefix("claude_code.")
+        .unwrap_or(&name)
+        .to_string();
+
+    // The OTel log body is just the event name for Claude Code events; keep it only if it differs.
+    let body = r.body.filter(|b| match b.as_str() {
+        Some(s) => s.strip_prefix("claude_code.").unwrap_or(s) != name,
+        None => true,
+    });
+
+    let ts_ms = attrs
+        .get("event.timestamp")
+        .and_then(Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp_millis())
+        .or_else(|| ns_to_ms(r.time_ns))
+        .or_else(|| ns_to_ms(r.observed_ns))
+        .unwrap_or(now_ms);
+
+    let seq = as_i64(attrs.get("event.sequence"));
+    let session_id = session_of(&attrs, &r.resource);
+    if !r.severity.is_empty() {
+        attrs
+            .entry("otel.severity")
+            .or_insert(Value::String(r.severity));
+    }
+    if !r.scope.is_empty() {
+        attrs.entry("otel.scope").or_insert(Value::String(r.scope));
+    }
+
+    Event {
+        id: 0,
+        kind: "log".into(),
+        name,
+        ts_ms,
+        end_ts_ms: None,
+        seq,
+        session_id,
+        received_ms: now_ms,
+        attrs,
+        resource: r.resource,
+        body,
+        span: None,
+        payload: None,
+        payload_ref: None,
+        summary: None,
+    }
+}
+
+pub fn from_span(s: RawSpan, now_ms: i64) -> Event {
+    let session_id = session_of(&s.attrs, &s.resource);
+    let ts_ms = ns_to_ms(s.start_ns).unwrap_or(now_ms);
+    Event {
+        id: 0,
+        kind: "span".into(),
+        name: s.name,
+        ts_ms,
+        end_ts_ms: ns_to_ms(s.end_ns),
+        seq: None,
+        session_id,
+        received_ms: now_ms,
+        attrs: s.attrs,
+        resource: s.resource,
+        body: None,
+        span: Some(json!({
+            "trace_id": s.trace_id,
+            "span_id": s.span_id,
+            "parent_span_id": s.parent_span_id,
+            "kind": s.kind,
+            "scope": s.scope,
+            "status": s.status,
+            "events": s.events,
+        })),
+        payload: None,
+        payload_ref: None,
+        summary: None,
+    }
+}
+
+impl Event {
+    pub fn is_body_event(&self) -> bool {
+        self.kind == "log" && (self.name == "api_request_body" || self.name == "api_response_body")
+    }
+
+    /// Compute `summary` from a raw API body.
+    pub fn summarize(&mut self, body: &Value) {
+        self.summary = Some(if self.name == "api_request_body" {
+            request_summary(body)
+        } else {
+            response_summary(body)
+        });
+    }
+
+    /// A light version for the browser list: no raw body, long strings truncated.
+    pub fn lite_json(&self) -> Value {
+        let has_payload = self.payload.is_some() || self.payload_ref.is_some();
+        let summary = self.summary.clone();
+        let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
+        let mut truncated = false;
+        if let Value::Object(o) = &mut v {
+            o.remove("payload");
+            o.remove("summary");
+            for (_, val) in o.iter_mut() {
+                truncate_strings(val, 600, &mut truncated);
+            }
+            o.insert("has_payload".into(), Value::Bool(has_payload));
+            o.insert("truncated".into(), Value::Bool(truncated));
+            if let Some(s) = summary {
+                o.insert("summary".into(), s);
+            }
+        }
+        v
+    }
+}
+
+fn truncate_strings(v: &mut Value, max: usize, truncated: &mut bool) {
+    match v {
+        Value::String(s) => {
+            if s.chars().count() > max {
+                *s = preview(s, max);
+                *truncated = true;
+            }
+        }
+        Value::Array(a) => a
+            .iter_mut()
+            .for_each(|x| truncate_strings(x, max, truncated)),
+        Value::Object(o) => o
+            .values_mut()
+            .for_each(|x| truncate_strings(x, max, truncated)),
+        _ => {}
+    }
+}
+
+pub fn preview(s: &str, max: usize) -> String {
+    let mut out: String = s.chars().take(max).collect();
+    if out.len() < s.len() {
+        out.push('…');
+    }
+    out
+}
+
+// ---------- API body summaries ----------
+
+fn content_blocks(content: &Value) -> Vec<Value> {
+    match content {
+        Value::String(s) => vec![json!({"type": "text", "text": s})],
+        Value::Array(a) => a.clone(),
+        _ => vec![],
+    }
+}
+
+fn request_summary(p: &Value) -> Value {
+    let Value::Object(_) = p else {
+        return json!({"unparsed": true, "model": sniff_model(p)});
+    };
+    let msgs = p
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut last_user_text = None;
+    let mut tool_results = 0;
+    if let Some(m) = msgs
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+    {
+        let mut texts = vec![];
+        for b in content_blocks(m.get("content").unwrap_or(&Value::Null)) {
+            match b.get("type").and_then(Value::as_str) {
+                Some("text") => texts.push(
+                    b.get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                ),
+                Some("tool_result") => tool_results += 1,
+                _ => {}
+            }
+        }
+        last_user_text = texts
+            .iter()
+            .rev()
+            .find(|t| !t.trim_start().starts_with("<system-reminder>"))
+            .or(texts.last())
+            .map(|t| preview(t.trim(), 300));
+    }
+    let system_chars: usize = match p.get("system") {
+        Some(Value::String(s)) => s.len(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .map(str::len)
+            .sum(),
+        _ => 0,
+    };
+    json!({
+        "model": p.get("model"),
+        "max_tokens": p.get("max_tokens"),
+        "stream": p.get("stream"),
+        "n_messages": msgs.len(),
+        "n_tools": p.get("tools").and_then(Value::as_array).map(Vec::len).unwrap_or(0),
+        "system_chars": system_chars,
+        "thinking": p.get("thinking").and_then(|t| t.get("type")),
+        // Whether the request let the API retry a refusal on another model.
+        "fallbacks": p.get("fallbacks"),
+        "last_user_text": last_user_text,
+        "last_user_tool_results": tool_results,
+        // A "continue" request sends only the new messages and names the assistant message it
+        // builds on. Calls running in parallel build on the same one; the next call does not.
+        "previous_message_id": p.pointer("/thread/previous_message_id").and_then(Value::as_str),
+        "fingerprint": request_fingerprint(p),
+    })
+}
+
+/// Identifies what a request asks for: model, system prompt, tools and the whole conversation.
+/// A retry of a call sends the same values again; two different calls (another model, another
+/// system prompt, other messages) never share it, even when their last user message is the same.
+/// Settings that a retry may adjust (`max_tokens`, `thinking`, `metadata`) are left out. Keys are
+/// sorted by serde_json, so equal values give equal text. FNV-1a keeps the value stable across
+/// builds, because summaries are saved to disk.
+fn request_fingerprint(p: &Value) -> String {
+    let key = json!([
+        p.get("model"),
+        p.get("system"),
+        p.get("tools"),
+        p.get("messages")
+    ]);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.to_string().bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn response_summary(p: &Value) -> Value {
+    let msg = match p {
+        Value::String(s) => match reconstruct_sse(s) {
+            Some(m) => m,
+            None => return json!({"unparsed": true, "model": sniff_model(p)}),
+        },
+        other => other.clone(),
+    };
+    let blocks = content_blocks(msg.get("content").unwrap_or(&Value::Null));
+    let mut texts = vec![];
+    let mut tool_uses = vec![];
+    let mut block_types = vec![];
+    let mut fallbacks = vec![];
+    for b in &blocks {
+        let t = b.get("type").and_then(Value::as_str).unwrap_or("?");
+        block_types.push(t.to_string());
+        match t {
+            "text" => texts.push(
+                b.get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+            // The API's server-side fallback marks each switch to another model with this block.
+            "fallback" => fallbacks.push(json!({
+                "from": b.pointer("/from/model"),
+                "to": b.pointer("/to/model"),
+            })),
+            "tool_use" | "server_tool_use" => {
+                let input = b.get("input").map(|i| i.to_string()).unwrap_or_default();
+                tool_uses.push(json!({
+                    "name": b.get("name"),
+                    "id": b.get("id"),
+                    "input": preview(&input, 300),
+                }));
+            }
+            _ => {}
+        }
+    }
+    // A `fallback_message` attempt in usage.iterations means a fallback model wrote the reply,
+    // also on sticky-routed turns, which carry no `fallback` block.
+    let fallback_served = msg
+        .pointer("/usage/iterations")
+        .and_then(Value::as_array)
+        .is_some_and(|its| {
+            its.iter()
+                .any(|i| i.get("type").and_then(Value::as_str) == Some("fallback_message"))
+        });
+    // Only a refusal fills stop_details: category, explanation, recommended_model.
+    let stop_details = msg.get("stop_details").filter(|d| !d.is_null());
+    json!({
+        "id": msg.get("id"),
+        "model": msg.get("model"),
+        "stop_reason": msg.get("stop_reason"),
+        "stop_details": stop_details,
+        "fallbacks": fallbacks,
+        "fallback_served": fallback_served,
+        "usage": msg.get("usage"),
+        "text": preview(texts.join("\n").trim(), 400),
+        "tool_uses": tool_uses,
+        "block_types": block_types,
+    })
+}
+
+/// Best-effort model extraction from truncated / unparseable bodies.
+fn sniff_model(p: &Value) -> Value {
+    let s = match p {
+        Value::String(s) => s.as_str(),
+        _ => return Value::Null,
+    };
+    let Some(i) = s.find("\"model\"") else {
+        return Value::Null;
+    };
+    let rest = &s[i + 7..];
+    let Some(q1) = rest.find('"') else {
+        return Value::Null;
+    };
+    let rest = &rest[q1 + 1..];
+    rest.find('"')
+        .map(|q2| Value::String(rest[..q2].to_string()))
+        .unwrap_or(Value::Null)
+}
+
+/// Rebuild a Messages API response from a raw SSE stream.
+fn reconstruct_sse(s: &str) -> Option<Value> {
+    let mut msg: Option<Value> = None;
+    let mut blocks: Vec<Value> = vec![];
+    let mut partial: Vec<String> = vec![];
+    for line in s.lines() {
+        let Some(d) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(d.trim()) else {
+            continue;
+        };
+        let idx = v.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        match v.get("type").and_then(Value::as_str) {
+            Some("message_start") => msg = v.get("message").cloned(),
+            Some("content_block_start") => {
+                while blocks.len() <= idx {
+                    blocks.push(Value::Null);
+                    partial.push(String::new());
+                }
+                blocks[idx] = v.get("content_block").cloned().unwrap_or(Value::Null);
+            }
+            Some("content_block_delta") => {
+                let (Some(b), Some(delta)) = (blocks.get_mut(idx), v.get("delta")) else {
+                    continue;
+                };
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => append(b, "text", delta.get("text")),
+                    Some("thinking_delta") => append(b, "thinking", delta.get("thinking")),
+                    Some("input_json_delta") => {
+                        if let Some(pj) = delta.get("partial_json").and_then(Value::as_str) {
+                            partial[idx].push_str(pj);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("message_delta") => {
+                if let (Some(Value::Object(m)), Some(Value::Object(delta))) =
+                    (msg.as_mut(), v.get("delta"))
+                {
+                    for (k, val) in delta {
+                        m.insert(k.clone(), val.clone());
+                    }
+                    if let Some(u) = v.get("usage") {
+                        m.insert("usage".into(), u.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut msg = msg?;
+    for (b, pj) in blocks.iter_mut().zip(partial) {
+        if !pj.is_empty()
+            && let (Value::Object(o), Ok(input)) = (b, serde_json::from_str::<Value>(&pj))
+        {
+            o.insert("input".into(), input);
+        }
+    }
+    msg.as_object_mut()?
+        .insert("content".into(), Value::Array(blocks));
+    Some(msg)
+}
+
+fn append(block: &mut Value, key: &str, add: Option<&Value>) {
+    let add = add.and_then(Value::as_str).unwrap_or("");
+    if let Value::Object(o) = block {
+        let cur = o.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        o.insert(key.into(), Value::String(cur + add));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_log(attrs: Value) -> RawLog {
+        RawLog {
+            resource: Map::new(),
+            scope: String::new(),
+            time_ns: 0,
+            observed_ns: 0,
+            severity: String::new(),
+            body: None,
+            attrs: attrs.as_object().cloned().unwrap_or_default(),
+            event_name: String::new(),
+        }
+    }
+
+    fn raw_span(name: &str, attrs: Value) -> RawSpan {
+        RawSpan {
+            resource: Map::new(),
+            scope: "scope".into(),
+            trace_id: "t1".into(),
+            span_id: "s1".into(),
+            parent_span_id: String::new(),
+            name: name.into(),
+            kind: 1,
+            start_ns: 5_000_000,
+            end_ns: 9_000_000,
+            attrs: attrs.as_object().cloned().unwrap_or_default(),
+            events: vec![],
+            status: None,
+        }
+    }
+
+    // ---------- from_log ----------
+
+    #[test]
+    fn log_name_comes_from_event_name_attr_without_prefix() {
+        let e = from_log(raw_log(json!({"event.name": "claude_code.api_request"})), 7);
+        assert_eq!(e.name, "api_request");
+        assert_eq!(e.kind, "log");
+    }
+
+    #[test]
+    fn log_name_falls_back_to_record_event_name_then_body_then_log() {
+        let mut r = raw_log(json!({}));
+        r.event_name = "claude_code.tool_result".into();
+        assert_eq!(from_log(r, 0).name, "tool_result");
+
+        let mut r = raw_log(json!({"event.name": ""}));
+        r.body = Some(json!("claude_code.user_prompt"));
+        let e = from_log(r, 0);
+        assert_eq!(e.name, "user_prompt");
+        // A body that only repeats the event name is dropped.
+        assert!(e.body.is_none());
+
+        assert_eq!(from_log(raw_log(json!({})), 0).name, "log");
+    }
+
+    #[test]
+    fn log_body_is_kept_when_it_says_more_than_the_name() {
+        let mut r = raw_log(json!({"event.name": "api_error"}));
+        r.body = Some(json!("something else"));
+        assert_eq!(from_log(r, 0).body, Some(json!("something else")));
+
+        let mut r = raw_log(json!({"event.name": "api_error"}));
+        r.body = Some(json!({"k": 1}));
+        assert_eq!(from_log(r, 0).body, Some(json!({"k": 1})));
+    }
+
+    #[test]
+    fn log_timestamp_prefers_event_timestamp_then_time_then_observed_then_now() {
+        let mut r = raw_log(json!({"event.timestamp": "2026-01-02T03:04:05.678Z"}));
+        r.time_ns = 1_000_000_000;
+        assert_eq!(from_log(r, 1).ts_ms, 1_767_323_045_678);
+
+        let mut r = raw_log(json!({"event.timestamp": "not a date"}));
+        r.time_ns = 2_000_000;
+        r.observed_ns = 3_000_000;
+        assert_eq!(from_log(r, 1).ts_ms, 2);
+
+        let mut r = raw_log(json!({}));
+        r.observed_ns = 3_000_000;
+        assert_eq!(from_log(r, 1).ts_ms, 3);
+
+        assert_eq!(from_log(raw_log(json!({})), 42).ts_ms, 42);
+    }
+
+    #[test]
+    fn log_sequence_parses_numbers_and_strings() {
+        assert_eq!(
+            from_log(raw_log(json!({"event.sequence": 5})), 0).seq,
+            Some(5)
+        );
+        assert_eq!(
+            from_log(raw_log(json!({"event.sequence": "6"})), 0).seq,
+            Some(6)
+        );
+        assert_eq!(
+            from_log(raw_log(json!({"event.sequence": 7.0})), 0).seq,
+            Some(7)
+        );
+        assert_eq!(
+            from_log(raw_log(json!({"event.sequence": "x"})), 0).seq,
+            None
+        );
+        assert_eq!(
+            from_log(raw_log(json!({"event.sequence": true})), 0).seq,
+            None
+        );
+    }
+
+    #[test]
+    fn session_id_comes_from_attrs_then_resource_then_unknown() {
+        assert_eq!(
+            from_log(raw_log(json!({"session.id": "a"})), 0).session_id,
+            "a"
+        );
+        let mut r = raw_log(json!({"session.id": ""}));
+        r.resource.insert("session.id".into(), json!("res"));
+        assert_eq!(from_log(r, 0).session_id, "res");
+        assert_eq!(from_log(raw_log(json!({})), 0).session_id, UNKNOWN_SESSION);
+    }
+
+    #[test]
+    fn severity_and_scope_are_kept_as_attributes_without_overwriting() {
+        let mut r = raw_log(json!({"otel.scope": "mine"}));
+        r.severity = "INFO".into();
+        r.scope = "com.anthropic.claude_code".into();
+        let e = from_log(r, 0);
+        assert_eq!(e.attrs["otel.severity"], json!("INFO"));
+        assert_eq!(e.attrs["otel.scope"], json!("mine"));
+        assert_eq!(e.received_ms, 0);
+    }
+
+    // ---------- from_span ----------
+
+    #[test]
+    fn span_keeps_ids_times_and_status() {
+        let mut s = raw_span("claude_code.llm_request", json!({"session.id": "sess"}));
+        s.status = Some(json!({"code": 2}));
+        let e = from_span(s, 99);
+        assert_eq!(e.kind, "span");
+        assert_eq!(e.name, "claude_code.llm_request");
+        assert_eq!(e.session_id, "sess");
+        assert_eq!(e.ts_ms, 5);
+        assert_eq!(e.end_ts_ms, Some(9));
+        let span = e.span.unwrap();
+        assert_eq!(span["trace_id"], "t1");
+        assert_eq!(span["span_id"], "s1");
+        assert_eq!(span["status"]["code"], 2);
+    }
+
+    #[test]
+    fn span_without_times_uses_now_and_no_end() {
+        let mut s = raw_span("x", json!({}));
+        s.start_ns = 0;
+        s.end_ns = 0;
+        let e = from_span(s, 77);
+        assert_eq!(e.ts_ms, 77);
+        assert_eq!(e.end_ts_ms, None);
+        assert_eq!(e.session_id, UNKNOWN_SESSION);
+    }
+
+    // ---------- is_body_event / lite_json ----------
+
+    #[test]
+    fn only_body_logs_are_body_events() {
+        let mut e = from_log(raw_log(json!({"event.name": "api_request_body"})), 0);
+        assert!(e.is_body_event());
+        e.name = "api_response_body".into();
+        assert!(e.is_body_event());
+        e.name = "api_request".into();
+        assert!(!e.is_body_event());
+        let s = from_span(raw_span("api_request_body", json!({})), 0);
+        assert!(!s.is_body_event());
+    }
+
+    #[test]
+    fn lite_json_drops_payload_truncates_and_keeps_summary() {
+        let mut e = from_log(
+            raw_log(
+                json!({"event.name": "api_request_body", "long": "x".repeat(700), "short": "ok"}),
+            ),
+            0,
+        );
+        e.payload = Some(json!({"huge": "body"}));
+        e.summary = Some(json!({"model": "m", "text": "y".repeat(700)}));
+        let v = e.lite_json();
+        assert!(v.get("payload").is_none());
+        assert_eq!(v["has_payload"], true);
+        assert_eq!(v["truncated"], true);
+        let long = v["attrs"]["long"].as_str().unwrap();
+        assert_eq!(long.chars().count(), 601);
+        assert!(long.ends_with('…'));
+        assert_eq!(v["attrs"]["short"], "ok");
+        // The summary is already compact and is sent as is.
+        assert_eq!(v["summary"]["text"].as_str().unwrap().len(), 700);
+    }
+
+    #[test]
+    fn lite_json_reports_payload_ref_and_no_truncation() {
+        let mut e = from_log(
+            raw_log(json!({"event.name": "api_response_body", "nested": [{"a": "b"}]})),
+            0,
+        );
+        e.payload_ref = Some("x.json".into());
+        let v = e.lite_json();
+        assert_eq!(v["has_payload"], true);
+        assert_eq!(v["truncated"], false);
+        assert_eq!(v["payload_ref"], "x.json");
+        assert!(v.get("summary").is_none());
+    }
+
+    #[test]
+    fn preview_counts_characters_not_bytes() {
+        assert_eq!(preview("héllo", 5), "héllo");
+        assert_eq!(preview("héllo", 2), "hé…");
+        assert_eq!(preview("", 3), "");
+    }
+
+    #[test]
+    fn stored_event_round_trips_through_json() {
+        let mut e = from_log(raw_log(json!({"event.name": "x", "session.id": "s"})), 3);
+        e.id = 9;
+        e.seq = Some(1);
+        let back: Event = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+        assert_eq!(back.id, 9);
+        assert_eq!(back.seq, Some(1));
+        assert_eq!(back.session_id, "s");
+        assert!(back.payload.is_none() && back.span.is_none());
+    }
+
+    // ---------- request summaries ----------
+
+    fn summarize(name: &str, body: Value) -> Value {
+        let mut e = from_log(raw_log(json!({"event.name": name})), 0);
+        e.summarize(&body);
+        e.summary.unwrap()
+    }
+
+    fn request(messages: Value) -> Value {
+        json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1000,
+            "stream": true,
+            "system": [{"type": "text", "text": "abc"}, {"type": "text", "text": "de"}],
+            "tools": [{"name": "Bash"}, {"name": "Read"}],
+            "thinking": {"type": "enabled"},
+            "messages": messages,
+        })
+    }
+
+    #[test]
+    fn request_summary_reads_model_counts_and_last_user_text() {
+        let s = summarize(
+            "api_request_body",
+            request(json!([
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1"},
+                    {"type": "tool_result", "tool_use_id": "t2"},
+                    {"type": "text", "text": "  the real question  "},
+                    {"type": "text", "text": "<system-reminder>noise</system-reminder>"},
+                ]},
+            ])),
+        );
+        assert_eq!(s["model"], "claude-opus-5-5");
+        assert_eq!(s["max_tokens"], 1000);
+        assert_eq!(s["stream"], true);
+        assert_eq!(s["n_messages"], 3);
+        assert_eq!(s["n_tools"], 2);
+        assert_eq!(s["system_chars"], 5);
+        assert_eq!(s["thinking"], "enabled");
+        assert_eq!(s["last_user_text"], "the real question");
+        assert_eq!(s["last_user_tool_results"], 2);
+        assert_eq!(s["fingerprint"].as_str().unwrap().len(), 16);
+        assert_eq!(s["previous_message_id"], Value::Null);
+    }
+
+    #[test]
+    fn request_summary_names_the_message_a_continue_request_builds_on() {
+        let mut body = request(json!([{"role": "user", "content": "next"}]));
+        body["thread"] = json!({"type": "continue", "previous_message_id": "msg_1"});
+        assert_eq!(
+            summarize("api_request_body", body.clone())["previous_message_id"],
+            "msg_1"
+        );
+        // A thread without a previous message (or a malformed one) names none.
+        body["thread"] = json!({"type": "new"});
+        assert_eq!(
+            summarize("api_request_body", body.clone())["previous_message_id"],
+            Value::Null
+        );
+        body["thread"] = json!({"previous_message_id": 7});
+        assert_eq!(
+            summarize("api_request_body", body)["previous_message_id"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn request_summary_falls_back_to_a_reminder_when_it_is_the_only_text() {
+        let s = summarize(
+            "api_request_body",
+            json!({"system": "sys", "messages": [{"role": "user", "content": "<system-reminder>only</system-reminder>"}]}),
+        );
+        assert_eq!(
+            s["last_user_text"],
+            "<system-reminder>only</system-reminder>"
+        );
+        assert_eq!(s["system_chars"], 3);
+        assert_eq!(s["n_tools"], 0);
+    }
+
+    #[test]
+    fn request_summary_cuts_long_user_text() {
+        let s = summarize(
+            "api_request_body",
+            request(json!([{"role": "user", "content": "z".repeat(400)}])),
+        );
+        assert_eq!(s["last_user_text"].as_str().unwrap().chars().count(), 301);
+    }
+
+    #[test]
+    fn request_summary_of_unparsed_body_sniffs_the_model() {
+        let s = summarize(
+            "api_request_body",
+            json!("{\"model\": \"claude-haiku-5-5\", \"messages\": [ …cut"),
+        );
+        assert_eq!(s["unparsed"], true);
+        assert_eq!(s["model"], "claude-haiku-5-5");
+
+        let s = summarize("api_request_body", json!("no model here"));
+        assert_eq!(s["model"], Value::Null);
+        let s = summarize("api_request_body", json!("\"model\" without quotes after"));
+        assert_eq!(s["model"], Value::Null);
+        let s = summarize("api_request_body", json!(42));
+        assert_eq!(s["model"], Value::Null);
+    }
+
+    fn fp(body: &Value) -> String {
+        summarize("api_request_body", body.clone())["fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_ignores_settings_a_retry_may_change() {
+        let a = request(json!([{"role": "user", "content": "hi"}]));
+        // Pinned value: summaries are saved to disk, so the hash must not change between builds.
+        assert_eq!(fp(&a), fp(&a.clone()));
+        let mut b = a.clone();
+        b["max_tokens"] = json!(5);
+        b["thinking"] = json!({"type": "disabled"});
+        b["metadata"] = json!({"user_id": "u"});
+        assert_eq!(fp(&a), fp(&b));
+        // Key order does not matter.
+        let reordered: Value = serde_json::from_str(
+            r#"{"messages":[{"content":"hi","role":"user"}],"tools":[{"name":"Bash"},{"name":"Read"}],"system":[{"text":"abc","type":"text"},{"text":"de","type":"text"}],"model":"claude-opus-5-5"}"#,
+        )
+        .unwrap();
+        assert_eq!(fp(&a), fp(&reordered));
+    }
+
+    #[test]
+    fn fingerprint_known_value() {
+        let body = json!({"model": "m", "messages": []});
+        // FNV-1a of `["m",null,null,[]]`.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in br#"["m",null,null,[]]"# {
+            h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_eq!(fp(&body), format!("{h:016x}"));
+    }
+
+    #[test]
+    fn fingerprint_differs_when_model_system_tools_or_any_message_differs() {
+        // Two parallel calls that share only the last user message must not match.
+        let base = request(json!([
+            {"role": "user", "content": "context A"},
+            {"role": "assistant", "content": "x"},
+            {"role": "user", "content": "same last message"},
+        ]));
+        let mut other_history = base.clone();
+        other_history["messages"][0]["content"] = json!("context B");
+        let mut other_model = base.clone();
+        other_model["model"] = json!("claude-sonnet-5-5");
+        let mut other_system = base.clone();
+        other_system["system"] = json!("other");
+        let mut other_tools = base.clone();
+        other_tools["tools"] = json!([]);
+        let f = fp(&base);
+        for other in [other_history, other_model, other_system, other_tools] {
+            assert_ne!(f, fp(&other));
+        }
+    }
+
+    // ---------- response summaries ----------
+
+    #[test]
+    fn response_summary_of_a_json_message() {
+        let s = summarize(
+            "api_response_body",
+            json!({
+                "id": "msg_1",
+                "model": "claude-opus-5-5",
+                "stop_reason": "tool_use",
+                "stop_details": null,
+                "usage": {"input_tokens": 3, "output_tokens": 4},
+                "content": [
+                    {"type": "thinking", "thinking": ""},
+                    {"type": "text", "text": "Let me look."},
+                    {"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "ls"}},
+                    {"type": "server_tool_use", "id": "tu2", "name": "web_search", "input": {"query": "q"}},
+                ],
+            }),
+        );
+        assert_eq!(s["id"], "msg_1");
+        assert_eq!(s["model"], "claude-opus-5-5");
+        assert_eq!(s["stop_reason"], "tool_use");
+        assert_eq!(s["stop_details"], Value::Null);
+        assert_eq!(s["usage"]["output_tokens"], 4);
+        assert_eq!(s["text"], "Let me look.");
+        assert_eq!(
+            s["block_types"],
+            json!(["thinking", "text", "tool_use", "server_tool_use"])
+        );
+        assert_eq!(
+            s["tool_uses"][0],
+            json!({"name": "Bash", "id": "tu1", "input": "{\"command\":\"ls\"}"})
+        );
+        assert_eq!(s["tool_uses"][1]["name"], "web_search");
+        assert_eq!(s["fallbacks"], json!([]));
+        assert_eq!(s["fallback_served"], false);
+    }
+
+    #[test]
+    fn response_summary_reports_refusal_and_fallbacks() {
+        let s = summarize(
+            "api_response_body",
+            json!({
+                "model": "claude-sonnet-5-5",
+                "stop_reason": "refusal",
+                "stop_details": {"category": "cyber", "explanation": "no", "recommended_model": "claude-haiku-5-5"},
+                "usage": {"iterations": [{"type": "message"}, {"type": "fallback_message"}]},
+                "content": [
+                    {"type": "fallback", "from": {"model": "claude-opus-5-5"}, "to": {"model": "claude-sonnet-5-5"}},
+                    {"type": "text", "text": "answer"},
+                ],
+            }),
+        );
+        assert_eq!(s["stop_details"]["recommended_model"], "claude-haiku-5-5");
+        assert_eq!(
+            s["fallbacks"],
+            json!([{"from": "claude-opus-5-5", "to": "claude-sonnet-5-5"}])
+        );
+        assert_eq!(s["fallback_served"], true);
+    }
+
+    #[test]
+    fn response_summary_with_string_content() {
+        let s = summarize("api_response_body", json!({"content": "  plain  "}));
+        assert_eq!(s["text"], "plain");
+        assert_eq!(s["block_types"], json!(["text"]));
+        let s = summarize("api_response_body", json!({"content": 5}));
+        assert_eq!(s["block_types"], json!([]));
+    }
+
+    #[test]
+    fn response_summary_rebuilds_an_sse_stream() {
+        let sse = [
+            r#"event: message_start"#,
+            r#"data: {"type":"message_start","message":{"id":"msg_s","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":10}}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#,
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hel"}}"#,
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"lo"}}"#,
+            r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu","name":"Read","input":{}}}"#,
+            r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":"}}"#,
+            r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"/a\"}"}}"#,
+            r#"data: {"type":"content_block_delta","index":9,"delta":{"type":"text_delta","text":"no such block"}}"#,
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"signature_delta"}}"#,
+            r#"data: not json"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ]
+        .join("\n");
+        let s = summarize("api_response_body", Value::String(sse));
+        assert_eq!(s["id"], "msg_s");
+        assert_eq!(s["stop_reason"], "tool_use");
+        assert_eq!(s["usage"], json!({"output_tokens": 7}));
+        assert_eq!(s["text"], "Hello");
+        assert_eq!(s["block_types"], json!(["thinking", "text", "tool_use"]));
+        assert_eq!(s["tool_uses"][0]["input"], "{\"file_path\":\"/a\"}");
+    }
+
+    #[test]
+    fn response_summary_of_text_that_is_not_a_stream() {
+        let s = summarize(
+            "api_response_body",
+            json!("{\"model\":\"claude-x\" truncated"),
+        );
+        assert_eq!(s["unparsed"], true);
+        assert_eq!(s["model"], "claude-x");
+    }
+
+    #[test]
+    fn sse_with_bad_tool_json_keeps_the_block_without_input() {
+        let sse = [
+            r#"data: {"type":"message_start","message":{"id":"m","content":[]}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"X"}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{cut"}}"#,
+        ]
+        .join("\n");
+        let s = summarize("api_response_body", Value::String(sse));
+        assert_eq!(s["tool_uses"][0]["input"], "");
+    }
+}

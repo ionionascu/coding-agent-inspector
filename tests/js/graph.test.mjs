@@ -1,0 +1,536 @@
+// The visual view's model (assets/graph.js): agents, models, tools and the arrows between them.
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { load, log, span, session, reset } from './harness.mjs';
+
+const NOW = 1_800_000_000_000;
+const app = load({ now: NOW });
+const { Graph } = app;
+const plain = v => JSON.parse(JSON.stringify(v));
+const same = (actual, expected) => assert.deepStrictEqual(plain(actual), expected);
+const graph = events => Graph.buildGraph(session(app, events));
+const agents = g => [...g.nodes.values()].filter(n => n.kind === 'agent').map(n => n.key).sort();
+const T = s => NOW - 60_000 + s * 1000;   // recent: within the running window
+beforeEach(reset);
+
+const X = 'a1111111111111111', Y = 'a2222222222222222', Z = 'a3333333333333333';
+
+// ------------------------------------------------------------------ agent identity
+
+test('canonAgent reduces a labeled id to the plain event id', () => {
+  assert.equal(Graph.canonAgent('acompact-3f2c1b4d5e6f7a80'), 'a3f2c1b4d5e6f7a80');
+  assert.equal(Graph.canonAgent('aside_question-3f2c1b4d'), 'a3f2c1b4d');
+  assert.equal(Graph.canonAgent('a3f2c1b4d5e6f7a80'), 'a3f2c1b4d5e6f7a80');
+  assert.equal(Graph.canonAgent('acompact-xyz'), 'acompact-xyz');   // no hex id: left alone
+  assert.equal(Graph.canonAgent(''), '');
+  assert.equal(Graph.canonAgent(null), null);
+  assert.equal(Graph.canonAgent(undefined), undefined);
+});
+
+test('one subagent is one icon with one set of totals, whether its calls came from logs or spans', () => {
+  const g = graph([
+    log('api_request', { agent_id: 'a3f2c1b4d5e6f7a80', request_id: 'r1', model: 'claude-haiku-5-5', input_tokens: 5, cost_usd: 0.1 }, { ts: T(1) }),
+    span('claude_code.llm_request', { agent_id: 'acompact-3f2c1b4d5e6f7a80', request_id: 'r2', model: 'claude-haiku-5-5', input_tokens: 7, success: true }, { ts: T(2) }),
+    span('claude_code.tool', { agent_id: 'acompact-3f2c1b4d5e6f7a80', parent_agent_id: undefined, tool_use_id: 'tu1', tool_name: 'Read', file_path: '/x' }, { ts: T(3) }),
+  ]);
+  same(agents(g), ['agent:a3f2c1b4d5e6f7a80']);
+  const n = g.nodes.get('agent:a3f2c1b4d5e6f7a80');
+  assert.equal(n.calls, 2);
+  assert.equal(n.cost, 0.1);
+  assert.equal(n.toolCalls, 1);
+  const up = g.edges.get('agent:a3f2c1b4d5e6f7a80>model:claude-haiku-5-5');
+  assert.equal(up.n, 2);
+  assert.equal(up.tin, 12);
+  assert.ok(g.edges.has('agent:a3f2c1b4d5e6f7a80>tool:read'));
+});
+
+test('graphEvents lets a span stand in only for calls no log event records', () => {
+  const evs = Graph.graphEvents([
+    log('api_request', { request_id: 'r1' }, { ts: 1 }),
+    span('claude_code.llm_request', { request_id: 'r1' }, { ts: 1 }),
+    span('claude_code.llm_request', { client_request_id: 'c2', success: 'false' }, { ts: 2 }),
+    span('claude_code.llm_request', { request_id: 'r3' }, { ts: 3, status: { code: 2 } }),
+    log('user_prompt', { 'prompt.id': 'p1', prompt: 'hi' }, { ts: 4 }),
+    span('claude_code.interaction', { 'prompt.id': 'p1', user_prompt: 'hi' }, { ts: 4 }),
+    span('claude_code.interaction', { 'prompt.id': 'p2', user_prompt: 'again', user_prompt_length: 5 }, { ts: 5 }),
+    span('claude_code.tool.blocked_on_user', {}, { ts: 6 }),
+  ]);
+  // A model call taken from a span is placed at the span's end (ts + 10 here), like api_request.
+  same(evs.map(e => [e.name, !!e.fromSpan, e.ts_ms]), [
+    ['api_request', false, 1], ['user_prompt', false, 4], ['user_prompt', true, 5], ['api_error', true, 12], ['api_error', true, 13]]);
+  assert.equal(evs[2].attrs.prompt, 'again');
+  assert.equal(evs[2].attrs.prompt_length, 5);
+});
+
+// ------------------------------------------------------------------ subagent parent
+
+test('a subagent keeps the parent of its earliest event; a later resume is a message arrow', () => {
+  const g = graph([
+    log('tool_decision', { tool_use_id: 'ag1', tool_name: 'Agent', decision: 'accept', tool_input: '{"subagent_type":"Explore","description":"look around","prompt":"Investigate the flaky test"}' }, { ts: T(0) }),
+    log('api_request', { agent_id: X, request_id: 'x1', model: 'm' }, { ts: T(1) }),
+    log('api_request', { agent_id: Y, request_id: 'y1', model: 'm' }, { ts: T(2) }),
+    log('tool_decision', { agent_id: Y, tool_use_id: 'sm1', tool_name: 'SendMessage', decision: 'accept', tool_input: `{"to":"${X}","message":"more"}` }, { ts: T(3) }),
+    log('tool_result', { agent_id: Y, tool_use_id: 'sm1', tool_name: 'SendMessage', success: 'true' }, { ts: T(4) }),
+    // Resumed by Y: parent_agent_id now names Y (in its labeled form, too).
+    log('api_request', { agent_id: X, parent_agent_id: 'aresume-2222222222222222', request_id: 'x2', model: 'm' }, { ts: T(5) }),
+  ]);
+  same(agents(g), [`agent:${X}`, `agent:${Y}`]);
+  const x = g.nodes.get(`agent:${X}`);
+  assert.equal(x.parentKey, 'main');
+  assert.equal(x.calls, 2);
+  // Paired with the only Agent call that fits.
+  assert.equal(x.type, 'Explore');
+  assert.equal(x.desc, 'look around');
+  assert.equal(g.edges.get(`main>agent:${X}`).n, 1);
+  const msg = g.edges.get(`agent:${Y}>agent:${X}`);
+  assert.equal(msg.n, 0);
+  assert.equal(msg.msgs, 1);
+  assert.equal(msg.l1, '1 message');
+  assert.ok(!g.edges.has(`agent:${Y}>tool:name:SendMessage`), 'a message to a known agent is not a tool call');
+});
+
+test('a subagent spawned by another subagent hangs under it, even if its first event is a weak tool_decision', () => {
+  const g = graph([
+    log('api_request', { agent_id: Y, request_id: 'y1' }, { ts: T(0) }),
+    // tool_decision is the first event to lose parent_agent_id when attributes are limited.
+    log('tool_decision', { agent_id: Z, tool_use_id: 't', tool_name: 'Read', decision: 'accept' }, { ts: T(1) }),
+    log('api_request', { agent_id: Z, parent_agent_id: Y, request_id: 'z1' }, { ts: T(2) }),
+  ]);
+  assert.equal(g.nodes.get(`agent:${Z}`).parentKey, `agent:${Y}`);
+  assert.equal(g.edges.get(`agent:${Y}>agent:${Z}`).n, 1);
+});
+
+test('a parent known only from parent_agent_id still gets an icon', () => {
+  const g = graph([log('api_request', { agent_id: Z, parent_agent_id: Y, request_id: 'z1' }, { ts: T(0) })]);
+  same(agents(g), [`agent:${Y}`, `agent:${Z}`]);
+  assert.equal(g.nodes.get(`agent:${Y}`).parentKey, 'main');
+});
+
+test('subagent status: done after subagent_completed, running again when resumed, placeholder before any event', () => {
+  const done = graph([
+    log('api_request', { agent_id: X, request_id: 'x1' }, { ts: T(1) }),
+    log('subagent_completed', { agent_id: X, agent_type: 'Plan', duration_ms: 3000, total_tool_uses: 4 }, { ts: T(2) }),
+  ]);
+  const n = done.nodes.get(`agent:${X}`);
+  assert.equal(n.status, 'done');
+  assert.equal(n.type, 'Plan');
+  const join = done.edges.get(`agent:${X}>main`);
+  assert.equal(join.l1, 'result');
+  assert.equal(join.l2, '3.0s · 4 tool uses');
+
+  const resumed = graph([
+    log('api_request', { agent_id: X, request_id: 'x1' }, { ts: T(1) }),
+    log('subagent_completed', { agent_id: X }, { ts: T(2) }),
+    log('api_request', { agent_id: X, request_id: 'x2' }, { ts: T(3) }),
+  ]);
+  assert.equal(resumed.nodes.get(`agent:${X}`).status, 'running');
+
+  const starting = graph([
+    log('tool_decision', { tool_use_id: 'ag1', tool_name: 'Task', decision: 'accept', tool_input: '{"description":"d"}' }, { ts: T(1) }),
+  ]);
+  const p = starting.nodes.get('agent:call:ag1');
+  assert.equal(p.sub, 'd');
+  assert.equal(p.status, 'running');
+});
+
+// ------------------------------------------------------------------ tool correlation
+
+test('a logged decision without a logged result is settled by its ended span; the logged parameters win', () => {
+  const g = graph([
+    log('tool_decision', { tool_use_id: 'tu1', tool_name: 'Bash', decision: 'accept', tool_parameters: '{"full_command":"cat a.txt > b.txt","description":"logged"}' }, { ts: T(1) }),
+    span('claude_code.tool', { tool_use_id: 'tu1', tool_name: 'Bash', full_command: 'cat a.txt > b.txt' }, { ts: T(1), end: T(2), spanId: 'p' }),
+    span('claude_code.tool.execution', { tool_use_id: 'tu1', success: false, error: 'exit 1', duration_ms: 5 }, { ts: T(1), end: T(2), parent: 'p' }),
+  ]);
+  const up = g.edges.get('main>tool:terminal'), down = g.edges.get('tool:terminal>main');
+  assert.equal(up.n, 1);
+  assert.equal(up.inflight, 0, 'the call must not stay running');
+  assert.equal(down.n, 1);
+  assert.equal(down.fails, 1);
+  const c = g.nodes.get('tool:terminal').list[0];
+  assert.equal(c.ok, false);
+  assert.equal(c.a.error, 'exit 1');
+  assert.match(c.a.tool_parameters, /"description":"logged"/);
+  // What the command names: Terminal -> Read files and Write / edit files.
+  same(g.edges.get('tool:terminal>tool:read').calls[0].files, ['a.txt']);
+  same(g.edges.get('tool:terminal>tool:write').calls[0].files, ['b.txt']);
+});
+
+test('a span-only tool call gets a decision and a result; a span blocked on a rejection gets neither result', () => {
+  const g = graph([
+    span('claude_code.tool', { tool_use_id: 'ok', tool_name: 'Grep' }, { ts: T(1), end: T(2) }),
+    span('claude_code.tool', { tool_use_id: 'no', tool_name: 'Edit' }, { ts: T(3), end: T(4), spanId: 'q' }),
+    span('claude_code.tool.blocked_on_user', { decision: 'reject' }, { ts: T(3), parent: 'q' }),
+  ]);
+  assert.equal(g.edges.get('tool:search>main').n, 1);
+  assert.equal(g.edges.get('main>tool:write').rejects, 1);
+  assert.ok(!g.edges.has('tool:write>main'));
+});
+
+test('a logged tool_result settles the call; its span adds nothing', () => {
+  const g = graph([
+    log('tool_decision', { tool_use_id: 'tu', tool_name: 'Read', decision: 'accept' }, { ts: T(1) }),
+    log('tool_result', { tool_use_id: 'tu', tool_name: 'Read', success: 'true', tool_result_size_bytes: 10 }, { ts: T(2) }),
+    span('claude_code.tool', { tool_use_id: 'tu', tool_name: 'Read' }, { ts: T(1), end: T(2), status: { code: 2 } }),
+  ]);
+  const down = g.edges.get('tool:read>main');
+  assert.equal(down.n, 1);
+  assert.equal(down.fails, 0);
+  assert.equal(down.bytes, 10);
+});
+
+test('a call without a result is running only within the running window', () => {
+  const recent = graph([log('tool_decision', { tool_use_id: 'a', tool_name: 'Read', decision: 'accept' }, { ts: T(1) })]);
+  assert.equal(recent.edges.get('main>tool:read').inflight, 1);
+  const old = graph([log('tool_decision', { tool_use_id: 'a', tool_name: 'Read', decision: 'accept' }, { ts: NOW - 3600e3 })]);
+  assert.equal(old.edges.get('main>tool:read').inflight, 0);
+});
+
+test('finishedTools ends a call only by a later send of the same agent and query source', () => {
+  const t = (id, ts, who = 'main', qsrc = 'repl_main_thread') => ({ id, ts, who, qsrc });
+  const sends = [{ ts: 5, who: 'main', qsrc: 'repl_main_thread' }, { ts: 9, who: 'main', qsrc: 'classifier' }, { ts: 3, who: X, qsrc: 'agent:custom' }];
+  same([...Graph.finishedTools([
+    t('later', 4),                        // the main thread sent at 5: over
+    t('same-instant', 5),                 // sent at the same instant: not after it
+    t('other-source', 6),                 // only the classifier sent after it
+    t('subagent', 2, X, 'agent:custom'),  // its own agent sent at 3: over
+    t('other-agent', 4, X, 'agent:custom'),
+    t('unknown-source', 1, 'main', null),
+  ], sends)].sort(), ['later', 'subagent']);
+  same([...Graph.finishedTools([t('a', 1)], [])], []);
+  assert.equal(Graph.sentAt({ name: 'api_request_body', ts_ms: 50, attrs: { duration_ms: 9 } }), 50);
+  assert.equal(Graph.sentAt({ name: 'api_request', ts_ms: 50, attrs: { duration_ms: '20' } }), 30);
+  assert.equal(Graph.sentAt({ name: 'api_error', ts_ms: 50, attrs: {} }), null);
+});
+
+test('a tool call whose result was never logged stops running once its agent sends its next request', () => {
+  const ask = (rq, ts, attrs = {}) => log('api_request', { request_id: rq, model: 'm', query_source: 'repl_main_thread', duration_ms: 1000, ...attrs }, { ts });
+  const decide = (tu, rq, ts, attrs = {}) => log('tool_decision', { tool_use_id: tu, request_id: rq, tool_name: 'Bash', decision: 'accept', ...attrs }, { ts });
+  const running = g => g.edges.get('main>tool:terminal').inflight;
+  // The request that asked for the tool ends after the decision, but was sent before it.
+  const asked = [ask('rq1', T(2)), decide('tu1', 'rq1', T(1.5)), decide('tu2', 'rq1', T(1.6))];
+  assert.equal(running(graph(asked)), 2, 'parallel calls of one response stay running');
+  // The next request of the main thread, by its body or by its api_request (end minus duration).
+  assert.equal(running(graph([...asked, log('api_request_body', { request_body_id: 'rb2', query_source: 'repl_main_thread' }, { ts: T(5) })])), 0);
+  const g = graph([...asked, ask('rq2', T(8), { duration_ms: 2000 })]);
+  assert.equal(running(g), 0);
+  same(g.nodes.get('tool:terminal').list.map(c => !!c.running), [false, false]);
+  // Calls of another query source (a permission classifier) or of a subagent say nothing about it.
+  assert.equal(running(graph([...asked, ask('rqc', T(8), { query_source: 'auto_mode_classifier' })])), 2);
+  assert.equal(running(graph([...asked, ask('rqx', T(8), { agent_id: X })])), 2);
+  // A subagent's tool call ends with that subagent's next request.
+  const sub = graph([ask('rs1', T(2), { agent_id: X, query_source: 'agent:custom' }), decide('tu9', 'rs1', T(1.5), { agent_id: X }),
+    ask('rs2', T(9), { agent_id: X, query_source: 'agent:custom' })]);
+  assert.equal(sub.edges.get(`agent:${X}>tool:terminal`).inflight, 0);
+});
+
+test('MCP tools are grouped by server', () => {
+  const g = graph([
+    log('tool_result', { tool_use_id: 'a', tool_name: 'mcp_tool', success: 'true', tool_parameters: '{"mcp_server_name":"github","mcp_tool_name":"list_prs"}' }, { ts: T(1) }),
+    log('tool_result', { tool_use_id: 'b', tool_name: 'mcp__slack__send', success: 'true' }, { ts: T(2) }),
+  ]);
+  assert.equal(g.nodes.get('tool:mcp:github').label, 'github (MCP)');
+  assert.equal(g.nodes.get('tool:mcp:github').list[0].label, 'list_prs');
+  assert.ok(g.nodes.has('tool:mcp:slack'));
+});
+
+// ------------------------------------------------------------------ model calls in flight
+
+const body = (rb, fp, ts, extra = {}) =>
+  log('api_request_body', { request_body_id: rb, model: 'm', ...extra }, { ts, summary: { model: 'm', fingerprint: fp, last_user_text: 'same last message' } });
+const inflight = g => g.edges.get('main>model:m')?.inflight ?? 0;
+
+test('a retry of the same request (same fingerprint) is one call in flight', () => {
+  assert.equal(inflight(graph([body('rb1', 'f1', T(1)), body('rb2', 'f1', T(2)), body('rb3', 'f1', T(3))])), 1);
+});
+
+test('parallel calls that share only the last user message each stay in flight', () => {
+  assert.equal(inflight(graph([body('rb1', 'fA', T(1)), body('rb2', 'fB', T(1)), body('rb3', 'fC', T(2))])), 3);
+});
+
+test('the same request from different agents or query sources is not a retry', () => {
+  const g = graph([body('rb1', 'f', T(1)), body('rb2', 'f', T(1), { query_source: 'compact' }), body('rb3', 'f', T(1), { agent_id: X })]);
+  assert.equal(inflight(g), 2);
+  assert.equal(g.edges.get(`agent:${X}>model:m`).inflight, 1);
+  assert.equal(g.nodes.get(`agent:${X}`).rec.inflight, 1);
+});
+
+test('a response body, an api_error or an api_request ends a call in flight', () => {
+  const g = graph([
+    body('rb1', 'f1', T(1)),
+    log('api_response_body', { request_body_id: 'rb1', request_id: 'r1' }, { ts: T(2) }),
+    body('rb2', 'f2', T(3)),
+    log('api_error', { model: 'm', duration_ms: 1000 }, { ts: T(4) }),
+    body('rb3', 'f3', T(5)),
+    log('api_request', { request_id: 'r3', model: 'm', duration_ms: 500 }, { ts: T(6) }),
+    body('rb4', 'f4', T(7)),
+  ]);
+  assert.equal(inflight(g), 1);
+  const e = g.edges.get('main>model:m');
+  assert.equal(e.errors, 1);
+  assert.equal(e.pl1, '⏳ 1 in flight');
+});
+
+// A "continue" request body: it names the assistant message it builds on.
+const cont = (rb, prev, ts, extra = {}) =>
+  log('api_request_body', { request_body_id: rb, model: 'm', ...extra }, { ts, summary: { model: 'm', n_messages: 1, previous_message_id: prev, fingerprint: 'f' + rb } });
+const answered = (rb, ts, extra = {}) => log('api_response_body', { request_body_id: rb, request_id: 'rq-' + rb, ...extra }, { ts });
+
+test('a call whose end was never logged is over once a later call of its agent has ended', () => {
+  // rb1 got no response event (the inspector was down); rb2 continues from a message never logged.
+  const g = graph([cont('rb1', 'msg_0', T(1)), cont('rb2', 'msg_lost', T(5)), answered('rb2', T(6))]);
+  assert.equal(inflight(g), 0);
+});
+
+test('a later call that has not ended yet does not end an earlier one', () => {
+  assert.equal(inflight(graph([cont('rb1', 'msg_0', T(1)), cont('rb2', 'msg_1', T(5))])), 2);
+});
+
+test('an ended call does not end the calls sent after it', () => {
+  assert.equal(inflight(graph([cont('rb1', 'msg_0', T(1)), answered('rb1', T(2)), cont('rb2', 'msg_1', T(3))])), 1);
+});
+
+test('parallel calls from the same place stay in flight when one of them ends', () => {
+  const g = graph([cont('rb1', 'msg_0', T(1)), cont('rb2', 'msg_0', T(2)), answered('rb2', T(3))]);
+  assert.equal(inflight(g), 1);
+  // Full requests: parallel calls send the same number of messages.
+  const full = (rb, n, ts) => log('api_request_body', { request_body_id: rb, model: 'm' }, { ts, summary: { model: 'm', n_messages: n, fingerprint: 'f' + rb } });
+  assert.equal(inflight(graph([full('rb1', 4, T(1)), full('rb2', 4, T(2)), answered('rb2', T(3))])), 1);
+  assert.equal(inflight(graph([full('rb1', 4, T(1)), full('rb2', 6, T(2)), answered('rb2', T(3))])), 0);
+});
+
+test('calls sent at the same instant never end each other', () => {
+  assert.equal(inflight(graph([cont('rb1', 'msg_0', T(1)), cont('rb2', 'msg_1', T(1)), answered('rb2', T(2))])), 1);
+});
+
+test('only the same agent and query source can move past a call', () => {
+  const g = graph([
+    cont('rb1', 'msg_0', T(1)),
+    cont('rb2', 'msg_1', T(2), { query_source: 'compact' }), answered('rb2', T(3), { query_source: 'compact' }),
+    cont('rb3', 'msg_2', T(2), { agent_id: X }), answered('rb3', T(3), { agent_id: X }),
+  ]);
+  assert.equal(inflight(g), 1);
+});
+
+test('a call ended by an api_error moves its agent past earlier calls too', () => {
+  // The api_error closes the nearest open body (rb2); rb1, sent earlier from another place, is then over.
+  const g = graph([cont('rb1', 'msg_0', T(1)), cont('rb2', 'msg_1', T(10)), log('api_error', { model: 'm', duration_ms: 500 }, { ts: T(11) })]);
+  assert.equal(inflight(g), 0);
+});
+
+test('a request without a known place in the conversation is never moved past', () => {
+  const g = graph([
+    log('api_request_body', { request_body_id: 'rb1', model: 'm' }, { ts: T(1) }),
+    cont('rb2', 'msg_1', T(2)), answered('rb2', T(3)),
+  ]);
+  assert.equal(inflight(g), 1);
+});
+
+test('supersededCalls needs only two later places to decide', () => {
+  const c = (id, ts, pos, ended = false) => ({ id, ts, who: 'main', qsrc: 'q', pos, ended });
+  same([...Graph.supersededCalls([c('a', 1, 'p1'), c('b', 2, 'p2', true), c('d', 3, 'p1', true), c('e', 4, 'p3', true)])].sort(), ['a']);
+  // Its own place among the later ended calls does not save it when another place is there too.
+  same([...Graph.supersededCalls([c('a', 1, 'p1'), c('b', 2, 'p1', true), c('d', 3, 'p2', true)])], ['a']);
+  same([...Graph.supersededCalls([c('a', 1, 'p1'), c('b', 2, 'p1', true)])], []);
+  same([...Graph.supersededCalls([c('a', 1, null), c('b', 2, 'p2', true)])], []);
+  assert.equal(Graph.convPos({ previous_message_id: 'm1', n_messages: 1 }), 'm:m1');
+  assert.equal(Graph.convPos({ n_messages: 0 }), 'n:0');
+  assert.equal(Graph.convPos({}), null);
+  assert.equal(Graph.convPos(undefined), null);
+});
+
+test('a prompt suggestion with no end is over once the next user prompt is logged', () => {
+  // Claude Code drafts the user's next prompt in the background and drops the draft, logging
+  // nothing, when the user sends a prompt of their own.
+  const suggest = (rb, ts) => body(rb, 'f' + rb, ts, { query_source: 'prompt_suggestion' });
+  const prompt = ts => log('user_prompt', { prompt: 'next' }, { ts });
+  assert.equal(inflight(graph([suggest('rb1', T(1))])), 1, 'no prompt yet: it may still be running');
+  assert.equal(inflight(graph([suggest('rb1', T(1)), prompt(T(5))])), 0);
+  // A prompt sent before the suggestion, or at the same instant, does not end it.
+  assert.equal(inflight(graph([prompt(T(0)), suggest('rb1', T(1))])), 1);
+  assert.equal(inflight(graph([prompt(T(1)), suggest('rb1', T(1))])), 1);
+  // Other query sources wait for their own end.
+  assert.equal(inflight(graph([body('rb1', 'f1', T(1), { query_source: 'repl_main_thread' }), prompt(T(5))])), 1);
+  // A prompt that came from a span (no log) counts too.
+  assert.equal(inflight(graph([suggest('rb1', T(1)), span('claude_code.interaction', { 'prompt.id': 'p9', user_prompt: 'next' }, { ts: T(5) })])), 0);
+});
+
+test('dismissedSuggestions keeps suggestions that ended or came after the last prompt', () => {
+  const c = (id, ts, qsrc = 'prompt_suggestion', ended = false) => ({ id, ts, qsrc, ended });
+  same([...Graph.dismissedSuggestions([c('a', 1), c('b', 3), c('c', 1, 'repl_main_thread'), c('d', 1, 'prompt_suggestion', true)], [2])], ['a']);
+  same([...Graph.dismissedSuggestions([c('a', 1)], [])], []);
+});
+
+test('a body older than the running window is not in flight', () => {
+  assert.equal(inflight(graph([body('rb1', 'f', NOW - 3600e3)])), 0);
+});
+
+test('a request without a fingerprint is never merged with another', () => {
+  const g = graph([
+    log('api_request_body', { request_body_id: 'a', model: 'm' }, { ts: T(1) }),
+    log('api_request_body', { request_body_id: 'b', model: 'm' }, { ts: T(1) }),
+  ]);
+  assert.equal(inflight(g), 2);
+});
+
+// ------------------------------------------------------------------ models, user, refusals
+
+test('model icons count calls, cost, errors, refusals and fallbacks', () => {
+  const g = graph([
+    log('user_prompt', { prompt: 'hi' }, { ts: T(0) }),
+    log('api_request', { request_id: 'r1', model: 'claude-opus-5-5', input_tokens: 100, cache_read_tokens: 50, cache_creation_tokens: 25, output_tokens: 10, cost_usd: 0.5 }, { ts: T(1) }),
+    log('assistant_response', { request_id: 'r1' }, { ts: T(1) }),
+    log('api_error', { request_id: 'r2', model: 'claude-opus-5-5' }, { ts: T(2) }),
+    log('api_refusal', { request_id: 'r3', model: 'claude-opus-5-5' }, { ts: T(3) }),
+    log('api_refusal', { request_id: 'r4', model: 'claude-opus-5-5', server_fallback_hop: true }, { ts: T(4) }),
+  ]);
+  const m = g.nodes.get('model:claude-opus-5-5');
+  assert.equal(m.label, 'Opus 5.5');
+  assert.equal(m.sub, '1 call · $0.500');
+  assert.equal(m.sub2, '1 error · 🚫 1 refused · ↪ 1 to fallback');
+  const up = g.edges.get('main>model:claude-opus-5-5');
+  assert.equal(up.l1, '175 tok');
+  assert.equal(up.l2, '1 call · 1 error · 🚫 1 refused · ↪ 1 to fallback');
+  assert.equal(g.edges.get('model:claude-opus-5-5>main').l1, '10 tok');
+  assert.equal(g.edges.get('user>main').l1, '1 prompt');
+  assert.equal(g.edges.get('main>user').l1, '1 reply');
+  assert.equal(g.nodes.get('main').sub, '1 call · $0.500');
+});
+
+test('modelShort', () => {
+  assert.equal(Graph.modelShort('claude-opus-5-5'), 'Opus 5.5');
+  assert.equal(Graph.modelShort('claude-opus-5-5[1m]'), 'Opus 5.5');
+  assert.equal(Graph.modelShort('claude-sonnet-4-5-20250929'), 'Sonnet 4.5');
+  assert.equal(Graph.modelShort('us.anthropic.claude-haiku-5-5-v1:0'), 'Haiku 5.5');
+  assert.equal(Graph.modelShort('claude-fable-5-2'), 'Fable 5.2');
+  assert.equal(Graph.modelShort('gpt-x'), 'gpt-x');
+  assert.equal(Graph.modelShort(''), 'unknown model');
+});
+
+// ------------------------------------------------------------------ terminal commands
+
+const fx = (cmd, ps = false) => {
+  const r = Graph.shellEffects(cmd, ps);
+  return Object.fromEntries(Object.entries(r).map(([k, v]) => [k, [...v].sort()]).filter(([, v]) => v.length));
+};
+
+test('shellEffects reads redirections and well-known programs', () => {
+  same(fx('cat a.txt b.txt > out.txt 2>&1'), { read: ['a.txt', 'b.txt'], write: ['out.txt'] });
+  same(fx('sort < in.txt >> log.txt 2>/dev/null'), { read: ['in.txt'], write: ['log.txt'] });
+  same(fx("sed -i '' 's/a/b/' src/x.js"), { write: ['src/x.js'] });
+  same(fx("sed -n '1,5p' notes.md"), { read: ['notes.md'] });
+  same(fx('grep -rn TODO src lib'), { search: ['lib', 'src'] });
+  same(fx('grep -r TODO'), { search: ['.'] });
+  same(fx('rg -t js foo'), { search: ['.'] });
+  same(fx('find . -name "*.rs" -fprint list.txt'), { search: ['.'], write: ['list.txt'] });
+  same(fx('cp -r a b dest/'), { read: ['a', 'b'], write: ['dest/'] });
+  same(fx('mv -t dir x y'), { write: ['dir', 'x', 'y'] });
+  same(fx('curl -sS -o page.html https://example.com/x'), { web: ['https://example.com/x'], write: ['page.html'] });
+  same(fx('curl -d @body.json -X POST https://api.example.com'), { read: ['body.json'], web: ['https://api.example.com'] });
+  same(fx('head -n 20 big.log | tail -5'), { read: ['big.log'] });
+  same(fx("jq -r '.name' package.json"), { read: ['package.json'] });
+  same(fx("awk -F, '{print $1}' data.csv"), { read: ['data.csv'] });
+  same(fx('chmod +x run.sh'), { write: ['run.sh'] });
+  same(fx('touch -r ref.txt new.txt'), { read: ['ref.txt'], write: ['new.txt'] });
+  same(fx('tee -a out.log < in.log'), { read: ['in.log'], write: ['out.log'] });
+});
+
+test('shellEffects follows prefixes, lists, substitutions, quotes and heredocs', () => {
+  same(fx('cd repo && sudo -u bob cat secret.txt; echo done'), { read: ['secret.txt'] });
+  same(fx('FOO=1 timeout 5 cat a.txt'), { read: ['a.txt'] });
+  same(fx('echo "$(cat inner.txt)" > "my file.txt"'), { read: ['inner.txt'], write: ['my file.txt'] });
+  same(fx('echo `cat old.txt`'), { read: ['old.txt'] });
+  same(fx("cat > script.sh <<'EOF'\ncat not-a-file.txt\nEOF\nchmod +x script.sh"), { write: ['script.sh'] });
+  same(fx('ls | xargs -I {} cat {}'), { search: ['.'] });
+  same(fx('# just a comment'), {});
+  same(fx('for f in *.txt; do wc -l "$f"; done'), { read: ['$f'] });
+  same(fx('echo a \\\n  > out.txt'), { write: ['out.txt'] });
+  same(fx(null), {});
+});
+
+test('shellEffects reads PowerShell cmdlets', () => {
+  same(fx('Get-Content -Path a.txt | Set-Content b.txt', true), { read: ['a.txt'], write: ['b.txt'] });
+  same(fx('Copy-Item src.txt -Destination C:\\out\\dst.txt', true), { read: ['src.txt'], write: ['C:\\out\\dst.txt'] });
+  same(fx('Get-ChildItem -Recurse', true), { search: ['.'] });
+  same(fx('Select-String -Pattern foo -Path *.log', true), { search: ['*.log'] });
+  same(fx('Invoke-WebRequest https://x.example -OutFile page.html', true), { web: ['https://x.example'], write: ['page.html'] });
+  same(fx('New-Item -Path dir -Name f.txt -ItemType File', true), { write: ['dir/f.txt'] });
+  same(fx('Remove-Item a.txt, b.txt', true), { write: ['a.txt', 'b.txt'] });
+  same(fx('Out-File -FilePath $null', true), {});
+  same(fx('"x" > out.txt 2> $null', true), { write: ['out.txt'] });
+  // A Unix-named alias without PowerShell parameters is the native program.
+  same(fx('cat notes.md', true), { read: ['notes.md'] });
+});
+
+// ------------------------------------------------------------------ values cut off by the websocket preview
+
+test('a cut-off tool_input still yields the fields that arrived whole', () => {
+  const g = graph([
+    log('tool_decision', { tool_use_id: 'ag1', tool_name: 'Agent', decision: 'accept',
+      tool_input: '{"description":"look \\"around\\"","run_in_background":false,"prompt":"Investigate the fla…' }, { ts: T(0) }),
+  ]);
+  assert.equal(g.nodes.get('agent:call:ag1').desc, 'look "around"');
+  assert.equal(g.nodes.get('agent:call:ag1').prompt, 'Investigate the fla…');
+});
+
+test('a cut-off terminal command is read from its full stored event once fetched', async () => {
+  const full = 'cat a.txt && cat b.txt > out.txt';
+  const fetched = [];
+  const app2 = load({ now: NOW, fetch: url => {
+    fetched.push(url);
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ id: 1, attrs: { tool_parameters: JSON.stringify({ full_command: full }) } }) });
+  } });
+  const dec = log('tool_decision', { tool_use_id: 't', tool_name: 'Bash', decision: 'accept',
+    tool_parameters: '{"full_command":"cat a.txt && cat b.t…' }, { ts: T(0), id: 1 });
+  dec.truncated = true;
+  const res = log('tool_result', { tool_use_id: 't', tool_name: 'Bash', success: 'true' }, { ts: T(1), id: 2 });
+  const s = { id: 's1', events: [dec, res], dirty: true };
+  app2.buildSession(s);
+  // Until the full text arrives, the preview is not read (it would name "b.t").
+  let g = app2.Graph.buildGraph(s);
+  assert.ok(!g.edges.has('tool:terminal>tool:read'));
+  same(fetched, ['/api/events/1']);
+  await new Promise(r => setImmediate(r));
+  g = app2.Graph.buildGraph(s);
+  same(g.edges.get('tool:terminal>tool:read').calls[0].files, ['a.txt', 'b.txt']);
+  same(g.edges.get('tool:terminal>tool:write').calls[0].files, ['out.txt']);
+  assert.equal(fetched.length, 1, 'fetched once');
+});
+
+test('SendMessage to the parent rides on the result arrow; to an unknown name it is an ordinary tool call', () => {
+  const g = graph([
+    log('api_request', { agent_id: X, request_id: 'x1' }, { ts: T(1) }),
+    log('tool_result', { agent_id: X, tool_use_id: 'm1', tool_name: 'SendMessage', success: 'true', tool_input: '{"to":"main","message":"status"}' }, { ts: T(2) }),
+    log('tool_result', { tool_use_id: 'm2', tool_name: 'SendMessage', success: 'true', tool_input: '{"to":"nobody","message":"?"}' }, { ts: T(3) }),
+    log('tool_result', { tool_use_id: 'm3', tool_name: 'SendMessage', success: 'true', tool_input: `{"recipient":"${X}"}` }, { ts: T(4) }),
+  ]);
+  const join = g.edges.get(`agent:${X}>main`);
+  assert.equal(join.cls, 'join');
+  assert.equal(join.msgs, 1);
+  assert.match(join.l2, /\+ 1 message$/);
+  assert.equal(g.edges.get('main>tool:name:SendMessage').n, 1);
+  // No `to`, but the input names a known agent id.
+  assert.equal(g.edges.get(`main>agent:${X}`).msgs, 1);
+});
+
+test('shellEffects: more programs and quoting', () => {
+  same(fx("jq --arg name v --slurpfile cfg conf.json '.x' in.json"), { read: ['conf.json', 'in.json'] });
+  same(fx('jq -n --args \'$ARGS\' a b'), {});
+  same(fx("yq -i '.a = 1' cfg.yaml"), { write: ['cfg.yaml'] });
+  same(fx('yq eval .a cfg.yaml'), { read: ['cfg.yaml'] });
+  same(fx('plutil -convert xml1 -o out.plist in.plist'), { read: ['in.plist'], write: ['out.plist'] });
+  same(fx('wget -O page.html -i urls.txt https://example.com'), { read: ['urls.txt'], web: ['https://example.com'], write: ['page.html'] });
+  same(fx('grep --file=patterns.txt -r .'), { read: ['patterns.txt'], search: ['.'] });
+  same(fx('echo "a \\"q\\" \\n" > "x\\$y.txt"'), { write: ['x$y.txt'] });
+  same(fx('echo $((1 + 2)) > n.txt'), { write: ['n.txt'] });
+  same(fx('uniq in.txt out.txt'), { read: ['in.txt'], write: ['out.txt'] });
+  same(fx('fd -e rs pattern src'), { search: ['src'] });
+  same(fx('tree -o tree.txt'), { search: ['.'], write: ['tree.txt'] });
+  same(fx('git status'), {});
+});
+
+test('shellEffects: PowerShell here-strings, comments and abbreviated parameters', () => {
+  same(fx("$s = @'\nnot > a file\n'@\nSet-Content -Pa notes.txt -Value $s", true), { write: ['notes.txt'] });
+  same(fx('<# block\ncomment #> Get-Content `\n  a.txt', true), { read: ['a.txt'] });
+  same(fx("Get-Content 'it''s.txt'", true), { read: ["it's.txt"] });
+  same(fx('C:\\tools\\curl.exe -o out.bin https://x.example', true), { web: ['https://x.example'], write: ['out.bin'] });
+});

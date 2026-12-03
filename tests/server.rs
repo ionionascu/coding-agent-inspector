@@ -1,0 +1,917 @@
+//! End-to-end tests: each one starts the real binary on free ports with a scratch data folder and
+//! talks to it the way Claude Code and the browser do (OTLP/HTTP POSTs and the websocket).
+
+use futures_util::StreamExt;
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+use prost::Message as _;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+
+// ---------------------------------------------------------------- server process
+
+struct Server {
+    child: Option<Child>,
+    ui: u16,
+    otlp: u16,
+    dir: PathBuf,
+    /// Lines the server printed to stdout, for tests that check its messages.
+    out: mpsc::Receiver<String>,
+    owns_dir: bool,
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn scratch_dir() -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let p = std::env::temp_dir().join(format!(
+        "cai-it-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p.canonicalize().unwrap()
+}
+
+impl Server {
+    fn start() -> Server {
+        let mut s = Server::start_in(scratch_dir());
+        s.owns_dir = true;
+        s
+    }
+
+    /// Ports are picked free but released before the server binds them, so another process can
+    /// take one first; the server then exits, and we try again with new ports.
+    fn start_in(dir: PathBuf) -> Server {
+        for _ in 0..5 {
+            if let Some(s) = Server::try_start(&dir) {
+                return s;
+            }
+        }
+        panic!("the server did not start");
+    }
+
+    fn try_start(dir: &Path) -> Option<Server> {
+        let (ui, otlp) = (free_port(), free_port());
+        let mut child = Command::new(env!("CARGO_BIN_EXE_coding-agent-inspector"))
+            .args([
+                "--ui-port",
+                &ui.to_string(),
+                "--otlp-port",
+                &otlp.to_string(),
+                "--data-dir",
+            ])
+            .arg(dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start the server");
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let s = Server {
+            child: Some(child),
+            ui,
+            otlp,
+            dir: dir.to_path_buf(),
+            out: rx,
+            owns_dir: false,
+        };
+        // The banner ends with this line, printed once both ports are bound.
+        s.try_wait_for_output("Run Claude Code with").map(|_| s)
+    }
+
+    fn wait_for_output(&self, needle: &str) -> String {
+        self.try_wait_for_output(needle)
+            .unwrap_or_else(|| panic!("server never printed {needle:?}"))
+    }
+
+    /// None if the server exits or stays silent for 15 s first.
+    fn try_wait_for_output(&self, needle: &str) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.out.recv_timeout(left) {
+                Ok(line) if line.contains(needle) => return Some(line),
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn events_file(&self, session: &str) -> PathBuf {
+        self.dir.join("events").join(format!("{session}.jsonl"))
+    }
+
+    fn raw_dir(&self) -> PathBuf {
+        self.dir.join("raw-bodies")
+    }
+
+    /// Ctrl-C, then wait for a clean exit.
+    #[cfg(unix)]
+    fn interrupt(&mut self) -> std::process::ExitStatus {
+        let mut child = self.child.take().unwrap();
+        interrupt(&mut child).expect("server did not stop after SIGINT")
+    }
+}
+
+/// Sends SIGINT and waits up to 15 s for the process to exit.
+#[cfg(unix)]
+fn interrupt(child: &mut Child) -> Option<std::process::ExitStatus> {
+    Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Some(st) = child.try_wait().ok()? {
+            return Some(st);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            // A clean stop, so a coverage build of the server writes its profile.
+            #[cfg(unix)]
+            let stopped = interrupt(&mut c).is_some();
+            #[cfg(not(unix))]
+            let stopped = false;
+            if !stopped {
+                let _ = c.kill();
+            }
+            let _ = c.wait();
+        }
+        if self.owns_dir {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tiny HTTP client
+
+struct Resp {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Resp {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+}
+
+fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Resp {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+        req.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    // A request refused before its body is read (the Host check) closes the connection with that
+    // body unread, which resets it and can lose the answer. So the body waits for the server's
+    // "100 Continue", which it sends only once a handler starts reading it.
+    if !body.is_empty() {
+        req.push_str("Expect: 100-continue\r\n");
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    if !body.is_empty() {
+        let end = read_head(&mut s, &mut raw);
+        if raw.starts_with(b"HTTP/1.1 100 ") {
+            raw.drain(..end);
+            s.write_all(body).unwrap();
+        }
+    }
+    s.read_to_end(&mut raw).unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("response head");
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    let mut body = raw[split + 4..].to_vec();
+    if headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.contains("chunked"))
+    {
+        body = dechunk(&body);
+    }
+    Resp {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// Reads until `raw` holds a whole response head and returns the offset just past it.
+fn read_head(s: &mut TcpStream, raw: &mut Vec<u8>) -> usize {
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            return i + 4;
+        }
+        let n = s.read(&mut buf).unwrap();
+        assert!(n > 0, "connection closed before a response head");
+        raw.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn dechunk(mut b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let nl = b.windows(2).position(|w| w == b"\r\n").unwrap();
+        let n = usize::from_str_radix(std::str::from_utf8(&b[..nl]).unwrap().trim(), 16).unwrap();
+        if n == 0 {
+            return out;
+        }
+        out.extend(&b[nl + 2..nl + 2 + n]);
+        b = &b[nl + 4 + n..];
+    }
+}
+
+fn post_json(port: u16, path: &str, body: &Value) -> Resp {
+    http(
+        port,
+        "POST",
+        path,
+        &[("Content-Type", "application/json")],
+        body.to_string().as_bytes(),
+    )
+}
+
+// ---------------------------------------------------------------- OTLP payloads
+
+fn str_attr(k: &str, v: &str) -> Value {
+    json!({"key": k, "value": {"stringValue": v}})
+}
+
+/// One OTLP/JSON log record for a Claude Code event.
+fn log_record(session: &str, name: &str, seq: i64, extra: &[(&str, &str)]) -> Value {
+    let mut attrs = vec![
+        str_attr("event.name", name),
+        str_attr("session.id", session),
+        json!({"key": "event.sequence", "value": {"intValue": seq.to_string()}}),
+        str_attr(
+            "event.timestamp",
+            &format!("2026-12-01T10:00:{:02}.000Z", seq % 60),
+        ),
+    ];
+    attrs.extend(extra.iter().map(|(k, v)| str_attr(k, v)));
+    json!({"timeUnixNano": "1764583200000000000", "body": {"stringValue": format!("claude_code.{name}")}, "attributes": attrs})
+}
+
+fn logs(records: Vec<Value>) -> Value {
+    json!({"resourceLogs": [{
+        "resource": {"attributes": [str_attr("service.name", "claude-code")]},
+        "scopeLogs": [{"scope": {"name": "com.anthropic.claude_code.events"}, "logRecords": records}],
+    }]})
+}
+
+fn protobuf_logs(session: &str, name: &str, seq: i64) -> Vec<u8> {
+    let kv = |k: &str, v: any_value::Value| KeyValue {
+        key: k.into(),
+        value: Some(AnyValue { value: Some(v) }),
+        ..Default::default()
+    };
+    ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![LogRecord {
+                    time_unix_nano: 1_764_583_200_000_000_000 + seq as u64,
+                    event_name: format!("claude_code.{name}"),
+                    attributes: vec![
+                        kv("session.id", any_value::Value::StringValue(session.into())),
+                        kv("event.sequence", any_value::Value::IntValue(seq)),
+                        kv(
+                            "model",
+                            any_value::Value::StringValue("claude-opus-5-5".into()),
+                        ),
+                        kv("cost_usd", any_value::Value::DoubleValue(0.25)),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec()
+}
+
+fn span(session: &str, span_id: &str, name: &str) -> Value {
+    json!({"resourceSpans": [{
+        "resource": {"attributes": [str_attr("session.id", session)]},
+        "scopeSpans": [{"spans": [{
+            "traceId": "0af7651916cd43dd8448eb211c80319c", "spanId": span_id, "name": name,
+            "startTimeUnixNano": "1764583200000000000", "endTimeUnixNano": "1764583201000000000",
+            "attributes": [str_attr("tool_use_id", "toolu_1")],
+        }]}],
+    }]})
+}
+
+fn file_lines(p: &Path) -> Vec<Value> {
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+// ---------------------------------------------------------------- websocket
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn ws_connect(port: u16, origin: Option<&str>) -> Result<Ws, tungstenite::Error> {
+    let mut req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .unwrap();
+    if let Some(o) = origin {
+        req.headers_mut().insert("Origin", o.parse().unwrap());
+    }
+    tokio_tungstenite::connect_async(req)
+        .await
+        .map(|(ws, _)| ws)
+}
+
+async fn ws_next(ws: &mut Ws) -> Value {
+    let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .expect("websocket message in time")
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(msg.to_text().unwrap()).unwrap()
+}
+
+async fn ws_quiet(ws: &mut Ws, wait: Duration) -> bool {
+    tokio::time::timeout(wait, ws.next()).await.is_err()
+}
+
+fn names(events: &Value) -> Vec<String> {
+    events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+// ---------------------------------------------------------------- tests
+
+#[tokio::test]
+async fn serves_the_page_and_setup_info() {
+    let srv = Server::start();
+    let r = http(srv.ui, "GET", "/", &[], b"");
+    assert_eq!(r.status, 200);
+    assert!(String::from_utf8_lossy(&r.body).contains("<script src=\"/graph.js\"></script>"));
+    let r = http(srv.ui, "GET", "/graph.js", &[], b"");
+    assert_eq!(r.status, 200);
+    assert!(
+        r.header("content-type")
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+    let info = http(srv.ui, "GET", "/api/info", &[], b"").json();
+    assert_eq!(
+        info["otlp_endpoint"],
+        format!("http://127.0.0.1:{}", srv.otlp)
+    );
+    assert_eq!(
+        info["env"]["OTEL_LOG_RAW_API_BODIES"],
+        format!("file:{}", srv.raw_dir().display())
+    );
+    assert_eq!(http(srv.ui, "GET", "/api/events/1", &[], b"").status, 404);
+}
+
+#[tokio::test]
+async fn otlp_batches_are_stored_then_pushed_live() {
+    let srv = Server::start();
+    let origin = format!("http://127.0.0.1:{}", srv.ui);
+    let mut ws = ws_connect(srv.ui, Some(&origin)).await.unwrap();
+    let snap = ws_next(&mut ws).await;
+    assert_eq!(snap["type"], "snapshot");
+    assert_eq!(snap["events"], json!([]));
+
+    // http/protobuf, as Claude Code sends it by default.
+    let r = http(
+        srv.otlp,
+        "POST",
+        "/v1/logs",
+        &[("Content-Type", "application/x-protobuf")],
+        &protobuf_logs("sess-a", "api_request", 1),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("application/x-protobuf"));
+    assert!(r.body.is_empty());
+    // On disk by the time the batch is acknowledged.
+    let on_disk = file_lines(&srv.events_file("sess-a"));
+    assert_eq!(on_disk.len(), 1);
+    assert_eq!(on_disk[0]["name"], "api_request");
+    assert_eq!(on_disk[0]["attrs"]["cost_usd"], 0.25);
+
+    let live = ws_next(&mut ws).await;
+    assert_eq!(live["type"], "events");
+    assert_eq!(names(&live["events"]), vec!["api_request"]);
+    let id = live["events"][0]["id"].as_u64().unwrap();
+
+    // http/json works too.
+    let r = post_json(
+        srv.otlp,
+        "/v1/logs",
+        &logs(vec![log_record(
+            "sess-a",
+            "user_prompt",
+            2,
+            &[("prompt", "hi")],
+        )]),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("application/json"));
+    assert_eq!(r.body, b"{}");
+    assert_eq!(
+        names(&ws_next(&mut ws).await["events"]),
+        vec!["user_prompt"]
+    );
+
+    let full = http(srv.ui, "GET", &format!("/api/events/{id}"), &[], b"").json();
+    assert_eq!(full["session_id"], "sess-a");
+    assert_eq!(full["attrs"]["model"], "claude-opus-5-5");
+
+    // A new browser gets everything in its snapshot.
+    let mut ws2 = ws_connect(srv.ui, Some(&origin)).await.unwrap();
+    assert_eq!(
+        names(&ws_next(&mut ws2).await["events"]),
+        vec!["api_request", "user_prompt"]
+    );
+}
+
+#[tokio::test]
+async fn exporter_retries_create_no_duplicates() {
+    let srv = Server::start();
+    let mut ws = ws_connect(srv.ui, None).await.unwrap();
+    let _ = ws_next(&mut ws).await;
+
+    let batch = logs(vec![
+        log_record("s", "tool_result", 1, &[]),
+        log_record("s", "tool_decision", 2, &[]),
+    ]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &batch).status, 200);
+    assert_eq!(
+        ws_next(&mut ws).await["events"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &batch).status, 200);
+    assert!(
+        ws_quiet(&mut ws, Duration::from_millis(300)).await,
+        "a retried batch reached the browser again"
+    );
+
+    let sp = span("s", "b7ad6b7169203331", "claude_code.tool");
+    assert_eq!(post_json(srv.otlp, "/v1/traces", &sp).status, 200);
+    assert_eq!(post_json(srv.otlp, "/v1/traces", &sp).status, 200);
+    let got = ws_next(&mut ws).await;
+    assert_eq!(names(&got["events"]), vec!["claude_code.tool"]);
+    assert_eq!(got["events"][0]["kind"], "span");
+    assert!(ws_quiet(&mut ws, Duration::from_millis(300)).await);
+
+    assert_eq!(file_lines(&srv.events_file("s")).len(), 3);
+}
+
+#[tokio::test]
+async fn storage_error_answers_503_and_shows_nothing() {
+    let srv = Server::start();
+    let mut ws = ws_connect(srv.ui, None).await.unwrap();
+    let _ = ws_next(&mut ws).await;
+    // The user deletes the data folder and something takes its place: no write can succeed.
+    let events = srv.dir.join("events");
+    std::fs::remove_dir_all(&events).unwrap();
+    std::fs::write(&events, b"in the way").unwrap();
+
+    let batch = logs(vec![log_record("s", "api_request", 1, &[])]);
+    let r = post_json(srv.otlp, "/v1/logs", &batch);
+    assert_eq!(r.status, 503);
+    assert_eq!(r.header("retry-after"), Some("5"));
+    assert!(
+        ws_quiet(&mut ws, Duration::from_millis(300)).await,
+        "an event that is not on disk was shown"
+    );
+
+    // The exporter retries once the folder is usable again: stored and shown exactly once.
+    std::fs::remove_file(&events).unwrap();
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &batch).status, 200);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &batch).status, 200);
+    assert_eq!(
+        ws_next(&mut ws).await["events"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(file_lines(&srv.events_file("s")).len(), 1);
+}
+
+#[tokio::test]
+async fn restart_loads_what_is_left_on_disk() {
+    let dir = scratch_dir();
+    {
+        let srv = Server::start_in(dir.clone());
+        for (sid, seq) in [("keep", 1), ("drop", 2), ("keep", 3)] {
+            let b = logs(vec![log_record(sid, "api_request", seq, &[])]);
+            assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+        }
+        // Deleted by hand while running; the app keeps going and recreates what it needs.
+        std::fs::remove_file(srv.events_file("drop")).unwrap();
+        let b = logs(vec![log_record("new", "user_prompt", 4, &[])]);
+        assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+        // A damaged line must not stop the next start.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(srv.events_file("keep"))
+            .unwrap();
+        f.write_all(b"{\"kind\":\"log\",\"na").unwrap();
+    }
+    let srv = Server::start_in(dir.clone());
+    let mut ws = ws_connect(srv.ui, None).await.unwrap();
+    let snap = ws_next(&mut ws).await;
+    let mut got: Vec<(String, String)> = snap["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["session_id"].as_str().unwrap().into(),
+                e["name"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("keep".into(), "api_request".into()),
+            ("keep".into(), "api_request".into()),
+            ("new".into(), "user_prompt".into())
+        ]
+    );
+    drop(srv);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The Host check answers before the body is read and the connection then closes with the body
+/// unread, which resets it. The client must still get the 403 rather than a broken connection.
+/// A body larger than the socket buffers makes that happen every time.
+#[test]
+fn refused_post_with_unread_body_still_gets_its_status() {
+    let srv = Server::start();
+    let body = vec![b' '; 16 * 1024 * 1024];
+    let headers = [
+        ("Host", "evil.example"),
+        ("Content-Type", "application/json"),
+    ];
+    for _ in 0..3 {
+        assert_eq!(
+            http(srv.otlp, "POST", "/v1/logs", &headers, &body).status,
+            403
+        );
+    }
+}
+
+#[tokio::test]
+async fn refuses_untrusted_requests() {
+    let srv = Server::start();
+    let body = logs(vec![log_record("s", "api_request", 1, &[])]).to_string();
+
+    // DNS rebinding: a foreign Host is refused on both ports.
+    assert_eq!(
+        http(srv.ui, "GET", "/", &[("Host", "evil.example")], b"").status,
+        403
+    );
+    assert_eq!(
+        http(
+            srv.ui,
+            "GET",
+            "/api/info",
+            &[("Host", &format!("evil.example:{}", srv.ui))],
+            b""
+        )
+        .status,
+        403
+    );
+    let r = http(
+        srv.otlp,
+        "POST",
+        "/v1/logs",
+        &[
+            ("Host", "evil.example"),
+            ("Content-Type", "application/json"),
+        ],
+        body.as_bytes(),
+    );
+    assert_eq!(r.status, 403);
+    // localhost and [::1] are fine.
+    assert_eq!(
+        http(
+            srv.ui,
+            "GET",
+            "/api/info",
+            &[("Host", &format!("localhost:{}", srv.ui))],
+            b""
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http(
+            srv.ui,
+            "GET",
+            "/api/info",
+            &[("Host", &format!("[::1]:{}", srv.ui))],
+            b""
+        )
+        .status,
+        200
+    );
+    // The port is part of the check.
+    assert_eq!(
+        http(srv.ui, "GET", "/api/info", &[("Host", "127.0.0.1:1")], b"").status,
+        403
+    );
+
+    // Browsers on the OTLP port: any Origin, or a content type a form can send.
+    let r = http(
+        srv.otlp,
+        "POST",
+        "/v1/logs",
+        &[
+            ("Origin", &format!("http://127.0.0.1:{}", srv.ui)),
+            ("Content-Type", "application/json"),
+        ],
+        body.as_bytes(),
+    );
+    assert_eq!(r.status, 403);
+    for ct in [
+        "text/plain",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data",
+    ] {
+        let r = http(
+            srv.otlp,
+            "POST",
+            "/v1/logs",
+            &[("Content-Type", ct)],
+            body.as_bytes(),
+        );
+        assert_eq!(r.status, 415, "{ct}");
+    }
+    for path in ["/v1/traces", "/v1/metrics"] {
+        assert_eq!(
+            http(
+                srv.otlp,
+                "POST",
+                path,
+                &[("Content-Type", "text/plain")],
+                b"{}"
+            )
+            .status,
+            415
+        );
+        assert_eq!(
+            http(
+                srv.otlp,
+                "POST",
+                path,
+                &[("Content-Type", "application/json"), ("Origin", "null")],
+                b"{}"
+            )
+            .status,
+            403
+        );
+    }
+    assert!(
+        !srv.events_file("s").exists(),
+        "a refused request was stored"
+    );
+
+    // The websocket only for the inspector's own page (or a non-browser client without Origin).
+    match ws_connect(srv.ui, Some("http://evil.example")).await {
+        Err(tungstenite::Error::Http(resp)) => assert_eq!(resp.status(), 403),
+        other => panic!(
+            "cross-origin websocket was not refused: {:?}",
+            other.map(|_| ())
+        ),
+    }
+    assert!(
+        ws_connect(srv.ui, Some(&format!("http://localhost:{}", srv.ui)))
+            .await
+            .is_ok()
+    );
+    assert!(ws_connect(srv.ui, None).await.is_ok());
+}
+
+#[tokio::test]
+async fn bad_otlp_payloads_are_rejected_and_metrics_accepted() {
+    let srv = Server::start();
+    let j = [("Content-Type", "application/json")];
+    assert_eq!(
+        http(srv.otlp, "POST", "/v1/logs", &j, b"{not json").status,
+        400
+    );
+    assert_eq!(http(srv.otlp, "POST", "/v1/traces", &j, b"[").status, 400);
+    assert_eq!(http(srv.otlp, "POST", "/v1/metrics", &j, b"[").status, 400);
+    let pb = [("Content-Type", "application/x-protobuf")];
+    assert_eq!(
+        http(srv.otlp, "POST", "/v1/logs", &pb, &[0xff, 0xff, 0xff]).status,
+        400
+    );
+    let gz = [
+        ("Content-Type", "application/json"),
+        ("Content-Encoding", "gzip"),
+    ];
+    assert_eq!(
+        http(srv.otlp, "POST", "/v1/logs", &gz, b"not gzip").status,
+        400
+    );
+    assert_eq!(
+        http(srv.otlp, "POST", "/v1/traces", &gz, b"not gzip").status,
+        400
+    );
+    assert_eq!(
+        http(srv.otlp, "POST", "/v1/metrics", &gz, b"not gzip").status,
+        400
+    );
+
+    let m = json!({"resourceMetrics": [{"scopeMetrics": [{"metrics": [{"name": "claude_code.cost.usage"}]}]}]});
+    let r = post_json(srv.otlp, "/v1/metrics", &m);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, b"{}");
+    assert_eq!(http(srv.otlp, "POST", "/v1/metrics", &pb, b"").status, 200);
+    assert!(
+        !srv.dir.join("events").read_dir().unwrap().any(|_| true),
+        "metrics are not stored"
+    );
+
+    // gzip, as exporters may send it.
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(
+        logs(vec![log_record("gz", "api_request", 1, &[])])
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
+    let r = http(srv.otlp, "POST", "/v1/logs", &gz, &enc.finish().unwrap());
+    assert_eq!(r.status, 200);
+    assert_eq!(file_lines(&srv.events_file("gz")).len(), 1);
+}
+
+#[tokio::test]
+async fn raw_body_files_are_read_only_from_the_raw_bodies_folder() {
+    let dir = scratch_dir();
+    let srv = Server::start_in(dir.clone());
+    let raw = srv.raw_dir();
+    std::fs::write(
+        raw.join("req.json"),
+        json!({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "hello there"}]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(srv.dir.join("secret.json"), "{\"secret\":true}").unwrap();
+    let b = logs(vec![
+        log_record(
+            "s",
+            "api_request_body",
+            1,
+            &[
+                ("body_ref", raw.join("req.json").to_str().unwrap()),
+                ("request_body_id", "rb1"),
+            ],
+        ),
+        log_record(
+            "s",
+            "api_request_body",
+            2,
+            &[("body_ref", srv.dir.join("secret.json").to_str().unwrap())],
+        ),
+        log_record(
+            "s",
+            "api_request_body",
+            3,
+            &[("body_ref", "../secret.json")],
+        ),
+    ]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+
+    let stored = file_lines(&srv.events_file("s"));
+    // Stored relative to the raw-bodies folder.
+    assert_eq!(stored[0]["payload_ref"], "req.json");
+    assert_eq!(stored[0]["summary"]["last_user_text"], "hello there");
+    for (refused, why) in stored[1..]
+        .iter()
+        .zip(["outside the raw-bodies folder", "invalid body_ref"])
+    {
+        assert!(refused.get("payload_ref").is_none());
+        assert!(
+            refused["summary"]["unavailable"]
+                .as_str()
+                .unwrap()
+                .contains(why),
+            "{refused}"
+        );
+    }
+
+    let mut ws = ws_connect(srv.ui, None).await.unwrap();
+    let snap = ws_next(&mut ws).await;
+    let first = &snap["events"][0];
+    assert_eq!(first["has_payload"], true);
+    assert!(
+        first.get("payload").is_none(),
+        "bodies are fetched on demand, not pushed"
+    );
+    let full = http(
+        srv.ui,
+        "GET",
+        &format!("/api/events/{}", first["id"]),
+        &[],
+        b"",
+    )
+    .json();
+    assert_eq!(full["payload"]["model"], "claude-opus-5-5");
+
+    // A stored reference that tries to climb out is refused when read back, too.
+    let mut lines = file_lines(&srv.events_file("s"));
+    lines[0]["payload_ref"] = json!("../secret.json");
+    lines[0]["id"] = json!(0);
+    drop(ws);
+    drop(srv);
+    let out: String = lines.iter().map(|l| l.to_string() + "\n").collect();
+    std::fs::write(dir.join("events").join("s.jsonl"), out).unwrap();
+    let srv = Server::start_in(dir.clone());
+    let full = http(srv.ui, "GET", "/api/events/1", &[], b"").json();
+    assert!(full.get("payload").is_none());
+    assert!(
+        full["attrs"]["inspector.payload_error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid body reference")
+    );
+    drop(srv);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_finishes_writes_and_exits_cleanly() {
+    let mut srv = Server::start();
+    let b = logs(vec![log_record("s", "api_request", 1, &[])]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+    let st = srv.interrupt();
+    assert!(st.success(), "exit status {st:?}");
+    srv.wait_for_output("all events written to");
+    assert_eq!(file_lines(&srv.events_file("s")).len(), 1);
+}

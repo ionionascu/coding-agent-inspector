@@ -1,0 +1,11 @@
+/target/
+/data/
+/.claude/
+.env
+.env.*
+!.env.example
+.DS_Store
+*.p12
+*.password
+*.certSigningRequest
+/developerID_application.cer

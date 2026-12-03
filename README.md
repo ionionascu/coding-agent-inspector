@@ -1,0 +1,335 @@
+# Coding Agent Inspector
+
+By **Ion Ionascu** · [GitHub](https://github.com/ionionascu) · [LinkedIn](https://www.linkedin.com/in/ionionascu/)
+
+*An independent project, not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic.*
+
+Watch a coding agent session live in your browser. Open a model call to inspect its prompt, response, token usage, and cost, or follow the session graph to see which agent called each tool. The inspector runs locally and reads OpenTelemetry events. **Claude Code is the only supported agent in this alpha.**
+
+![Session list: three sessions, newest first. The third is expanded and lists its prompt, the model calls to Haiku 5.5 and Opus 5.5 with their tokens, cost and duration, and the Bash tool calls between them.](docs/images/session-list.png)
+
+*The list right after the page loads, with one session expanded. Each model call shows the agent that made it, the tools it asked for, the messages it sent, its tokens (cache in brackets), cost and duration. The Bash rows are the tool calls it asked for.*
+
+![Session graph, auto-arranged: Claude Code in the middle with its model calls to Opus 5.5 and Haiku 5.5, your prompts and its replies, and its calls to the Terminal, Read files, Write / edit files, Search files and Web tools.](docs/images/session-graph.png)
+
+*A session with Auto-arrange on. Claude Code sends most of its calls to Opus 5.5 and one to Haiku 5.5, and mostly works in the terminal. Grey arrows lead from the Terminal to the files and URLs its commands name.*
+
+**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.335** and **Firefox**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
+
+If you [report an issue](https://github.com/ionionascu/coding-agent-inspector/issues), include your OS, browser, Claude Code version, and inspector version. Use synthetic examples when sharing prompts, tool output, or screenshots.
+
+## Run your first session
+
+You need the Claude Code CLI, a browser, and two terminals. Use the latest Claude Code release. For a native installation, run `claude update`, then `claude --version`. If you installed Claude Code through a package manager, update it there. If the command is missing or you use the stable channel, see [Claude Code installation and updates](https://code.claude.com/docs/en/setup).
+
+**Download the inspector.** Open the [official GitHub Releases page](https://github.com/ionionascu/coding-agent-inspector/releases). Choose the newest published version, including a **Pre-release** if you want the latest alpha. Under **Assets**, download **SHA256SUMS** and the archive for your computer into a new folder named `inspector` in Downloads. The executable and launcher are inside the archive. If the release list is empty, use [Build from source](#build-from-source).
+
+| Computer | Choose the asset ending in |
+| --- | --- |
+| Mac with an Apple M-series chip | `-aarch64-apple-darwin.tar.gz` |
+| Windows PC with an Intel or AMD 64-bit processor | `-x86_64-pc-windows-msvc.zip` |
+| Linux PC with an Intel or AMD 64-bit processor and glibc (built on Ubuntu 24.04) | `-x86_64-unknown-linux-gnu.tar.gz` |
+
+On a Mac, **Apple menu → About This Mac** shows the chip or processor. Keep the downloaded archive intact for the checksum step. If your browser automatically extracts it, download it again with automatic extraction turned off.
+
+### macOS or Linux
+
+1. Open **Terminal** and run the block for your OS. Compare the hash on the first output line with the entry for your archive in `SHA256SUMS`. If they differ, discard that download.
+
+   **macOS**
+
+   ```sh
+   cd "$HOME/Downloads/inspector"
+   shasum -a 256 coding-agent-inspector-*.tar.gz
+   cat SHA256SUMS
+   ```
+
+   **Linux**
+
+   ```sh
+   cd "$HOME/Downloads/inspector"
+   sha256sum coding-agent-inspector-*.tar.gz
+   cat SHA256SUMS
+   ```
+
+2. Extract the inspector into your home folder and start it. Leave this terminal running.
+
+   ```sh
+   tar -xzf coding-agent-inspector-*.tar.gz -C "$HOME"
+   cd "$HOME/coding-agent-inspector"
+   ./coding-agent-inspector
+   ```
+
+   **On macOS**, the release workflow signs the executable with Developer ID and submits it to Apple for notarization. Connect to the internet on first launch so Gatekeeper can retrieve the ticket. Earlier releases and development CI downloads can still trigger an unidentified-developer warning. [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445).
+
+3. Open <http://127.0.0.1:7070> in your browser. In a **second terminal**, change into the project you want Claude to work on, then run the launcher by its full path. It keeps Claude in your project directory.
+
+   ```sh
+   "$HOME/coding-agent-inspector/claude-with-inspector.sh"
+   ```
+
+### Windows
+
+1. In **PowerShell**, check the download. Compare the printed hash with the entry for the same ZIP filename in `SHA256SUMS` (letter case does not matter). If it differs, discard that download.
+
+   ```powershell
+   Set-Location "$HOME/Downloads/inspector"
+   (Get-FileHash .\coding-agent-inspector-*.zip -Algorithm SHA256).Hash
+   Get-Content .\SHA256SUMS
+   ```
+
+2. Extract the inspector into your user folder and start it. Leave this PowerShell window running.
+
+   ```powershell
+   Expand-Archive -Path .\coding-agent-inspector-*.zip -DestinationPath $HOME
+   Set-Location "$HOME/coding-agent-inspector"
+   .\coding-agent-inspector.exe
+   ```
+
+   The executable has no Windows publisher signature. SmartScreen may warn about the download, and Smart App Control or your organization’s policy may block it. If blocked, use a locally permitted build from source or ask your administrator for an approved build. [Microsoft’s Smart App Control guide](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions).
+
+3. Open <http://127.0.0.1:7070> in your browser. Open a **second PowerShell window** in the project you want to work on and run the included launcher.
+
+   ```powershell
+   & "$HOME/coding-agent-inspector/claude-with-inspector.cmd"
+   ```
+
+### See your first call
+
+Give Claude a prompt such as `Reply with the word hello.` A session should appear in the browser. Click its **api** row to see the request, response, tokens, and cost. Both launchers accept Claude arguments such as `--resume`. If the page stays empty, check that it says **live**, that you started the inspector first, and that you started a fresh Claude process using the launcher.
+
+The launcher enables full prompt, response and tool-detail capture for that Claude process. The commands above keep it under `coding-agent-inspector/data` in your home folder. Treat it as private. Keep both services on loopback on a trusted computer. Exit the launched Claude session to stop writing raw body files. Then press **Ctrl+C** in the inspector terminal to finish pending writes and stop the server. To use it again, start the inspector from the same folder and launch Claude in a second terminal. To capture every Claude session without the launcher, see [Enable it for every Claude Code session](#enable-it-for-every-claude-code-session).
+
+## Build from source
+
+Build the inspector yourself if no release fits your computer, your system blocks the downloaded executable, or you want the latest code. These steps assume nothing is installed yet. You also need the Claude Code CLI (see [Run your first session](#run-your-first-session)). The UI is embedded in the binary, so the build produces a single executable.
+
+### 1. Install Git and Rust
+
+Building needs Git to download the source, a C linker, and the latest stable Rust toolchain. If you already have Git and Rust, run `rustup update stable` and go to step 2.
+
+**macOS**: in **Terminal**, install Apple's Command Line Tools, which include Git and the linker. Click **Install** in the window that opens and wait until it finishes. If it reports they are already installed, carry on.
+
+```sh
+xcode-select --install
+```
+
+Then install Rust. Press **Enter** to accept the default installation.
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+**Linux** (Debian or Ubuntu; on Fedora replace the first line with `sudo dnf install -y gcc curl git`): install the compiler tools, curl and Git, then Rust. Press **Enter** to accept the default installation.
+
+```sh
+sudo apt update && sudo apt install -y build-essential curl git
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+**Windows**: in **PowerShell**, install Git:
+
+```powershell
+winget install --id Git.Git -e
+```
+
+Then download **rustup-init.exe** (64-bit) from <https://rustup.rs> and run it. When it says the Visual Studio C++ prerequisites are missing, choose **1** (quick install), let the Visual Studio Installer finish, then press **Enter** to accept the default Rust installation.
+
+On every OS, **close the terminal and open a new one** so it finds the new tools. Check that `cargo --version` and `git --version` both print a version.
+
+### 2. Download and build
+
+The source goes into `coding-agent-inspector-src` in your home folder, apart from a release install. The first build downloads dependencies, so it needs the internet and takes a few minutes.
+
+**macOS or Linux**
+
+```sh
+git clone https://github.com/ionionascu/coding-agent-inspector.git "$HOME/coding-agent-inspector-src"
+cd "$HOME/coding-agent-inspector-src"
+cargo build --release --locked
+```
+
+**Windows (PowerShell)**
+
+```powershell
+git clone https://github.com/ionionascu/coding-agent-inspector.git "$HOME/coding-agent-inspector-src"
+Set-Location "$HOME/coding-agent-inspector-src"
+cargo build --release --locked
+```
+
+To build a published version instead of the latest code, run `git checkout <tag>` before `cargo build`, using the tag shown on the [Releases page](https://github.com/ionionascu/coding-agent-inspector/releases).
+
+### 3. Start it
+
+From the same folder, start the inspector and leave this terminal running:
+
+```sh
+./target/release/coding-agent-inspector          # macOS or Linux
+```
+
+```powershell
+.\target\release\coding-agent-inspector.exe      # Windows PowerShell
+```
+
+Open <http://127.0.0.1:7070>. In a **second terminal**, change into the project you want Claude to work on and run the launcher from the source folder by its full path:
+
+```sh
+"$HOME/coding-agent-inspector-src/claude-with-inspector.sh"            # macOS or Linux
+```
+
+```powershell
+& "$HOME/coding-agent-inspector-src/claude-with-inspector.cmd"         # Windows PowerShell
+```
+
+Then continue with [See your first call](#see-your-first-call). Captured data goes to `data/` in the source folder, which Git ignores. For server options, pass `--help` to the executable.
+
+### Update a source build
+
+Stop the inspector with **Ctrl+C** first (Windows can't replace a running executable), then fetch the latest code, rebuild and start it again:
+
+```sh
+cd "$HOME/coding-agent-inspector-src"
+git pull
+cargo build --release --locked
+```
+
+On Windows, use `Set-Location` instead of `cd`. Your `data/` folder is kept.
+
+### Ports and files
+
+Both ports listen on 127.0.0.1 and accept only `Host: 127.0.0.1`, `localhost` or `[::1]` (add others with `--allow-host`). The WebSocket accepts only the inspector's own page as `Origin`. The OTLP port refuses browser requests (any `Origin` header) and content types other than `application/x-protobuf` and `application/json`. It also refuses bodies over 512 MiB, before or after decompression. Raw body files are only read from inside the raw-bodies folder (`--raw-bodies-dir`, default `data/raw-bodies`), and references to them are stored relative to that folder.
+
+## Configure Claude Code manually
+
+To connect without a launcher, set the variables in the shell that starts Claude. The server prints them at startup, and the **Setup** button in the UI shows them too:
+
+```sh
+export CLAUDE_CODE_ENABLE_TELEMETRY=1
+export OTEL_LOGS_EXPORTER=otlp
+export OTEL_METRICS_EXPORTER=none
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf      # http/json also works; grpc does not
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export OTEL_LOGS_EXPORT_INTERVAL=1000
+export OTEL_LOG_USER_PROMPTS=1
+export OTEL_LOG_ASSISTANT_RESPONSES=1
+export OTEL_LOG_TOOL_DETAILS=1
+export OTEL_LOG_RAW_API_BODIES=file:/absolute/path/to/data/raw-bodies
+```
+
+`OTEL_LOG_RAW_API_BODIES=file:<dir>` writes complete request and response bodies to files. `=1` sends them inside the events instead, but cuts each one off at 60 KB, and full requests are usually larger than that.
+
+Optional: `CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 OTEL_TRACES_EXPORTER=otlp OTEL_LOG_TOOL_CONTENT=1` also sends trace spans, including tool output. The UI attaches each span to its API call or tool row. To list spans that belong to no row, tick **spans**.
+
+### Enable it for every Claude Code session
+
+The launcher and the `export` lines above affect only one Claude process. To send every session to the inspector, put the same variables in the `env` block of your Claude Code **user settings** file:
+
+| OS | User settings file |
+| --- | --- |
+| macOS / Linux | `~/.claude/settings.json` |
+| Windows | `%USERPROFILE%\.claude\settings.json` |
+
+If you set `CLAUDE_CONFIG_DIR`, the file is `settings.json` in that folder instead. Use user settings, not project settings (`.claude/settings.json` in a repository): Claude Code ignores `OTEL_LOG_RAW_API_BODIES` in project settings.
+
+Create the file if it doesn't exist. If it already has an `env` block, add these keys to it rather than adding a second block. Settings files don't expand `~`, `$HOME` or `%USERPROFILE%`, so write the raw-bodies folder as an absolute path. It must be the folder the inspector reads, which is `data/raw-bodies` under the folder you start the inspector from (the server prints the exact line at startup). For the install in [Run your first session](#run-your-first-session) (for a [source build](#build-from-source), use `coding-agent-inspector-src` in place of `coding-agent-inspector`):
+
+**macOS / Linux** (replace `/Users/you` with your home folder, for example `/home/you` on Linux):
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+    "OTEL_LOGS_EXPORTER": "otlp",
+    "OTEL_METRICS_EXPORTER": "none",
+    "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+    "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318",
+    "OTEL_LOGS_EXPORT_INTERVAL": "1000",
+    "OTEL_LOG_USER_PROMPTS": "1",
+    "OTEL_LOG_ASSISTANT_RESPONSES": "1",
+    "OTEL_LOG_TOOL_DETAILS": "1",
+    "OTEL_LOG_RAW_API_BODIES": "file:/Users/you/coding-agent-inspector/data/raw-bodies"
+  }
+}
+```
+
+**Windows** (same keys; in JSON each backslash is written twice):
+
+```json
+    "OTEL_LOG_RAW_API_BODIES": "file:C:\\Users\\you\\coding-agent-inspector\\data\\raw-bodies"
+```
+
+The settings apply to Claude processes started after you save the file. Run plain `claude`; the launcher is no longer needed. Keep in mind:
+
+- **Every session is captured**, in every project, with full prompts, responses, tool arguments and API bodies. Treat the data folder as private.
+- **Start the inspector first, every time.** While it isn't running, Claude Code can't deliver events and they are lost, but it still writes raw body files to the folder above (see [What is and isn't captured](#what-is-and-isnt-captured)).
+- **To turn it off**, remove these keys from the `env` block and restart Claude Code.
+
+## Data
+
+Captured events and raw bodies can contain source code, file paths, shell commands, or credentials from a session. Git ignores the default `data/` directory. If you set `--data-dir` or `--raw-bodies-dir`, keep those paths outside the checkout or add them to your local Git excludes.
+
+- `data/events/<session-id>.jsonl` holds every received event, one JSON line each. The app loads these files when it starts.
+- `data/raw-bodies/` holds the raw API request and response files written by Claude Code (file mode).
+
+To clear the data, stop the app and delete the contents of `data/`. Deleting while it runs also works, but the UI still shows the old data until you restart.
+
+## What is and isn't captured
+
+The inspector shows the events that Claude Code sends to it over OTLP, and nothing else. In particular:
+
+- **Start the inspector before Claude Code.** If the inspector is not running, Claude Code cannot deliver its events and they are lost. In file mode, Claude Code still writes the request and response files to `data/raw-bodies/`, plus a line in `data/raw-bodies/index.jsonl`. The inspector does not read these at startup, so those calls stay missing from the page even after a restart. Recovering them from `index.jsonl` is possible but not built.
+- **Response bodies exist only for successful calls.** A failed call appears as an `api_error` event (status, error, attempt count) with no response body. A refusal arrives as an `api_refusal` event, and its body (when bodies are logged) carries `stop_details`.
+- **Extended thinking is redacted** by Claude Code in both request and response bodies, so the thinking text is not available.
+- **Some content needs its flag:** prompts need `OTEL_LOG_USER_PROMPTS`, assistant text needs `OTEL_LOG_ASSISTANT_RESPONSES`, tool arguments need `OTEL_LOG_TOOL_DETAILS`, and bodies need `OTEL_LOG_RAW_API_BODIES`. `claude-with-inspector.sh` sets all four.
+- **Tool kinds and command targets are the inspector's guesses.** Claude Code doesn't say whether a call reads files, writes them or goes to the web. The [visual view](#visual-view) decides from lists built into the inspector: tool names for the tool icons, and programs and their options for the files and URLs a terminal command names. These lists can be incomplete or out of date, so a call can land in the wrong group or a target can be missed or mislabelled.
+- **Metrics are accepted but not shown.**
+
+See [Claude Code monitoring](https://code.claude.com/docs/en/monitoring-usage) for the full list of events.
+
+## UI
+
+- The most recent session is at the top; inside a session, the newest row is at the bottom.
+- The list shows the 20 most recent sessions. **Show more** below the list adds 20 more, and **Show all** lists every one. With a filter, the limit counts the sessions that match.
+- Each row is one of these:
+  - **prompt**: a prompt you typed.
+  - **api**: one model call. Its request body, response body, `api_request` event (tokens, cost, duration) and `assistant_response` event are merged into one row.
+  - **tool**: one tool call, merging its `tool_decision` and `tool_result` events.
+  - **refused** (filled red badge, red edge): a model call that ended in a refusal (`api_refusal`, or `stop_reason: "refusal"` in the response body or span). The row shows the model that refused, the category, the explanation, and the model the API recommends retrying on (`stop_details.recommended_model`) when the body has them. Without raw bodies, only the category is logged, and only with `OTEL_LOG_TOOL_DETAILS=1`.
+  - **fallback** (yellow badge, yellow edge): a model refused and the API's server-side fallback had another model answer (`api_refusal` with `server_fallback_hop=true`, a `fallback` content block, a `fallback_message` attempt in `usage.iterations`, or a response model other than the one requested). The row reads "X refused → answered by Y". A `subagent_completed` event with `model_swapped=true` is marked the same way.
+  - Other events, such as compaction or errors.
+- Click a row to see the details: **Overview** (all attributes), **Request** (system prompt, tools and messages), **Response** (content blocks) and **Raw JSON**.
+- The session header counts refused and fallback calls. Type `refused` or `fallback` in the filter to list them.
+- Low-level plugin, MCP, hook and settings events are hidden until you tick **minor events**.
+- **Setup** opens by itself while there is no data, and closes by itself when the first session arrives, unless you opened or closed it yourself.
+
+### Visual view
+
+Each session header has a **◎ Visual** link (Cmd/Ctrl-click opens it in a new tab). It draws the session as a diagram and updates live while the session runs:
+
+- **Claude Code** in the middle, **You** on the left (prompts in, replies out).
+- One icon per **model**. Each agent has a pair of arrows to it: tokens sent (uncached input + cache read + cache write) and tokens received (output), summed over all its calls. Hover an arrow for the breakdown and cost. Refusals are counted apart from errors: *🚫 N refused* (the call ended in a refusal) and *↪ N to fallback* (another model answered), on the model that refused. A subagent served by more than one model shows *↪ switched model*.
+- One icon per **subagent**, placed under the agent that started it, with a *spawn* arrow and a *result* arrow (dashed while it still runs). Finished subagents stay, marked ✓. A subagent is finished when its `subagent_completed` event is newer than its latest activity, so a subagent resumed under the same id (for example by `SendMessage`) runs again. It stays under the agent that started it, even when another agent resumes it (Claude Code's `parent_agent_id` then names the resumer). The resume shows as that agent's message arrow. A background launch returns its Agent call at once, so that result doesn't count as the subagent finishing.
+- `SendMessage` to a subagent, addressed by its id or by the `name` its Agent call gave it, or to the main session (`to: "main"`), adds a message to the arrow between the two agents. A message to the agent that started the sender is counted on the sender's result arrow.
+- **Tools** grouped: Terminal (Bash and similar), Read files, Write / edit files, Search files, Web, Tasks / todos, Skills, Plan / questions, and one icon per **MCP server**. Claude Code doesn't log what kind of tool a call is, only its name, so the grouping comes from a list of tool names built into the inspector (for example `WebFetch` → Web, `Read` → Read files). A tool missing from the list gets its own icon under its name, and a tool that Claude Code renames or changes may land in the wrong group until the list is updated. All the calls between one agent and one tool icon share one arrow to the icon, labelled with the number of calls, and one arrow back with the number of results (tinted red when some failed). Hover an arrow to see its latest calls; click the icon for all of them.
+- **Terminal commands that name files** add grey arrows from the Terminal icon to Read files, Write / edit files, Search files and Web, labelled *read target*, *write target*, *search target* or *URL target* with the number of commands and the files they name. Claude Code logs only the command text (`full_command`, needs `OTEL_LOG_TOOL_DETAILS=1`), not the files a command opened. So the view reads the text: redirections (`> out.log`, `< in.txt`, here-documents), the operands and file options of well-known programs (`cat`, `head`, `sed`/`sed -i`, `awk`, `jq`, `sort -o`, `tee`, `cp`, `mv`, `rm`, `touch`, `grep`/`rg`, `find`/`ls`, `curl -o` …), commands inside `$( … )` and backticks (quoted or not), URLs, and for PowerShell the usual cmdlets and aliases (`Get-Content`, `Set-Content`, `Out-File`, `Copy-Item`, `Remove-Item`, `Select-String`, `Get-ChildItem`, `Invoke-WebRequest -OutFile` …). These are guesses from built-in lists of programs and their options, not facts. A program the lists don't know is skipped, and an unusual option or syntax can make the view call a file a read when it was written, mistake an argument for a file, or miss one. A command may also not have reached a target (`true || touch x`, an earlier failure). A command still waiting for its result is drawn as a separate dashed arrow. Commands longer than the websocket preview are read from the stored event. Files opened by a program or script itself (`python x.py`, `cargo build`, `git`) are not seen, and variables and globs stay as written. Click the Terminal icon for a table of every file named and how.
+- Between two icons there are at most two arrows in each direction: a solid one for finished calls and, while some are still in flight, a dashed moving one beside it with their count. In flight means a model request whose response hasn't arrived, or a tool call with no result yet. An arrow flashes when its numbers change.
+- Drag icons to move them (positions are kept per session in the browser), drag the background to pan, scroll to zoom, click an icon for details. **Reset layout** forgets the positions.
+- **Auto-arrange** (next to **Fit**) is a switch. While it is on, the view places the icons on a grid so that arrows cross as little as possible and don't run through icons or their labels, and the labels on the arrows don't cover icons or each other, keeping the drawing compact. It arranges again whenever a new icon or link appears, moving only the icons it has to. Dense sessions, where many agents use the same tools, can't always reach zero crossings. Dragging an icon turns the switch off, so your layout stays. The browser remembers the switch for all sessions.
+
+Claude Code's events don't say which Agent tool call started which subagent, so the view pairs them. The call must come from the same calling agent and come first, and its prompt and `subagent_type` must not contradict the subagent's first prompt (needs raw API bodies) or its type (known once one of its model calls ends). The view pairs a call whose prompt matches. Otherwise, once the type is known, it pairs the oldest call of that type. Otherwise it pairs a call only if just one fits. Until then, the subagent and the call's placeholder are shown apart, so a subagent never takes another call's description. Subagent ids (`agent_id`, `parent_agent_id`) need Claude Code v2.1.310 or later; older versions are grouped by subagent type. MCP server names need `OTEL_LOG_TOOL_DETAILS=1`. When only a trace span records a model call, tool call or prompt, the view uses the span (spans carry tokens but no cost). The same goes for the session totals and the list, where such a call gets its own API or tool row.
+
+## Tests
+
+```sh
+cargo test                          # Rust unit tests, and end-to-end tests against the built binary
+node --test tests/js/*.test.mjs               # the page's row and graph logic (Node 22 or later, no packages)
+cargo build && node --test tests/e2e/*.test.mjs   # the page in headless Chrome (skipped without Chrome; set CHROME)
+```
+
+The tests start their own instances on free ports with scratch data folders, so they leave a running inspector and its `data/` alone. Coverage: `cargo llvm-cov --summary-only` and `node --test --experimental-test-coverage tests/js/*.test.mjs`.
+
+For pull requests and bug reports, see [Contributing](CONTRIBUTING.md). For a confidential vulnerability report, see [Security](SECURITY.md).
+
+## License
+
+Copyright © 2026 Ion Ionascu. Coding Agent Inspector is distributed under the [MIT License](LICENSE) and is provided without warranty.
