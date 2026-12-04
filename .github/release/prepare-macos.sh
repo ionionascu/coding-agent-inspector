@@ -20,7 +20,7 @@ xcrun notarytool submit "$workspace/submission.zip" --wait --output-format json 
   --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" \
   | tee "$workspace/result.json"
 jq -e '.status == "Accepted"' "$workspace/result.json" >/dev/null
-COPYFILE_DISABLE=1 tar -czf "$workspace/release.tar.gz" -C "$workspace" "$name"
+python3 "$scripts/macos_archive.py" "$workspace/$name" "$workspace/release"
 mkdir "$workspace/check"
 tar -xzf "$workspace/release.tar.gz" -C "$workspace/check"
 cmp "$binary" "$workspace/check/$name/$name"

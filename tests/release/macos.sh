@@ -45,6 +45,12 @@ for scenario in accepted rejected service-error missing-password wrong-team; do
   case "$scenario" in
     accepted)
       NOTARY_STATUS=Accepted run_release
+      python3 - <<'PY'
+import tarfile
+with tarfile.open("release.tar.gz") as archive:
+    for member in archive:
+        assert (member.uid, member.gid, member.uname, member.gname) == (0, 0, "root", "wheel"), member.name
+PY
       mkdir extracted
       tar -xzf release.tar.gz -C extracted
       test -x extracted/coding-agent-inspector/coding-agent-inspector

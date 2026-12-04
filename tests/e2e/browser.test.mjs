@@ -63,8 +63,12 @@ async function waitFor(expr, what = expr, ms = 10000) {
   const end = Date.now() + ms;
   let last;
   while (Date.now() < end) {
-    last = await page.evaluate(expr).catch(e => e.message);
-    if (last) return last;
+    try {
+      last = await page.evaluate(expr);
+      if (last) return last;
+    } catch (error) {
+      last = error.message;
+    }
     await sleep(50);
   }
   assert.fail(`timed out waiting for ${what} (last value: ${JSON.stringify(last)})`);
@@ -107,6 +111,14 @@ after(async () => {
 const rows = sid => `[...document.querySelectorAll('section.session')].find(s => s.querySelector('.m')?.textContent.startsWith(${JSON.stringify(sid)}))`;
 const rowInfo = sid => `[...${rows(sid)}.querySelectorAll('.row')].map(r => r.querySelector('.badge').textContent + (r.classList.contains('open') ? ':open' : ''))`;
 const click = (sid, i) => page.evaluate(`${rows(sid)}.querySelectorAll('.row')[${i}].querySelector('.r-main').click()`);
+
+test('a browser wait retries a transient evaluation error', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const result = await waitFor(`(() => {
+    if (!window.waitRetried) { window.waitRetried = true; throw new Error('document not ready'); }
+    return 42;
+  })()`);
+  assert.equal(result, 42);
+});
 
 test('live list, row toggles and graph in a real browser', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const now = Date.now();
@@ -258,7 +270,7 @@ test('auto-arrange puts the icons on a grid, keeps arranging new icons, and stop
   await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'arrange me' }),
     rec(sid, 'api_request', now - 8000, { request_id: 'q1', model: 'claude-opus-5-5', input_tokens: 10, output_tokens: 5 }),
     rec(sid, 'tool_result', now - 7000, { tool_use_id: 'u1', request_id: 'q1', tool_name: 'Read', success: 'true' }));
-  await page.evaluate(`location.hash = '#/graph/${sid}'`);
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
   const icon = key => `document.querySelector('#gNodes > g[data-key=${JSON.stringify(key)}]')`;
   await waitFor(`!document.getElementById('graphView').hidden && !!${icon('tool:read')}`, 'the graph');
   const pressed = `document.getElementById('gArrange').getAttribute('aria-pressed')`;
@@ -283,13 +295,19 @@ test('auto-arrange puts the icons on a grid, keeps arranging new icons, and stop
   await waitFor(onGrid, 'the new icon on the grid');
 
   // The choice is kept across reloads.
+  const previousDocument = await page.evaluate('performance.timeOrigin');
   await page.send('Page.reload');
-  await waitFor(`document.getElementById('conn')?.textContent === 'live' && !!${icon('tool:search')}`, 'the reloaded graph');
+  await waitFor(`performance.timeOrigin !== ${previousDocument} && document.getElementById('conn')?.textContent === 'live' && !!${icon('tool:search')}`, 'the reloaded graph');
   assert.equal(await page.evaluate(pressed), 'true');
   await waitFor(onGrid, 'the icons on the grid after a reload');
 
   // Dragging an icon hands the layout back to the user: auto-arrange turns off and the icon stays where it was dropped.
-  const [cx, cy] = await page.evaluate(`(() => { const r = ${icon('tool:search')}.querySelector('.body').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+  const [cx, cy] = await waitFor(`(() => {
+    const node = ${icon('tool:search')};
+    const r = node.querySelector('.body').getBoundingClientRect();
+    const x = r.x + r.width / 2, y = r.y + r.height / 2;
+    return node.contains(document.elementFromPoint(x, y)) && [x, y];
+  })()`, 'a draggable search icon');
   const mouse = (type, x, y) => page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
   await mouse('mousePressed', cx, cy);
   for (let i = 1; i <= 5; i++) await mouse('mouseMoved', cx + i * 13, cy + i * 7);
