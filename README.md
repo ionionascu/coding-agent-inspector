@@ -60,7 +60,7 @@ On a Mac, **Apple menu → About This Mac** shows the chip or processor. Keep th
    ./coding-agent-inspector
    ```
 
-   **On macOS**, the release workflow signs the executable with Developer ID and submits it to Apple for notarization. Connect to the internet on first launch so Gatekeeper can retrieve the ticket. Earlier releases and development CI downloads can still trigger an unidentified-developer warning. [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445).
+   **On macOS**, the release workflow signs the executable with Developer ID and submits it to Apple for notarization. Connect to the internet on first launch so Gatekeeper can retrieve the ticket. Start the inspector and launcher from Terminal as shown. The download is a command-line tool, not an app, so double-clicking it in Finder shows an "Apple could not verify" warning even though it is notarized. Earlier releases and development CI downloads can still trigger an unidentified-developer warning. [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445).
 
 3. Open <http://127.0.0.1:7070> in your browser. In a **second terminal**, change into the project you want Claude to work on, then run the launcher by its full path. It keeps Claude in your project directory.
 
