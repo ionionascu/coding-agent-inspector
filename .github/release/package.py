@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+import macos_archive
+
 
 def check_local_links(document):
     """Relative links and images in shipped Markdown must resolve inside the archive."""
@@ -97,8 +99,11 @@ def main(target):
             contributing.replace("](AGENTS.md)", f"]({repository}/blob/v{version}/AGENTS.md)"),
             encoding="utf-8",
         )
-        archive = shutil.make_archive(str(dist / f"{name}-v{version}-{target}"),
-                                      "zip" if windows else "gztar", folder.parent, name)
+        base_name = dist / f"{name}-v{version}-{target}"
+        if target.endswith("-apple-darwin"):
+            archive = macos_archive.make_archive(folder, base_name)
+        else:
+            archive = shutil.make_archive(str(base_name), "zip" if windows else "gztar", folder.parent, name)
         unpacked = root / "extracted"
         shutil.unpack_archive(archive, unpacked)
         project = root / "my project"
