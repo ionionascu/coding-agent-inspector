@@ -28,8 +28,8 @@ The catch-all in `.github/CODEOWNERS` includes the workflows and CODEOWNERS itse
    git fetch origin main
    git show --no-patch origin/main
    git show origin/main:Cargo.toml
-   git tag -a v0.1.0-alpha.1 origin/main -m "Coding Agent Inspector 0.1.0-alpha.1"
-   git push origin refs/tags/v0.1.0-alpha.1
+   git tag -a v0.1.0-alpha.2 origin/main -m "Coding Agent Inspector 0.1.0-alpha.2"
+   git push origin refs/tags/v0.1.0-alpha.2
    ```
 
 3. Open **Actions → Release**. The workflow checks that you created a protected tag, that the tagged commit is on `main`, and that the tag equals `v` plus the Cargo version. It reruns CI at that commit. Review the run, the three native build results and their downloadable archives, then approve **Review deployments → release**. Only the publish job receives a token with repository write permission.
@@ -46,3 +46,38 @@ In the protected `release` environment, set the variables `APPLE_TEAM_ID` and `A
 | `APPLE_APP_SPECIFIC_PASSWORD` | An app-specific password generated for the notarization service under **Apple Account → Sign-In and Security → App-Specific Passwords**. |
 
 The publish job signs the tested executable in a temporary keychain and submits a ZIP of that executable to Apple. After acceptance it repacks the release tarball and generates checksums for the final downloads. The notary service publishes the ticket online for Gatekeeper. Branch and pull request builds run without signing credentials. Windows downloads are unsigned. [Apple's notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/)
+
+## Build a signed Apple Silicon release locally
+
+Start in a clean checkout of the release tag. Obtain `THIRD-PARTY.txt` from the successful CI run for that commit and place it in `target/notices/`. Set `IDENTITY_P12` to the path of the exported signing identity and supply `APPLE_TEAM_ID` and `P12_PASSWORD` to the signing step.
+
+Run the following in Bash. The compiler flags replace the home and checkout prefixes in embedded source paths. The unit separator keeps paths containing spaces intact.
+
+```bash
+set -euo pipefail
+target=aarch64-apple-darwin
+binary="target/$target/release/coding-agent-inspector"
+CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~"$'\x1f'"--remap-path-prefix=$(pwd -P)=." \
+  cargo +stable build --locked --release --target "$target"
+bash .github/release/sign-macos.sh "$binary" "$IDENTITY_P12"
+unset P12_PASSWORD
+python3 .github/release/package.py "$target"
+```
+
+The packager writes and verifies `root:wheel` (UID and GID zero) on every macOS tar entry. Check the signed executable inside the final archive for local paths and generate the checksum from those exact bytes.
+
+```bash
+tag=$(git describe --tags --exact-match HEAD)
+archive="coding-agent-inspector-$tag-$target.tar.gz"
+python3 - "target/dist/$archive" <<'PY'
+import os, pathlib, sys, tarfile
+with tarfile.open(sys.argv[1]) as archive:
+    binary = archive.extractfile("coding-agent-inspector/coding-agent-inspector").read()
+for path in (pathlib.Path.home(), pathlib.Path.cwd()):
+    if os.fsencode(str(path) + "/") in binary:
+        raise SystemExit(f"Local path found in packaged executable: {path}")
+PY
+(cd target/dist && shasum -a 256 "$archive" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+```
+
+Label the GitHub prerelease as locally built and state whether Apple notarized it. Upload the verified archive and its checksum before publishing. An already-published immutable release needs a new version and tag for corrected assets. [GitHub immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)

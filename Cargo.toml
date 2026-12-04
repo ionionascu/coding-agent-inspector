@@ -1,6 +1,6 @@
 [package]
 name = "coding-agent-inspector"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 authors = ["Ion Ionascu"]
 description = "A local, live inspector for coding agent sessions. This alpha preview supports Claude Code."
