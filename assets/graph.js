@@ -1006,7 +1006,13 @@ const Graph = (() => {
       } else if (c.bgRunning || (!exited && !toolsOver.has(c.id) && now - c.ts < RUNNING_WINDOW)) {
         up.inflight++; c.running = true;
         if (c.bgRunning) { up.bg++; n.bg = (n.bg || 0) + 1; }
-      } else if (exited) c.exited = true;   // no result, and the session exited before one came
+      } else c.noResult = noResultReason(c);
+    }
+    // Why a call with no result no longer runs, most specific first, worded as in the list.
+    function noResultReason(c) {
+      if (toolsOver.has(c.id)) return 'no result logged (its agent has already sent its next request)';
+      if (exited) return 'no result logged (the session exited)';
+      return `no result logged within ${RUNNING_WINDOW / 60e3} minutes`;
     }
 
     // ---- subagents
@@ -1971,7 +1977,7 @@ const Graph = (() => {
     const rows = list.slice(-max).reverse().map(c => {
       const st = c.rejected ? el('span', { class: 'bad', text: 'rejected' }) : c.running && c.bg ? el('span', { class: 'warn', text: 'running in the background' })
         : c.result || c.end ? (c.ok ? el('span', { class: 'ok', text: '✓' }) : el('span', { class: 'bad', text: '✗ ' + failure(c) }))
-        : c.exited ? el('span', { class: 'muted', text: 'no result logged (the session exited)' }) : el('span', { class: 'warn', text: 'running' });
+        : c.noResult ? el('span', { class: 'muted', text: c.noResult }) : el('span', { class: 'warn', text: 'running' });
       // A background task's end: how long it ran and what its notification said.
       const bg = c.bg && !c.running ? bgNote(c) + (c.end?.summary ? ': ' + c.end.summary : '') : '';
       return el('div', { class: 'gcall' },

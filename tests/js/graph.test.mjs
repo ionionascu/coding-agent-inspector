@@ -510,17 +510,30 @@ test('the tool panel tells a background task running from one that ended, and wh
   assert.match(rows[2], /Monitor running in the backgroundgh pr checks 3$/);
 });
 
-test('the tool panel says a call with no result ended with the session, not that it still runs', () => {
-  const dapp = load({ now: NOW, dom: fakeDom() });
-  const evs = [log('tool_decision', { tool_use_id: 'r1', tool_name: 'Read', decision: 'accept', tool_input: '{"file_path":"/a.txt"}' }, { ts: T(1) })];
-  const status = events => {
-    const n = dapp.Graph.buildGraph(session(dapp, events)).nodes.get('tool:read');
-    return dapp.Graph.callList(n.list).filter(x => x.classList.contains('gcall')).map(x => x.children[0].children[4].textContent);
+test('the tool panel says why a call with no result no longer runs, instead of "running"', () => {
+  const panel = now => {
+    const dapp = load({ now, dom: fakeDom() });
+    return events => {
+      const n = dapp.Graph.buildGraph(session(dapp, events)).nodes.get('tool:read');
+      return dapp.Graph.callList(n.list).filter(x => x.classList.contains('gcall')).map(x => x.children[0].children[4].textContent);
+    };
   };
+  const status = panel(NOW);
+  const read = log('tool_decision', { tool_use_id: 'r1', request_id: 'rq1', tool_name: 'Read', decision: 'accept', tool_input: '{"file_path":"/a.txt"}' }, { ts: T(1) });
+  const evs = [log('api_request', { request_id: 'rq1', model: 'm', query_source: 'repl_main_thread', duration_ms: 1000 }, { ts: T(1.5) }), read];
   same(status(evs), ['running']);
+  // The session exited.
   same(status([...evs, exitCmd(T(2))]), ['no result logged (the session exited)']);
   // Restarted (a log after the exit): it runs again.
   same(status([...evs, exitCmd(T(2)), log('managed_settings_resolved', {}, { ts: T(3) })]), ['running']);
+  // Its agent sent its next request, so every result it waited for had come: worded as in the list,
+  // and more telling than the exit that followed.
+  const next = log('api_request_body', { request_body_id: 'rb2', query_source: 'repl_main_thread' }, { ts: T(5) });
+  same(status([...evs, next]), ['no result logged (its agent has already sent its next request)']);
+  same(status([...evs, next, exitCmd(T(6))]), ['no result logged (its agent has already sent its next request)']);
+  // Nothing more about it within the running window.
+  same(panel(T(1) + 10 * 60e3)(evs), ['no result logged within 10 minutes']);
+  same(panel(T(1) + 10 * 60e3 - 1)(evs), ['running']);
   // A call that has its result says so, exit or not.
   const done = [...evs, log('tool_result', { tool_use_id: 'r1', tool_name: 'Read', success: 'true' }, { ts: T(2) })];
   same(status([...done, exitCmd(T(3))]), ['✓']);
