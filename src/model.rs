@@ -228,6 +228,79 @@ fn content_blocks(content: &Value) -> Vec<Value> {
     }
 }
 
+/// FNV-1a of `bytes` as 16 hex digits. Stable across builds, because summaries are saved to disk.
+fn fnv64(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// A content block's identity, the same in the response that produced it and in every later
+/// request that sends it back: a tool call's id (`t`), the id of the call a tool result answers
+/// (`r`), a thinking block's signature (`s`; its text is redacted), a redacted thinking block's
+/// data (`d`), or a text (`x` from the assistant, `u` otherwise). Hashed, so a whole
+/// conversation's keys stay small. Other blocks (images, documents, fallbacks) have none.
+fn block_key(role: &str, b: &Value) -> Option<String> {
+    let t = b.get("type").and_then(Value::as_str)?;
+    let get = |k: &str| b.get(k).and_then(Value::as_str);
+    let (kind, value) = match t {
+        "text" => (if role == "assistant" { "x" } else { "u" }, get("text")?),
+        "thinking" => ("s", get("signature")?),
+        "redacted_thinking" => ("d", get("data")?),
+        _ if t == "tool_use" || t.ends_with("_tool_use") => ("t", get("id")?),
+        _ if t.ends_with("tool_result") => ("r", get("tool_use_id")?),
+        _ => return None,
+    };
+    Some(fnv64(format!("{kind}:{value}").as_bytes()))
+}
+
+fn message_keys(m: &Value) -> Vec<String> {
+    let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+    content_blocks(m.get("content").unwrap_or(&Value::Null))
+        .iter()
+        .filter_map(|b| block_key(role, b))
+        .collect()
+}
+
+/// What the request's last user message sent: its tool results, or else the text that
+/// `last_user_text` shows. A later request that resends the conversation up to this call holds
+/// these keys; with the call's response, it also holds that response's keys.
+fn anchor_keys(last_user: Option<&Value>) -> Vec<String> {
+    let Some(m) = last_user else { return vec![] };
+    let blocks = content_blocks(m.get("content").unwrap_or(&Value::Null));
+    let results: Vec<String> = blocks
+        .iter()
+        .filter(|b| {
+            b.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.ends_with("tool_result"))
+        })
+        .filter_map(|b| block_key("user", b))
+        .collect();
+    if !results.is_empty() {
+        return results;
+    }
+    let texts: Vec<&Value> = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .collect();
+    let is_reminder = |b: &&&Value| {
+        b.get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.trim_start().starts_with("<system-reminder>"))
+    };
+    texts
+        .iter()
+        .rev()
+        .find(|b| !is_reminder(b))
+        .or(texts.last())
+        .and_then(|b| block_key("user", b))
+        .into_iter()
+        .collect()
+}
+
 fn request_summary(p: &Value) -> Value {
     let Value::Object(_) = p else {
         return json!({"unparsed": true, "model": sniff_model(p)});
@@ -239,11 +312,11 @@ fn request_summary(p: &Value) -> Value {
         .unwrap_or_default();
     let mut last_user_text = None;
     let mut tool_results = 0;
-    if let Some(m) = msgs
+    let last_user = msgs
         .iter()
         .rev()
-        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-    {
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"));
+    if let Some(m) = last_user {
         let mut texts = vec![];
         for b in content_blocks(m.get("content").unwrap_or(&Value::Null)) {
             match b.get("type").and_then(Value::as_str) {
@@ -288,8 +361,20 @@ fn request_summary(p: &Value) -> Value {
         // A "continue" request sends only the new messages and names the assistant message it
         // builds on. Calls running in parallel build on the same one; the next call does not.
         "previous_message_id": p.pointer("/thread/previous_message_id").and_then(Value::as_str),
+        // "create" starts a new thread with the whole conversation; "continue" adds to one.
+        "thread": p.pointer("/thread/type").and_then(Value::as_str),
+        // The content keys of every message sent (each once) and of the last user message: the
+        // page tells from them whether a later request kept a response (see discardedCalls in
+        // assets/graph.js). A "continue" request sends only its new messages, so its keys are few.
+        "keys": unique(msgs.iter().flat_map(message_keys)),
+        "anchor": anchor_keys(last_user),
         "fingerprint": request_fingerprint(p),
     })
+}
+
+fn unique(keys: impl Iterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    keys.filter(|k| seen.insert(k.clone())).collect()
 }
 
 /// Identifies what a request asks for: model, system prompt, tools and the whole conversation.
@@ -305,11 +390,7 @@ fn request_fingerprint(p: &Value) -> String {
         p.get("tools"),
         p.get("messages")
     ]);
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in key.to_string().bytes() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{h:016x}")
+    fnv64(key.to_string().as_bytes())
 }
 
 fn response_summary(p: &Value) -> Value {
@@ -373,6 +454,8 @@ fn response_summary(p: &Value) -> Value {
         "text": preview(texts.join("\n").trim(), 400),
         "tool_uses": tool_uses,
         "block_types": block_types,
+        // The content keys of the response (see block_key): a later request that kept it holds them.
+        "keys": unique(blocks.iter().filter_map(|b| block_key("assistant", b))),
     })
 }
 
@@ -966,6 +1049,165 @@ mod tests {
         assert_eq!(s["text"], "Hello");
         assert_eq!(s["block_types"], json!(["thinking", "text", "tool_use"]));
         assert_eq!(s["tool_uses"][0]["input"], "{\"file_path\":\"/a\"}");
+        // A thinking block whose signature never arrived has no key.
+        assert_eq!(s["keys"], json!([key("x", "Hello"), key("t", "tu")]));
+    }
+
+    // ---------- content keys ----------
+
+    /// The key of a block: FNV-1a of `<kind>:<value>`.
+    fn key(kind: &str, value: &str) -> String {
+        fnv64(format!("{kind}:{value}").as_bytes())
+    }
+
+    #[test]
+    fn fnv64_known_values() {
+        // FNV-1a test vectors.
+        assert_eq!(fnv64(b""), "cbf29ce484222325");
+        assert_eq!(fnv64(b"a"), "af63dc4c8601ec8c");
+    }
+
+    #[test]
+    fn request_summary_lists_each_content_key_once_and_the_thread_type() {
+        let mut body = request(json!([
+            {"role": "user", "content": "do it"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "<REDACTED>", "signature": "sig1"},
+                {"type": "redacted_thinking", "data": "blob"},
+                {"type": "text", "text": "on it"},
+                {"type": "tool_use", "id": "tu1", "name": "Bash", "input": {}},
+                {"type": "server_tool_use", "id": "srv1", "name": "web_search", "input": {}},
+                {"type": "web_search_tool_result", "tool_use_id": "srv1", "content": []},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu1", "content": "ok"},
+                {"type": "image", "source": {}},
+                {"type": "text", "text": "do it"},
+                {"type": "thinking", "thinking": "no signature"},
+                {"type": "text"},
+                {"type": "tool_use", "name": "no id"},
+                {"no": "type"},
+            ]},
+            {"role": "system", "content": [{"type": "text", "text": "env"}]},
+        ]));
+        body["thread"] = json!({"type": "create"});
+        let s = summarize("api_request_body", body);
+        assert_eq!(s["thread"], "create");
+        assert_eq!(
+            s["keys"],
+            json!([
+                key("u", "do it"),
+                key("s", "sig1"),
+                key("d", "blob"),
+                key("x", "on it"),
+                key("t", "tu1"),
+                key("t", "srv1"),
+                key("r", "srv1"),
+                key("r", "tu1"),
+                key("u", "env"),
+            ])
+        );
+        // The last user message sent a tool result: that is what a resend must hold.
+        assert_eq!(s["anchor"], json!([key("r", "tu1")]));
+        assert_eq!(s["keys"][0].as_str().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn request_summary_thread_type_of_a_continue_or_missing_thread() {
+        let mut body = request(json!([{"role": "user", "content": "x"}]));
+        assert_eq!(
+            summarize("api_request_body", body.clone())["thread"],
+            Value::Null
+        );
+        body["thread"] = json!({"type": "continue", "previous_message_id": "msg_1"});
+        assert_eq!(
+            summarize("api_request_body", body.clone())["thread"],
+            "continue"
+        );
+        body["thread"] = json!({"type": 3});
+        assert_eq!(summarize("api_request_body", body)["thread"], Value::Null);
+    }
+
+    #[test]
+    fn anchor_is_the_tool_results_or_else_the_text_last_user_text_shows() {
+        let anchor =
+            |messages: Value| summarize("api_request_body", request(messages))["anchor"].clone();
+        // Every tool result of the last user message.
+        assert_eq!(
+            anchor(json!([{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "a"},
+                {"type": "mcp_tool_result", "tool_use_id": "b"},
+                {"type": "text", "text": "and"},
+            ]}])),
+            json!([key("r", "a"), key("r", "b")])
+        );
+        // A prompt: its last text that is not a reminder.
+        assert_eq!(
+            anchor(json!([
+                {"role": "user", "content": "old"},
+                {"role": "assistant", "content": "reply"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "<system-reminder>a</system-reminder>"},
+                    {"type": "text", "text": "the prompt"},
+                    {"type": "text", "text": "  <system-reminder>b</system-reminder>"},
+                ]},
+            ])),
+            json!([key("u", "the prompt")])
+        );
+        // Only reminders: the last of them.
+        assert_eq!(
+            anchor(json!([{"role": "user", "content": [
+                {"type": "text", "text": "<system-reminder>a</system-reminder>"},
+                {"type": "text", "text": "<system-reminder>b</system-reminder>"},
+            ]}])),
+            json!([key("u", "<system-reminder>b</system-reminder>")])
+        );
+        // No user message, or nothing it sent has a key.
+        assert_eq!(
+            anchor(json!([{"role": "assistant", "content": "x"}])),
+            json!([])
+        );
+        assert_eq!(
+            anchor(json!([{"role": "user", "content": [{"type": "image"}]}])),
+            json!([])
+        );
+        assert_eq!(anchor(json!([])), json!([]));
+    }
+
+    #[test]
+    fn a_response_resent_in_a_later_request_shares_its_keys() {
+        let content = json!([
+            {"type": "thinking", "thinking": "<REDACTED>", "signature": "sigM"},
+            {"type": "text", "text": "Looking."},
+            {"type": "tool_use", "id": "tuM", "name": "Read", "input": {}},
+            {"type": "text", "text": "Looking."},
+        ]);
+        let resp = summarize(
+            "api_response_body",
+            json!({"id": "msg_M", "content": content}),
+        );
+        assert_eq!(
+            resp["keys"],
+            json!([key("s", "sigM"), key("x", "Looking."), key("t", "tuM")])
+        );
+        // The next request sends the response back as an assistant message.
+        let next = summarize(
+            "api_request_body",
+            request(json!([
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": content},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tuM"}]},
+            ])),
+        );
+        let held: Vec<&Value> = next["keys"].as_array().unwrap().iter().collect();
+        for k in resp["keys"].as_array().unwrap() {
+            assert!(held.contains(&k), "{k} missing");
+        }
+        // The same text from the user is another key.
+        assert_ne!(key("x", "Looking."), key("u", "Looking."));
+        // A response with no content has no keys.
+        let empty = summarize("api_response_body", json!({"id": "msg_E"}));
+        assert_eq!(empty["keys"], json!([]));
     }
 
     #[test]

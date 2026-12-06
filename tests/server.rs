@@ -915,3 +915,156 @@ async fn ctrl_c_finishes_writes_and_exits_cleanly() {
     srv.wait_for_output("all events written to");
     assert_eq!(file_lines(&srv.events_file("s")).len(), 1);
 }
+
+// ---------------------------------------------------------------- discarded responses
+
+/// The summary of the stored body event with this request_body_id (request or response).
+fn summary_of<'a>(events: &'a [Value], name: &str, rb: &str) -> &'a Value {
+    &events
+        .iter()
+        .find(|e| e["name"] == name && e["attrs"]["request_body_id"] == rb)
+        .unwrap_or_else(|| panic!("no {name} for {rb}"))["summary"]
+}
+
+/// Whether request `next` went on without call `rb`'s response: it holds the call's anchor (the
+/// last message it sent) and no key of the response. The page's rule (discardedCalls) reads this.
+fn left_out(events: &[Value], rb: &str, next: &str) -> bool {
+    let strs = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap_or_else(|| panic!("not a key list: {v}"))
+            .iter()
+            .map(|k| k.as_str().unwrap().to_string())
+            .collect()
+    };
+    let held = strs(&summary_of(events, "api_request_body", next)["keys"]);
+    let anchor = strs(&summary_of(events, "api_request_body", rb)["anchor"]);
+    let keys = strs(&summary_of(events, "api_response_body", rb)["keys"]);
+    assert!(!anchor.is_empty() && !keys.is_empty());
+    anchor.iter().all(|k| held.contains(k)) && !keys.iter().any(|k| held.contains(k))
+}
+
+/// The sequences behind the discarded-response rule, posted as Claude Code sends them (bodies in
+/// files): a stream cut off after its thinking block and the user's "retry" in a new thread
+/// without that response, and a /compact whose new thread turns the tool calls into text. The
+/// content keys the rule needs are computed on arrival, saved, and loaded again after a restart.
+#[tokio::test]
+async fn discarded_response_keys_are_saved_and_survive_a_restart() {
+    let dir = scratch_dir();
+    let srv = Server::start_in(dir.clone());
+    let raw = srv.raw_dir();
+    let write = |name: &str, v: Value| {
+        std::fs::write(raw.join(name), v.to_string()).unwrap();
+        raw.join(name).to_str().unwrap().to_string()
+    };
+    let user = |t: &str| json!({"role": "user", "content": [{"type": "text", "text": t}]});
+    let results = |id: &str| json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]});
+    let msg1 = json!([{"type": "thinking", "thinking": "<REDACTED>", "signature": "sig1"}, {"type": "tool_use", "id": "tu1", "name": "Bash", "input": {}}]);
+    let bodies = [
+        (
+            "s",
+            "rb1",
+            json!({"model": "m", "thread": {"type": "create"}, "messages": [user("do it")]}),
+            json!({"id": "msg_1", "content": msg1, "stop_reason": "tool_use"}),
+        ),
+        (
+            "s",
+            "rb2",
+            json!({"model": "m", "thread": {"type": "continue", "previous_message_id": "msg_1"}, "messages": [results("tu1")]}),
+            json!({"id": "msg_2", "content": [{"type": "thinking", "thinking": "<REDACTED>", "signature": "sig2"}], "stop_reason": "end_turn"}),
+        ),
+        (
+            "s",
+            "rb3",
+            json!({"model": "m", "thread": {"type": "create"}, "messages": [user("do it"), {"role": "assistant", "content": msg1}, results("tu1"), user("retry")]}),
+            json!({"id": "msg_3", "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"}),
+        ),
+        (
+            "c",
+            "rc1",
+            json!({"model": "m", "thread": {"type": "create"}, "messages": [user("read it")]}),
+            json!({"id": "msg_c1", "content": [{"type": "tool_use", "id": "tuc", "name": "Read", "input": {}}], "stop_reason": "tool_use"}),
+        ),
+        (
+            "c",
+            "rc2",
+            json!({"model": "m", "thread": {"type": "continue", "previous_message_id": "msg_c1"}, "messages": [results("tuc")]}),
+            json!({"id": "msg_c2", "content": [{"type": "text", "text": "gamma beta alpha"}], "stop_reason": "end_turn"}),
+        ),
+        (
+            "c",
+            "rc3",
+            json!({"model": "m", "thread": {"type": "create"}, "messages": [
+                {"role": "user", "content": "This session is being continued from a previous conversation. Summary: …"},
+                {"role": "assistant", "content": [{"type": "text", "text": "gamma beta alpha"}]},
+                user("<system-reminder>Called the Read tool</system-reminder>"), user("again")]}),
+            json!({"id": "msg_c3", "content": [{"type": "text", "text": "3 words"}], "stop_reason": "end_turn"}),
+        ),
+    ];
+    let mut seq = 0;
+    for (sid, rb, rq, rs) in bodies {
+        let (rq_ref, rs_ref) = (
+            write(&format!("{rb}.request.json"), rq),
+            write(&format!("{rb}.response.json"), rs),
+        );
+        let rqid = format!("req_{rb}");
+        let mut records = vec![];
+        for (name, body_ref) in [("api_request_body", rq_ref), ("api_response_body", rs_ref)] {
+            seq += 1;
+            records.push(log_record(
+                sid,
+                name,
+                seq,
+                &[
+                    ("body_ref", &body_ref),
+                    ("request_body_id", rb),
+                    ("request_id", &rqid),
+                    ("query_source", "repl_main_thread"),
+                ],
+            ));
+        }
+        assert_eq!(post_json(srv.otlp, "/v1/logs", &logs(records)).status, 200);
+        if rb == "rc2" {
+            seq += 1;
+            let b = logs(vec![log_record(
+                "c",
+                "compaction",
+                seq,
+                &[("trigger", "manual")],
+            )]);
+            assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+        }
+    }
+
+    let check = |s: &[Value], c: &[Value]| {
+        assert_eq!(
+            summary_of(s, "api_request_body", "rb2")["thread"],
+            "continue"
+        );
+        assert_eq!(summary_of(s, "api_request_body", "rb3")["thread"], "create");
+        // The retry left the cut-off response out, but kept the one before it.
+        assert!(left_out(s, "rb2", "rb3"));
+        assert!(!left_out(s, "rb1", "rb3"));
+        // The compacted thread no longer holds the tool result verbatim: not a discard.
+        assert!(!left_out(c, "rc2", "rc3"));
+    };
+    check(
+        &file_lines(&srv.events_file("s")),
+        &file_lines(&srv.events_file("c")),
+    );
+    drop(srv);
+
+    let srv = Server::start_in(dir.clone());
+    let mut ws = ws_connect(srv.ui, None).await.unwrap();
+    let snap = ws_next(&mut ws).await;
+    let all = snap["events"].as_array().unwrap();
+    let of = |sid: &str| {
+        all.iter()
+            .filter(|e| e["session_id"] == sid)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    check(&of("s"), &of("c"));
+    drop(ws);
+    drop(srv);
+    let _ = std::fs::remove_dir_all(dir);
+}

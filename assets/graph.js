@@ -51,11 +51,13 @@ const Graph = (() => {
   }
   const $ = id => document.getElementById(id);
   const plural = (n, w, pl = w + 's') => `${n.toLocaleString()} ${n === 1 ? w : pl}`;
-  // What went wrong on the way to a model: errors, refusals, refusals another model answered.
+  // What went wrong on the way to a model: errors, refusals, refusals another model answered, and
+  // responses Claude Code discarded (see discardedCalls).
   const modelTrouble = x => [x.errors ? plural(x.errors, 'error') : '', x.refusals ? `🚫 ${x.refusals} refused` : '',
-    x.fallbacks ? `↪ ${x.fallbacks} to fallback` : ''].filter(Boolean);
+    x.fallbacks ? `↪ ${x.fallbacks} to fallback` : '', x.discards ? `⚠ ${x.discards} discarded` : ''].filter(Boolean);
   const troubleLines = x => (x.errors ? `\n${plural(x.errors, 'error')}` : '') + (x.refusals ? `\n${x.refusals} refused (the call ended in a refusal)` : '')
-    + (x.fallbacks ? `\n${x.fallbacks} refused, then answered by another model (server-side fallback)` : '');
+    + (x.fallbacks ? `\n${x.fallbacks} refused, then answered by another model (server-side fallback)` : '')
+    + (x.discards ? `\n${x.discards} discarded (Claude Code left the response out of the conversation)` : '');
   const fmtBytes = n => n < 1000 ? n + ' B' : fmtTok(n) + 'B';
   const obj = v => { const o = tryJson(v); return o && typeof o === 'object' ? o : {}; };
   const norm = s => s ? stripReminders(String(s)).replace(/\s+/g, ' ').trim().toLowerCase() : '';
@@ -736,6 +738,81 @@ const Graph = (() => {
     return new Set(items.filter(c => c.qsrc === 'prompt_suggestion' && !c.ended && last > c.ts).map(c => c.id));
   }
 
+  // ------------------------------------------------------------ responses Claude Code discarded
+  // Claude Code logs no error when it drops a response it had started to receive: a stream cut off
+  // mid-response (the Mac went to sleep, the network dropped) ends in a normal api_request with
+  // cost and tokens and a response body holding what arrived (seen in Claude Code 2.1.337). Claude
+  // Code then shows the user an API error, or retries by itself (a subagent was seen to resend at
+  // once, asking for "the complete response again"), and the agent's next request goes on
+  // without the response:
+  // - (a) a "continue" request that builds on another message than the response, or
+  // - (b) a new thread ("create") that resends the conversation up to the call's last message
+  //   (its anchor: the tool results or prompt it sent) but holds no part of the response.
+  // The request and response summaries (src/model.rs) carry hashed content keys: tool ids,
+  // thinking signatures and texts, enough to tell what a conversation holds.
+  // Not a discard:
+  // - Compaction stays in the session, then starts a new thread whose summary turns earlier tool
+  //   calls into text, so it never holds the call's tool results verbatim. A compaction (the
+  //   `compaction` event or a call of query source "compact") by the same agent between the call's
+  //   end and its next request excuses even a prompt kept verbatim.
+  // - A rewind to an earlier prompt resends less than the call's last message.
+  // - Side calls whose responses never join a conversation of their own, such as prompt
+  //   suggestions (each drafts from the main conversation anew) or session titles: an agent's
+  //   calls of one query source are judged only once one of its requests has kept an earlier
+  //   response of the same agent and query source (a continue from it, or holding its keys).
+  // - Parallel calls, other agents and query sources: only the first request the same agent sends
+  //   for the same query source after the call ended judges it. /clear starts a new session, which
+  //   is never compared with this one.
+  // A call without a follow-up yet, without response keys (no content, or saved before keys
+  // existed) or without an anchor is never judged; nor is a follow-up saved without keys.
+  // calls: { id, who, qsrc, sent, end, req (request summary), resp (response summary) };
+  // compactions: { ts, who }. Returns a Map from each discarded call's id to its follow-up's id.
+  function discardedCalls(calls, compactions = []) {
+    const groups = new Map(), out = new Map();
+    for (const c of calls) {
+      if (c.sent == null) continue;
+      const k = c.who + '|' + (c.qsrc || '');
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(c);
+    }
+    for (const list of groups.values()) {
+      list.sort((x, y) => x.sent - y.sent);
+      const ids = new Set(), owned = new Set();
+      for (const c of list) { if (c.resp?.id) ids.add(c.resp.id); for (const k of c.resp?.keys || []) owned.add(k); }
+      if (!list.some(x => ids.has(x.req?.previous_message_id) || (x.req?.keys || []).some(k => owned.has(k)))) continue;
+      for (const c of list) {
+        const keys = c.resp?.keys, anchor = c.req?.anchor;
+        if (c.end == null || !c.resp?.id || !keys?.length || !anchor?.length) continue;
+        const next = list.find(x => x !== c && x.sent > c.end);
+        const held = next?.req?.keys;
+        if (!Array.isArray(held) || next.req.previous_message_id === c.resp.id) continue;
+        if (compactions.some(p => p.who === c.who && p.ts >= c.end && p.ts <= next.sent)) continue;
+        const has = new Set(held);
+        if (anchor.every(k => has.has(k)) && !keys.some(k => has.has(k))) out.set(c.id, next.id);
+      }
+    }
+    return out;
+  }
+  // The input of discardedCalls from a session's events: one call per request body (by
+  // request_body_id), ended by its response body, and the compactions. Shared by the list and the
+  // graph. Returns a Map from each discarded call's request_body_id to its follow-up's.
+  function discardedBodies(events) {
+    const calls = new Map(), compactions = [];
+    const who = e => canonAgent(e.attrs?.agent_id) || '';
+    for (const e of events) {
+      if (e.kind !== 'log') continue;
+      const a = e.attrs || {};
+      if (e.name === 'compaction') { compactions.push({ ts: e.ts_ms, who: who(e) }); continue; }
+      if (!a.request_body_id || (e.name !== 'api_request_body' && e.name !== 'api_response_body')) continue;
+      let c = calls.get(a.request_body_id);
+      if (!c) calls.set(a.request_body_id, c = { id: a.request_body_id, who: '', qsrc: null, sent: null, end: null, req: null, resp: null });
+      if (e.name === 'api_response_body') { c.end = e.ts_ms; c.resp = e.summary; continue; }
+      Object.assign(c, { who: who(e), qsrc: a.query_source, sent: e.ts_ms, req: e.summary });
+      if (a.query_source === 'compact') compactions.push({ ts: e.ts_ms, who: c.who });
+    }
+    return discardedCalls([...calls.values()], compactions);
+  }
+
   // ------------------------------------------------------------ tool calls without a result
   // An agent sends its next model request only once every tool its last response asked for has
   // returned. So a tool call whose result was never logged (it ended while the inspector was down,
@@ -787,14 +864,14 @@ const Graph = (() => {
     const g = { nodes: new Map(), edges: new Map() };
     const node = (key, init) => {
       let n = g.nodes.get(key);
-      if (!n) { n = { key, first: Infinity, calls: 0, cost: 0, fails: 0, refusals: 0, fallbacks: 0, list: [], ...init() }; g.nodes.set(key, n); }
+      if (!n) { n = { key, first: Infinity, calls: 0, cost: 0, fails: 0, refusals: 0, fallbacks: 0, discards: 0, list: [], ...init() }; g.nodes.set(key, n); }
       return n;
     };
     const edge = (from, to, cls) => {
       const k = from + '>' + to;
       let x = g.edges.get(k);
       if (!x) {
-        x = { key: k, from, to, cls, n: 0, tin: 0, cr: 0, cw: 0, tout: 0, cost: 0, errors: 0, refusals: 0, fallbacks: 0, bytes: 0, fails: 0, rejects: 0, inflight: 0, bg: 0, msgs: 0 };
+        x = { key: k, from, to, cls, n: 0, tin: 0, cr: 0, cw: 0, tout: 0, cost: 0, errors: 0, refusals: 0, fallbacks: 0, discards: 0, bytes: 0, fails: 0, rejects: 0, inflight: 0, bg: 0, msgs: 0 };
         g.edges.set(k, x);
       }
       return x;
@@ -824,6 +901,9 @@ const Graph = (() => {
     };
     const calls = new Map();   // tool_use_id -> merged tool_decision/tool_result
     const bodies = [], ends = [];   // request bodies, and the events that end a model call
+    // Calls whose response Claude Code discarded, by request_id: still calls (they were billed),
+    // counted apart from errors.
+    const discarded = new Set([...discardedBodies(evs).keys()].map(rb => rb2rq.get(rb)).filter(Boolean));
 
     for (const e of evs) {
       const a = e.attrs || {};
@@ -869,6 +949,7 @@ const Graph = (() => {
           up.n++; up.tin += tin; up.cr += cr; up.cw += cw; up.cost += cost;
           down.n++; down.tout += out;
           m.calls++; m.cost += cost;
+          if (discarded.has(a.request_id)) { up.discards++; m.discards++; }
           noteCall(m, e, who);
           const caller = node(who, () => ({ kind: 'agent' }));
           caller.calls++; caller.cost += cost;
@@ -1161,8 +1242,9 @@ const Graph = (() => {
       } else if (n.kind === 'model') {
         n.label = modelShort(n.model);
         n.sub = `${plural(n.calls, 'call')} · ${fmtCost(n.cost) || '$0'}`;
-        n.sub2 = modelTrouble({ errors: n.fails, refusals: n.refusals, fallbacks: n.fallbacks }).join(' · ');
-        n.title = `${n.model}\n${plural(n.calls, 'call')}, ${fmtCost(n.cost) || '$0'}` + troubleLines({ errors: n.fails, refusals: n.refusals, fallbacks: n.fallbacks });
+        const trouble = { errors: n.fails, refusals: n.refusals, fallbacks: n.fallbacks, discards: n.discards };
+        n.sub2 = modelTrouble(trouble).join(' · ');
+        n.title = `${n.model}\n${plural(n.calls, 'call')}, ${fmtCost(n.cost) || '$0'}` + troubleLines(trouble);
       } else if (n.kind === 'tool') {
         const via = n.shell?.length || 0;
         n.sub = [n.calls || !via ? plural(n.calls, 'call') : '', n.fails ? `${n.fails} failed` : '', via ? `${via} via terminal` : ''].filter(Boolean).join(' · ');
@@ -1191,7 +1273,7 @@ const Graph = (() => {
           e.l1 = e.n ? fmtTok(sent) + ' tok' : bad[0] || '';
           e.l2 = (e.n ? [plural(e.n, 'call'), ...bad] : bad.slice(1)).join(' · ');
           e.title = `Sent to the model: ${sent.toLocaleString()} tokens\n  input (uncached): ${e.tin.toLocaleString()}\n  cache read: ${e.cr.toLocaleString()}\n  cache write: ${e.cw.toLocaleString()}\n${plural(e.n, 'call')} · ${fmtCost(e.cost) || '$0'}` + troubleLines(e);
-          e.w = sent; e.sig = `${e.n}:${sent}:${e.errors}:${e.refusals}:${e.fallbacks}`;
+          e.w = sent; e.sig = `${e.n}:${sent}:${e.errors}:${e.refusals}:${e.fallbacks}:${e.discards}`;
           e.pend = e.inflight;
           e.pl1 = `⏳ ${e.inflight} in flight`;
           e.ptitle = `${plural(e.inflight, 'model request')} sent, response not received yet`;
@@ -1840,7 +1922,7 @@ const Graph = (() => {
           const m = labelAt(cv, e.cls === 'tout' ? 0.66 : e.cls === 'tin' ? 0.34 : 0.5);
           labels.push(sv('text', { class: `elbl l-${e.cls}${dim ? ' dim' : ''}`, x: m.x.toFixed(1), y: (m.y - (e.l2 ? 3 : -4)).toFixed(1), style: m.anchor && 'text-anchor:' + m.anchor },
             sv('tspan', { class: 'l1', text: e.l1 }),
-            e.l2 ? sv('tspan', { class: 'l2' + (e.fails || e.errors || e.rejects || e.refusals || e.fallbacks ? ' bad' : ''), x: m.x.toFixed(1), dy: 13, text: e.l2 }) : null,
+            e.l2 ? sv('tspan', { class: 'l2' + (e.fails || e.errors || e.rejects || e.refusals || e.fallbacks || e.discards ? ' bad' : ''), x: m.x.toFixed(1), dy: 13, text: e.l2 }) : null,
             sv('title', { text: e.title || '' })));
         }
       }
@@ -2189,7 +2271,7 @@ const Graph = (() => {
       if (subs.length) body.push(el('h4', { text: 'Subagents started' }), table(['subagent', 'status'], subs));
     } else if (n.kind === 'model') {
       body.push(kvGrid({ model: n.model, calls: n.calls, errors: n.fails, refused: n.refusals || null,
-        'refused, then answered by another model': n.fallbacks || null, cost: fmtCost(n.cost) || '$0' }));
+        'refused, then answered by another model': n.fallbacks || null, 'discarded by Claude Code': n.discards || null, cost: fmtCost(n.cost) || '$0' }));
       body.push(el('h4', { text: 'Callers' }), table(['agent', 'calls', 'sent', 'received', 'cost'], tokRows(inEdges, 'model')));
       body.push(...modelCallList(n, G.session?.rows));
     } else if (n.kind === 'tool') {
@@ -2289,7 +2371,7 @@ const Graph = (() => {
   }
 
   // graphEvents, canonAgent, shellEffects, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
-  // supersededCalls, dismissedSuggestions, finishedTools, sentAt and exitedAt are shared with the list view.
+  // supersededCalls, dismissedSuggestions, discardedCalls, discardedBodies, finishedTools, sentAt and exitedAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
-  return { ARR, render, buildGraph, taskNotice, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, buildGraph, taskNotice, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();
