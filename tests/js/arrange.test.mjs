@@ -352,3 +352,51 @@ test('a session without prompts is arranged as before', () => {
   assert.equal(out.size, g.nodes.size);
   assert.equal(Graph.layoutStats(g, out).crossings, 0);
 });
+
+// ------------------------------------------------------------------ how much work one arrangement does
+
+// An arrangement given a budget of `left`: its positions, what it spent and what was left.
+const spend = (g, pos, fresh, left) => { const w = { left }; const out = Graph.arrange(g, pos, fresh, w); return { out, spent: left - w.left, left: w.left }; };
+// One cost evaluation in these sessions compares less than this: no budget is overrun by more.
+const ONE_EVAL = 50e3;
+
+test('every search of an arrangement draws on one budget, so settling cannot multiply it', () => {
+  // Reported: each search of a full arrangement (its starts, the try for You, every round of
+  // settling) had a budget of its own, so opening a session, Reset layout or re-enabling
+  // auto-arrange could pause the page many times as long as one search.
+  const big = busy(40), W = Graph.ARR.work;
+  for (const [what, pos] of [['from nothing (reset layout)', new Map()], ['from the default layout', defaultLayout(big)]]) {
+    const { out, spent } = spend(big, pos, true, W);
+    assert.ok(spent >= W && spent < W + ONE_EVAL, `${what}: spent ${spent} of ${W}`);
+    assert.equal(out.size, big.nodes.size, what);
+    assertYouLeft(out, what, true);
+  }
+  // Without a budget given, an arrangement has ARR.work.
+  assert.deepEqual(plain(Graph.arrange(big, new Map(), true)), plain(spend(big, new Map(), true, W).out));
+  // Arranging for a new icon draws on its budget too.
+  const { spent } = spend(big, defaultLayout(big), false, 1e6);
+  assert.ok(spent >= 1e6 && spent < 1e6 + ONE_EVAL, `a new icon: spent ${spent}`);
+});
+
+test('a session of some 30 icons settles within the budget', () => {
+  const g = busy(14), first = spend(g, new Map(), true, Graph.ARR.work);
+  assert.ok(g.nodes.size >= 30, `${g.nodes.size} icons`);
+  assert.ok(first.spent < Graph.ARR.work, `spent ${first.spent} of ${Graph.ARR.work}`);
+  const again = spend(g, first.out, true, Graph.ARR.work);
+  assert.ok(again.spent < Graph.ARR.work);
+  assert.deepEqual(plain(again.out), plain(first.out), 'arranging again changes nothing');
+});
+
+test('an arrangement that runs out of work still gives each icon its own cell, You beside Claude Code', () => {
+  const g = busy(8);
+  for (const left of [0, 1, 2e5, 2e6]) for (const fresh of [true, false]) {
+    const what = `budget ${left}, ${fresh ? 'full' : 'new icon'}`;
+    const r = spend(g, fresh ? new Map() : defaultLayout(g), fresh, left);
+    assert.equal(r.out.size, g.nodes.size, what);
+    assertYouLeft(r.out, what, true);
+    assert.ok(r.left > -ONE_EVAL, `${what}: overran by ${-r.left}`);
+  }
+  // With nothing to spend nothing is searched, and a full arrangement does not settle.
+  assert.equal(spend(g, new Map(), true, 0).spent, 0);
+  assert.equal(spend(g, defaultLayout(g), false, -5).spent, 0);
+});

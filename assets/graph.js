@@ -1348,13 +1348,17 @@ const Graph = (() => {
   // a terminal arc between two tool icons counts as the arc it is drawn as. Icons stay inside a
   // box sized to their number, so the drawing stays compact and readable. The search is
   // deterministic and starts from the positions it is given, so arranging again changes nothing
-  // and a new icon moves only what it has to.
+  // and a new icon moves only what it has to. It runs on the page's thread, so each arrangement
+  // has one budget of work for all its searches: a very large session stops short, a little
+  // more tangled (and arranging again may still move icons), instead of freezing the page.
   const CELL = { x: 250, y: 210 };
   // Costs: a crossing, an arrow through an icon, an arrow's label over an icon or over another
   // arrow's label, a cell of arrow length, and (when re-arranging for a new icon) an icon moved
   // away from its place. Search: how far an icon may move in one step (cells), at most how many
-  // passes over all icons and cost evaluations, and rounds of settling a full arrangement.
-  const ARR = { cross: 100, through: 150, covered: 40, length: 3, stay: 25, reach: 3, passes: 12, budget: 60000, settle: 6 };
+  // passes over all icons, rounds of settling a full arrangement, and the work one arrangement
+  // may do, counted in what its cost evaluations compare (arrow against arrow or icon): enough
+  // to settle a session of some 30 icons, about a second and a half on a recent laptop.
+  const ARR = { cross: 100, through: 150, covered: 40, length: 3, stay: 25, reach: 3, passes: 12, settle: 6, work: 40e6 };
   // The width of a character in an arrow label's two lines (11px and 10px monospace).
   const LABEL_CH = { l1: 6.7, l2: 6.1 };
   // Where the drawing puts the label of a finished arrow along its curve (drawEdges).
@@ -1491,8 +1495,9 @@ const Graph = (() => {
   // default layout, keeping whichever is less tangled). Nodes without a position are placed
   // first as the default layout would. The grid is anchored at Claude Code's icon as it was, so
   // the drawing stays put and an icon that does not move keeps its exact place. The user's icon
-  // always ends in the cell just left of Claude Code's.
-  function arrange(g, pos = new Map(), fresh = false) {
+  // always ends in the cell just left of Claude Code's. Every search draws on `work` (its `left`
+  // goes down by what each cost evaluation compares); none starts or goes on once it is spent.
+  function arrange(g, pos = new Map(), fresh = false, work = { left: ARR.work }) {
     const starts = [new Map(pos)];
     if (fresh && pos.size) starts.push(new Map());
     let best = null;
@@ -1500,28 +1505,28 @@ const Graph = (() => {
       // Only a full arrangement (fresh) may move everything freely: a new icon moves only what it has to.
       const known = new Set(s.keys());
       placeNodes(g, s);
-      const r = optimize(g, s, fresh ? new Set() : known);
+      const r = optimize(g, s, fresh ? new Set() : known, work);
       if (!best || r.cost < best.cost - 1e-6) best = r;
       // Starting over, a full arrangement also arranges with the user's icon anywhere, then
       // moves it beside Claude Code (swapping with the icon there) and arranges from that: the
       // pair is hard to move through a crowded drawing.
       if (fresh && !known.size && g.nodes.has(USER) && g.nodes.has(MAIN)) {
-        const u = optimize(g, s, new Set(), false).pos, m = u.get(MAIN), you = u.get(USER);
+        const u = optimize(g, s, new Set(), work, false).pos, m = u.get(MAIN), you = u.get(USER);
         const to = { x: m.x - CELL.x, y: m.y };
         for (const [k, p] of u) if (k !== USER && p.x === to.x && p.y === to.y) u.set(k, you);
         u.set(USER, to);
-        const r2 = optimize(g, u, new Set());
+        const r2 = optimize(g, u, new Set(), work);
         if (r2.cost < best.cost - 1e-6) best = r2;
       }
     }
     // A full arrangement settles: it is arranged again, fully and as a new icon would have it,
     // until neither changes it, so that arranging again changes nothing. Each round lowers the
-    // cost, so this ends.
+    // cost, so this ends; so does running out of work.
     const all = new Set(g.nodes.keys());
-    for (let i = 0; fresh && i < ARR.settle; i++) {
+    for (let i = 0; fresh && i < ARR.settle && work.left > 0; i++) {
       let next = null;
       for (const pay of [false, true]) {
-        const r = optimize(g, new Map(best.pos), pay ? all : new Set());
+        const r = optimize(g, new Map(best.pos), pay ? all : new Set(), work);
         if (r.cost < (next || best).cost - 1e-6) next = r;
       }
       if (!next) break;
@@ -1531,8 +1536,9 @@ const Graph = (() => {
   }
 
   // stay: the nodes that cost ARR.stay to move from the cell they start in.
+  // work: the budget it shares with the other searches of one arrangement (see arrange).
   // pinYou: keep the user's icon just left of Claude Code's (off only for a first try, in arrange).
-  function optimize(g, start, stay = new Set(), pinYou = true) {
+  function optimize(g, start, stay = new Set(), work = { left: ARR.work }, pinYou = true) {
     const order = [...g.nodes.values()].sort((a, b) => (a.kind === 'main' ? -1 : b.kind === 'main' ? 1 : a.first - b.first || (a.key < b.key ? -1 : 1)));
     const tg = tangle(g, order), { nodes, ls, inc } = tg, N = nodes.length, L = ls.length;
     const at = new Map(), cell = [];   // "c,r" -> node index; node index -> [c, r]
@@ -1615,10 +1621,10 @@ const Graph = (() => {
       return T;
     };
     // The cost terms that change when the nodes in S move: links touching S against every link,
-    // links touching S through every icon, every other link through the icons in S.
-    let evals = 0;
+    // links touching S through every icon, every other link through the icons in S. Each takes
+    // from the work budget what it compares.
     const partial = (S, T) => {
-      evals++;
+      work.left -= T.length * (L + T.length + N) + S.length * L;
       const tl = T.map(j => lineFor(tg, j, pos));
       let cost = 0;
       for (let i = 0; i < T.length; i++) {
@@ -1646,9 +1652,9 @@ const Graph = (() => {
       }
       return cost;
     };
-    for (let pass = 0; pass < ARR.passes && evals < ARR.budget; pass++) {
+    for (let pass = 0; pass < ARR.passes && work.left > 0; pass++) {
       let improved = false;
-      for (let k = 0; k < N && evals < ARR.budget; k++) {
+      for (let k = 0; k < N && work.left > 0; k++) {
         if (!placed(k)) continue;
         const [c0, r0] = cell[k];
         // Candidate cells: around the node, and around the middle of the nodes it links to.
@@ -1661,6 +1667,7 @@ const Graph = (() => {
         }
         let best = null, alone = null;   // alone: the cost terms of k by itself, the same for every free cell
         for (const key of cand) {
+          if (work.left <= 0) break;
           const [c, r] = key.split(',').map(Number), u = at.get(key);
           if (!inBox(c, r) || (u != null && !placed(u))) continue;
           // k to the cell, swapping with the node there; Claude Code takes the user's icon along.
@@ -2284,5 +2291,5 @@ const Graph = (() => {
   // graphEvents, canonAgent, shellEffects, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
   // supersededCalls, dismissedSuggestions, finishedTools, sentAt and exitedAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
-  return { render, buildGraph, taskNotice, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, buildGraph, taskNotice, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

@@ -21,6 +21,7 @@ Prioritize the model, request data and prompt on requests, and content, tool cal
 - Normalize labeled span IDs in both `agent_id` and `parent_agent_id` (e.g. `acompact-3f2c…` → `a3f2c…`). Combine logs and traces into one icon and one set of totals per agent.
 - Set a subagent’s parent from its **earliest own event**. An absent `parent_agent_id` means the main session. A later event can name the agent that resumed it. Draw that agent’s message arrow and keep the original icon and parent.
 - Place the **You** icon in Claude Code’s row, to its left, so the prompt arrow runs horizontally. This holds in the default layout, after **Reset layout**, and whenever auto-arrange runs, including when it is turned back on. Auto-arrange keeps You in the grid cell just left of Claude Code and moves the two together. Other icons may sit further left.
+- Give each auto-arrangement one work budget shared by all its searches, including the settling rounds, so opening a session, **Reset layout** or turning auto-arrange back on cannot freeze the page.
 
 ## Call correlation
 
