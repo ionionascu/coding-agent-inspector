@@ -674,13 +674,14 @@ const Graph = (() => {
 
   // ------------------------------------------------------------ session end
   // Claude Code logs no end of a session, but /exit (or its alias /quit, logged as typed) is a
-  // user_prompt naming the built-in command. The session ended there unless a log came after it:
-  // /restart and resuming the session log their start-up events again. Spans don't count: the
-  // exit's own claude_code.interaction span can start just after its prompt.
+  // user_prompt naming the built-in command. So is /clear, after which the conversation goes on
+  // under a new session id: the cleared session logs nothing more. The session ended there unless
+  // a log came after it: /restart and resuming the session log their start-up events again. Spans
+  // don't count: the exit's own claude_code.interaction span can start just after its prompt.
   // Logs are ordered as the list orders them, by (ts_ms, seq, id): logs of one millisecond keep
   // the order Claude Code gave them (event.sequence).
   // Returns the time of the exit, or null while the session has not exited.
-  const EXIT_COMMANDS = new Set(['exit', 'quit']);
+  const EXIT_COMMANDS = new Set(['exit', 'quit', 'clear']);
   const logAfter = (a, b) => a.ts_ms - b.ts_ms || (a.seq ?? 0) - (b.seq ?? 0) || a.id - b.id;
   function exitedAt(events) {
     let last = null;
@@ -1302,8 +1303,9 @@ const Graph = (() => {
     } catch { /* storage full or disabled: the layout just isn't kept */ }
   }
 
-  // Place nodes that have no position yet, in slots around the main node: the user on the left,
-  // models on the right, tools above, subagents below their parent. Existing nodes never move.
+  // Place nodes that have no position yet, in slots around the main node: the user on the left, in
+  // its row (the prompt arrow runs straight across), models on the right, tools above, subagents
+  // below their parent. Existing nodes never move.
   function layout(g) {
     if (placeNodes(g, G.pos)) save();
   }
@@ -1322,7 +1324,7 @@ const Graph = (() => {
       const p = pos.get(n.parentKey) || m;
       const slot = {
         main: () => ({ x: 0, y: 0 }),
-        user: i => ({ x: m.x - 400 - 140 * Math.floor(i / 5), y: m.y + alt(i % 5) * 120 }),
+        user: i => ({ x: m.x - 400 - 140 * i, y: m.y }),
         model: i => ({ x: m.x + 430 + 160 * Math.floor(i / 7), y: m.y + alt(i % 7) * 135 }),
         tool: i => ({ x: m.x + alt(i % 8) * 210, y: m.y - 280 - 150 * Math.floor(i / 8) }),
         agent: i => ({ x: p.x + alt(i % 7) * 170, y: p.y + 250 + 160 * Math.floor(i / 7) }),
@@ -1346,13 +1348,17 @@ const Graph = (() => {
   // a terminal arc between two tool icons counts as the arc it is drawn as. Icons stay inside a
   // box sized to their number, so the drawing stays compact and readable. The search is
   // deterministic and starts from the positions it is given, so arranging again changes nothing
-  // and a new icon moves only what it has to.
+  // and a new icon moves only what it has to. It runs on the page's thread, so each arrangement
+  // has one budget of work for all its searches: a very large session stops short, a little
+  // more tangled (and arranging again may still move icons), instead of freezing the page.
   const CELL = { x: 250, y: 210 };
   // Costs: a crossing, an arrow through an icon, an arrow's label over an icon or over another
   // arrow's label, a cell of arrow length, and (when re-arranging for a new icon) an icon moved
   // away from its place. Search: how far an icon may move in one step (cells), at most how many
-  // passes over all icons and cost evaluations.
-  const ARR = { cross: 100, through: 150, covered: 40, length: 3, stay: 25, reach: 3, passes: 12, budget: 60000 };
+  // passes over all icons, rounds of settling a full arrangement, and the work one arrangement
+  // may do, counted in what its cost evaluations compare (arrow against arrow or icon): enough
+  // to settle a session of some 30 icons, about a second and a half on a recent laptop.
+  const ARR = { cross: 100, through: 150, covered: 40, length: 3, stay: 25, reach: 3, passes: 12, settle: 6, work: 40e6 };
   // The width of a character in an arrow label's two lines (11px and 10px monospace).
   const LABEL_CH = { l1: 6.7, l2: 6.1 };
   // Where the drawing puts the label of a finished arrow along its curve (drawEdges).
@@ -1488,45 +1494,82 @@ const Graph = (() => {
   // New positions for every node: the arrangement of `pos` (and, with `fresh`, also of the
   // default layout, keeping whichever is less tangled). Nodes without a position are placed
   // first as the default layout would. The grid is anchored at Claude Code's icon as it was, so
-  // the drawing stays put and an icon that does not move keeps its exact place.
-  function arrange(g, pos = new Map(), fresh = false) {
+  // the drawing stays put and an icon that does not move keeps its exact place. The user's icon
+  // always ends in the cell just left of Claude Code's. Every search draws on `work` (its `left`
+  // goes down by what each cost evaluation compares); none starts or goes on once it is spent.
+  function arrange(g, pos = new Map(), fresh = false, work = { left: ARR.work }) {
     const starts = [new Map(pos)];
-    if (fresh) starts.push(new Map());
+    if (fresh && pos.size) starts.push(new Map());
     let best = null;
     for (const s of starts) {
       // Only a full arrangement (fresh) may move everything freely: a new icon moves only what it has to.
       const known = new Set(s.keys());
       placeNodes(g, s);
-      const r = optimize(g, s, fresh ? new Set() : known);
+      const r = optimize(g, s, fresh ? new Set() : known, work);
       if (!best || r.cost < best.cost - 1e-6) best = r;
+      // Starting over, a full arrangement also arranges with the user's icon anywhere, then
+      // moves it beside Claude Code (swapping with the icon there) and arranges from that: the
+      // pair is hard to move through a crowded drawing.
+      if (fresh && !known.size && g.nodes.has(USER) && g.nodes.has(MAIN)) {
+        const u = optimize(g, s, new Set(), work, false).pos, m = u.get(MAIN), you = u.get(USER);
+        const to = { x: m.x - CELL.x, y: m.y };
+        for (const [k, p] of u) if (k !== USER && p.x === to.x && p.y === to.y) u.set(k, you);
+        u.set(USER, to);
+        const r2 = optimize(g, u, new Set(), work);
+        if (r2.cost < best.cost - 1e-6) best = r2;
+      }
+    }
+    // A full arrangement settles: it is arranged again, fully and as a new icon would have it,
+    // until neither changes it, so that arranging again changes nothing. Each round lowers the
+    // cost, so this ends; so does running out of work.
+    const all = new Set(g.nodes.keys());
+    for (let i = 0; fresh && i < ARR.settle && work.left > 0; i++) {
+      let next = null;
+      for (const pay of [false, true]) {
+        const r = optimize(g, new Map(best.pos), pay ? all : new Set(), work);
+        if (r.cost < (next || best).cost - 1e-6) next = r;
+      }
+      if (!next) break;
+      best = next;
     }
     return best.pos;
   }
 
   // stay: the nodes that cost ARR.stay to move from the cell they start in.
-  function optimize(g, start, stay = new Set()) {
+  // work: the budget it shares with the other searches of one arrangement (see arrange).
+  // pinYou: keep the user's icon just left of Claude Code's (off only for a first try, in arrange).
+  function optimize(g, start, stay = new Set(), work = { left: ARR.work }, pinYou = true) {
     const order = [...g.nodes.values()].sort((a, b) => (a.kind === 'main' ? -1 : b.kind === 'main' ? 1 : a.first - b.first || (a.key < b.key ? -1 : 1)));
     const tg = tangle(g, order), { nodes, ls, inc } = tg, N = nodes.length, L = ls.length;
     const at = new Map(), cell = [];   // "c,r" -> node index; node index -> [c, r]
     const ck = (c, r) => c + ',' + r;
     // The grid is anchored at Claude Code's icon. Icons stay inside a box of about two cells per
     // icon, a little wider than high like the screen, around the middle of the drawing, so that
-    // the drawing stays compact and readable. The box also holds every icon that pays to move
-    // (stay), so a new icon never pushes the others in.
+    // the drawing stays compact and readable. When icons pay to move (stay), the box is centred on
+    // them instead, so that it depends only on where they are, and grows if they do not fit: a
+    // new icon never pushes the others in.
     const o = start.get(MAIN) || start.get(nodes[0]?.key) || ORIGIN;
     const fcell = nodes.map(n => { const p = start.get(n.key); return [(p.x - o.x) / CELL.x, (p.y - o.y) / CELL.y]; });
     const cols = Math.max(3, Math.ceil(Math.sqrt(N * 2.5 * 1.6))), rows = Math.max(3, Math.ceil(N * 2.5 / cols));
     const mid = k => Math.round(fcell.reduce((s, f) => s + f[k], 0) / (N || 1));
     const box = { c0: mid(0) - Math.floor((cols - 1) / 2), r0: mid(1) - Math.floor((rows - 1) / 2) };
     box.c1 = box.c0 + cols - 1; box.r1 = box.r0 + rows - 1;
-    nodes.forEach((n, i) => {
-      if (!stay.has(n.key)) return;
-      const [c, r] = fcell[i].map(Math.round);
-      box.c0 = Math.min(box.c0, c); box.c1 = Math.max(box.c1, c); box.r0 = Math.min(box.r0, r); box.r1 = Math.max(box.r1, r);
-    });
+    // The user's icon is not searched for (unless pinYou is off): it stays in the cell just left
+    // of Claude Code's, so the prompt arrow runs straight across.
+    const ui = nodes.findIndex(n => n.key === USER), mi = tg.main, youApart = pinYou && ui >= 0 && mi >= 0, placed = i => !(youApart && i === ui);
+    const held = nodes.flatMap((n, i) => stay.has(n.key) && placed(i) ? [fcell[i].map(Math.round)] : []);
+    if (held.length) {
+      const hold = (k, lo, hi) => {
+        const a = Math.min(...held.map(h => h[k])), b = Math.max(...held.map(h => h[k])), w = box[hi] - box[lo];
+        if (b - a >= w) { box[lo] = a; box[hi] = b; return; }
+        box[lo] = a - Math.floor((w - (b - a)) / 2); box[hi] = box[lo] + w;
+      };
+      hold(0, 'c0', 'c1'); hold(1, 'r0', 'r1');
+    }
     const inBox = (c, r) => c >= box.c0 && c <= box.c1 && r >= box.r0 && r <= box.r1;
     // Snap to the grid; a cell outside the box or taken sends the node to the nearest free one.
     nodes.forEach((n, i) => {
+      if (!placed(i)) return;
       const [fc, fr] = fcell[i];
       let c = Math.round(fc), r = Math.round(fr);
       if (at.has(ck(c, r)) || !inBox(c, r)) {
@@ -1542,10 +1585,29 @@ const Graph = (() => {
         c = bc; r = br;
       }
       at.set(ck(c, r), i); cell[i] = [c, r];
+      if (youApart && i === mi) { at.set(ck(c - 1, r), ui); cell[ui] = [c - 1, r]; }
     });
+    // Moves are [node, column, row]. The user's icon follows Claude Code (withYou adds its move);
+    // a move is made only if no two icons end up in one cell.
+    const youAt = (mv = []) => { const m = mv.find(x => x[0] === mi)?.slice(1) ?? cell[mi]; return [m[0] - 1, m[1]]; };
+    const withYou = mv => {
+      if (!youApart) return mv;
+      const [c, r] = youAt(mv);
+      return c === cell[ui][0] && r === cell[ui][1] ? mv : [...mv, [ui, c, r]];
+    };
+    const fitsGrid = mv => {
+      const moving = new Set(mv.map(m => m[0])), to = new Set();
+      for (const [, c, r] of mv) {
+        const k = ck(c, r), w = at.get(k);
+        if (to.has(k) || (w != null && !moving.has(w))) return false;
+        to.add(k);
+      }
+      return true;
+    };
     const pos = [], boxes = [];
     const put = (i, c, r) => { cell[i] = [c, r]; pos[i] = { x: c * CELL.x, y: r * CELL.y }; boxes[i] = nodeBox(nodes[i], pos[i]); };
     const moveTo = (i, c, r) => { at.set(ck(c, r), i); put(i, c, r); };
+    const apply = mv => { for (const [i] of mv) at.delete(ck(...cell[i])); for (const [i, c, r] of mv) moveTo(i, c, r); };
     for (let i = 0; i < N; i++) put(i, ...cell[i]);
     const home = cell.map((c, i) => stay.has(nodes[i].key) ? c : null);
     const lines = ls.map((l, j) => lineFor(tg, j, pos));
@@ -1559,10 +1621,10 @@ const Graph = (() => {
       return T;
     };
     // The cost terms that change when the nodes in S move: links touching S against every link,
-    // links touching S through every icon, every other link through the icons in S.
-    let evals = 0;
+    // links touching S through every icon, every other link through the icons in S. Each takes
+    // from the work budget what it compares.
     const partial = (S, T) => {
-      evals++;
+      work.left -= T.length * (L + T.length + N) + S.length * L;
       const tl = T.map(j => lineFor(tg, j, pos));
       let cost = 0;
       for (let i = 0; i < T.length; i++) {
@@ -1590,9 +1652,10 @@ const Graph = (() => {
       }
       return cost;
     };
-    for (let pass = 0; pass < ARR.passes && evals < ARR.budget; pass++) {
+    for (let pass = 0; pass < ARR.passes && work.left > 0; pass++) {
       let improved = false;
-      for (let k = 0; k < N && evals < ARR.budget; k++) {
+      for (let k = 0; k < N && work.left > 0; k++) {
+        if (!placed(k)) continue;
         const [c0, r0] = cell[k];
         // Candidate cells: around the node, and around the middle of the nodes it links to.
         const cand = new Set();
@@ -1604,21 +1667,23 @@ const Graph = (() => {
         }
         let best = null, alone = null;   // alone: the cost terms of k by itself, the same for every free cell
         for (const key of cand) {
+          if (work.left <= 0) break;
           const [c, r] = key.split(',').map(Number), u = at.get(key);
-          if (!inBox(c, r)) continue;
-          const S = u == null ? [k] : [k, u], T = touched(S);
-          if (u == null && alone == null) alone = partial(S, T);
-          const before = u == null ? alone : partial(S, T);
-          at.delete(ck(c0, r0)); if (u != null) moveTo(u, c0, r0); moveTo(k, c, r);
+          if (!inBox(c, r) || (u != null && !placed(u))) continue;
+          // k to the cell, swapping with the node there; Claude Code takes the user's icon along.
+          const mv = withYou(u == null ? [[k, c, r]] : [[k, c, r], [u, c0, r0]]);
+          if (!fitsGrid(mv) || !mv.every(m => inBox(m[1], m[2]))) continue;
+          const S = mv.map(m => m[0]), T = touched(S), single = mv.length === 1;
+          if (single && alone == null) alone = partial(S, T);
+          const before = single ? alone : partial(S, T), back = mv.map(([i]) => [i, ...cell[i]]);
+          apply(mv);
           const delta = partial(S, T) - before;
-          at.delete(key); moveTo(k, c0, r0); if (u != null) moveTo(u, c, r);
+          apply(back);
           for (const j of T) inT[j] = 0;
-          if (delta < -1e-6 && (!best || delta < best.delta - 1e-6)) best = { delta, c, r, u, T };
+          if (delta < -1e-6 && (!best || delta < best.delta - 1e-6)) best = { delta, mv, T };
         }
         if (best) {
-          at.delete(ck(c0, r0));
-          if (best.u != null) moveTo(best.u, c0, r0);
-          moveTo(k, best.c, best.r);
+          apply(best.mv);
           for (const j of best.T) lines[j] = lineFor(tg, j, pos);
           improved = true;
         }
@@ -1665,7 +1730,7 @@ const Graph = (() => {
       // Around the corners of the square: a task of this tool still runs in the background.
       if (n.status === 'running') kids.push(sv('circle', { class: 'spin', r: r + 7, style: 'stroke:var(--purple)' }));
     } else {
-      kids.push(sv('circle', { class: 'body', r }), icon('user', r));
+      kids.push(sv('circle', { class: 'ring', r: r + 5 }), sv('circle', { class: 'body', r }), icon('user', r));
     }
     kids.push(sv('text', { class: 'lbl', y: r + 18, text: short(n.label, 28) }));
     if (n.sub) kids.push(sv('text', { class: 'sub', y: r + 32, text: n.sub }));
@@ -2226,5 +2291,5 @@ const Graph = (() => {
   // graphEvents, canonAgent, shellEffects, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
   // supersededCalls, dismissedSuggestions, finishedTools, sentAt and exitedAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
-  return { render, buildGraph, taskNotice, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, buildGraph, taskNotice, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

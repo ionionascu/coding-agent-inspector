@@ -20,13 +20,15 @@ Prioritize the model, request data and prompt on requests, and content, tool cal
 - Show key facts in each row. Clicking toggles its full details independently. Key API rows by `request_body_id`/`request_id` and tool rows by `tool_use_id`. Tool events also carry the parent call’s `request_id`.
 - Normalize labeled span IDs in both `agent_id` and `parent_agent_id` (e.g. `acompact-3f2c…` → `a3f2c…`). Combine logs and traces into one icon and one set of totals per agent.
 - Set a subagent’s parent from its **earliest own event**. An absent `parent_agent_id` means the main session. A later event can name the agent that resumed it. Draw that agent’s message arrow and keep the original icon and parent.
+- Place the **You** icon in Claude Code’s row, to its left, so the prompt arrow runs horizontally. This holds in the default layout, after **Reset layout**, and whenever auto-arrange runs, including when it is turned back on. Auto-arrange keeps You in the grid cell just left of Claude Code and moves the two together. Other icons may sit further left.
+- Give each auto-arrangement one work budget shared by all its searches, including the settling rounds, so opening a session, **Reset layout** or turning auto-arrange back on cannot freeze the page.
 
 ## Call correlation
 
 - **Model retries.** Compare the full request `fingerprint` (model, system prompt, tools and all messages). Parallel requests sharing only their last user message stay in flight independently.
 - **Missing model end.** Retire the call when the same agent and query source **finishes** a later-sent call from a different conversation position. Use `previous_message_id` for a continue request when available, otherwise the message count. Parallel calls at the same position stay in flight.
 - **Dropped prompt suggestion.** Claude Code logs no end when it drops a `prompt_suggestion` call. Retire such a call once a user prompt (the `user_prompt` log or the `claude_code.interaction` span) is logged after the call was sent.
-- **Session exit.** Claude Code logs no session end, only `/exit` (or `/quit`) as a `user_prompt` with that built-in `command_name`. The session has exited if no log follows it: `/restart` and resume log start-up events again. Once exited, show nothing as in flight, running or active, and label calls without an end as ended by the exit. Otherwise, fall back to the time windows.
+- **Session exit.** Claude Code logs no session end, only `/exit` (or `/quit`) as a `user_prompt` with that built-in `command_name`. `/clear` ends the session the same way: the conversation continues under a new session id. The session has exited if no log follows it: `/restart` and resume log start-up events again. Once exited, show nothing as in flight, running or active, and label calls without an end as ended by the exit. Otherwise, fall back to the time windows.
 - **Missing tool result.** Retire the tool call when the same agent **sends** a later model request for the query source of the call that requested the tool. That agent can advance that query only after all its tool results arrive.
 - **Logs and spans.** Fill missing tool fields from spans. When a logged `tool_decision` lacks a logged `tool_result`, take the result from the ended `claude_code.tool` span and its `claude_code.tool.execution` child. The logged decision and `tool_parameters` take precedence.
 

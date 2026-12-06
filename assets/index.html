@@ -9,9 +9,11 @@
   --bg: #0f1115; --panel: #161a21; --panel2: #1c212a; --border: #2a313c; --text: #e3e7ee;
   --muted: #8b95a5; --accent: #d97757; --accent-text: #f0a080; --blue: #5b9cf5; --green: #4cc38a; --red: #ef5b5b;
   --yellow: #e5b454; --purple: #a98bf0; --cyan: #4fc1d1; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --you: var(--blue); --you-ink: #0f1115;   /* the You icon: the only filled one, and the glyph on it */
 }
 @media (prefers-color-scheme: light) {
-  :root { --bg: #f5f6f8; --panel: #fff; --panel2: #f0f2f5; --border: #dde1e7; --text: #1d232c; --muted: #66707f; --accent-text: #a8482a; }
+  :root { --bg: #f5f6f8; --panel: #fff; --panel2: #f0f2f5; --border: #dde1e7; --text: #1d232c; --muted: #66707f; --accent-text: #a8482a;
+    --you: #2f74d8; --you-ink: #fff; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -172,12 +174,15 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
 .gn .body { fill: var(--panel); stroke: var(--border); stroke-width: 2; }
 .gn.k-main .body { stroke: var(--accent); stroke-width: 3; fill: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
 .gn.k-tool .body { stroke: var(--purple); fill: color-mix(in srgb, var(--purple) 8%, var(--panel)); }
-.gn.k-user .body { stroke: var(--blue); }
+/* You: a solid disc with a faint ring, so it stands out among the outlined icons without moving. */
+.gn.k-user .body { fill: var(--you); stroke: var(--you); }
+.gn.k-user .ring { fill: none; stroke: var(--you); stroke-opacity: .35; stroke-width: 3; }
 .gn .spark { fill: none; stroke-linecap: round; }
 .gn .icon { fill: none; stroke: var(--text); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.gn.k-user .icon { stroke: var(--blue); }
+.gn.k-user .icon { stroke: var(--you-ink); stroke-width: 2.2; }
 .gn .model-ini { font: 700 24px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; }
 .gn .lbl { fill: var(--text); font-size: 12.5px; font-weight: 600; text-anchor: middle; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; }
+.gn.k-user .lbl { fill: var(--you); }
 .gn .sub { fill: var(--muted); font-size: 11px; text-anchor: middle; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; }
 .gn.st-done .body, .gn.st-stopped .body { opacity: .75; }
 .gn.st-failed .body { stroke: var(--red) !important; }
@@ -194,7 +199,7 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
 .e-tout { stroke: var(--purple); } .e-tin { stroke: var(--cyan); } .e-tin.has-fail { stroke: color-mix(in srgb, var(--cyan) 55%, var(--red)); }
 .e-tout.rej { stroke: color-mix(in srgb, var(--purple) 45%, var(--red)); }
 .e-spawn { stroke: var(--yellow); } .e-join { stroke: var(--yellow); stroke-dasharray: 2 5; }
-.e-user, .e-reply { stroke: var(--blue); }
+.e-user, .e-reply { stroke: var(--you); }
 .e-shell { stroke: var(--muted); stroke-dasharray: 9 3 2 3; }
 .edge.live { stroke-dasharray: 7 6; animation: gdash .7s linear infinite; }
 .edge.pulse { animation: gpulse 1.6s ease-out; }
@@ -202,14 +207,14 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
 @keyframes gdash { to { stroke-dashoffset: -13; } }
 @keyframes gpulse { 0% { opacity: 1; filter: drop-shadow(0 0 5px currentColor); stroke-width: 7; } 100% { opacity: .85; } }
 .mk-mout { fill: var(--accent); } .mk-min { fill: var(--green); } .mk-tout { fill: var(--purple); } .mk-tin { fill: var(--cyan); }
-.mk-spawn, .mk-join { fill: var(--yellow); } .mk-user, .mk-reply { fill: var(--blue); } .mk-shell { fill: var(--muted); }
+.mk-spawn, .mk-join { fill: var(--yellow); } .mk-user, .mk-reply { fill: var(--you); } .mk-shell { fill: var(--muted); }
 .elbl { font: 11px var(--mono); text-anchor: middle; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; pointer-events: visiblePainted; }
 .elbl .l1 { fill: var(--text); font-weight: 600; }
 .elbl .l2 { fill: var(--muted); font-size: 10px; }
 .elbl .l2.bad { fill: var(--red); }
 .elbl.l-mout .l1 { fill: var(--accent); } .elbl.l-min .l1 { fill: var(--green); }
 .elbl.l-tout .l1 { fill: var(--purple); } .elbl.l-tin .l1 { fill: var(--cyan); }
-.elbl.l-spawn .l1, .elbl.l-join .l1 { fill: var(--yellow); } .elbl.l-user .l1, .elbl.l-reply .l1 { fill: var(--blue); }
+.elbl.l-spawn .l1, .elbl.l-join .l1 { fill: var(--yellow); } .elbl.l-user .l1, .elbl.l-reply .l1 { fill: var(--you); }
 .elbl.l-shell .l1 { fill: var(--muted); }
 </style>
 </head>
@@ -412,7 +417,7 @@ function buildSession(s) {
     tools.push({ id: r.key, ts: d.ts_ms, who: Graph.canonAgent(d.attrs.agent_id) || rqWho.get(rq) || '', qsrc: rqSrc.get(rq) });
   }
   const toolsOver = Graph.finishedTools(tools, sends);
-  // Once the session exited (/exit), nothing it had started still waits.
+  // Once the session exited (/exit or /clear), nothing it had started still waits.
   const exited = Graph.exitedAt(s.events);
   let refused = 0, fellBack = 0;
   for (const r of rows) {
@@ -772,7 +777,7 @@ function renderRows(s, body, rows) {
   for (const r of rows) {
     const id = s.id + '|' + r.key;
     const open = [...r.aliases].some(k => S.openRows.has(s.id + '|' + k));
-    // A row's text also depends on whether its session has exited (an /exit, or a restart after it).
+    // A row's text also depends on whether its session has exited (an /exit or /clear, or a restart after it).
     const sig = r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '');
     let re = rowEls.get(id);
     if (!re || re.sig !== sig) {
