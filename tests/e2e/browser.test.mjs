@@ -312,7 +312,7 @@ test('a Monitor shows as running in the background until its task notification a
   assert.deepEqual(page.errors, []);
 });
 
-test('after /exit the session is no longer active and nothing it started still runs', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+test('after /exit or /clear the session is no longer active and nothing it started still runs', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const now = Date.now(), sid = 'sess-exit';
   // A background command whose end notification never came, and a tool call whose result never came.
   await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'run the tests in the background' }),
@@ -344,10 +344,23 @@ test('after /exit the session is no longer active and nothing it started still r
   // Restarted: its start-up events bring it back to life.
   await post(rec(sid, 'managed_settings_resolved', Date.now(), {}));
   await waitFor(`!!${rows(sid)}.querySelector('.s-title .live')`, 'active again');
+
+  // Reported: a background command still showed as running in the graph of a session just
+  // cleared. /clear goes on in a new session, so this one ends there too. (Restarted, the session
+  // runs b1 again, beside the new b2.)
+  const t = Date.now();
+  await post(rec(sid, 'tool_decision', t, { tool_use_id: 'b2', tool_name: 'Bash', decision: 'accept', source: 'config' }),
+    rec(sid, 'tool_result', t + 6, { tool_use_id: 'b2', tool_name: 'Bash', success: 'true', duration_ms: 6,
+      tool_input: '{"command":"until grep -q done log; do sleep 2; done","run_in_background":true}' }));
+  await page.evaluate(`location.hash = '#/graph/${sid}'`);
+  await waitFor(`!document.getElementById('graphView').hidden && ${label}.includes('⏳ 2 in background') && ${live} === '● active'`, 'both commands running again');
+  await post(rec(sid, 'user_prompt', t + 10, { prompt: '/clear', command_name: 'clear', command_source: 'builtin' }));
+  await waitFor(`!${label}.some(t => t.includes('⏳')) && ${live} === ''`, 'nothing running after /clear');
+  assert.equal(await page.evaluate(`!!document.querySelector('#gNodes circle.spin')`), false, 'no busy icon');
   assert.deepEqual(page.errors, []);
 });
 
-test('rows already shown in the list stop waiting when /exit arrives, and wait again on a restart', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+test('rows already shown in the list stop waiting when /exit arrives, and wait again on a restart',{ skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const now = Date.now(), sid = 'sess-exit-open';
   await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'read a file' }),
     rec(sid, 'tool_decision', now - 8000, { tool_use_id: 'r1', tool_name: 'Read', decision: 'accept', source: 'config', tool_input: '{"file_path":"/a.txt"}' }));
@@ -417,6 +430,106 @@ test('auto-arrange puts the icons on a grid, keeps arranging new icons, and stop
   await waitFor(`${pressed} === 'false'`, 'auto-arrange off after a drag');
   assert.equal(await page.evaluate(onGrid), false, 'the dragged icon stays off the grid');
   assert.equal(await page.evaluate(`localStorage.getItem('ccv.graph.arrange')`), '0');
+  await page.evaluate(`location.hash = '#/'`);
+  assert.deepEqual(page.errors, []);
+});
+
+test('You sits left of Claude Code in its row: by default, after Reset layout and whenever auto-arrange starts over', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const sid = 'sess-you-left', now = Date.now();
+  // Many tool groups and a subagent, so the drawing spreads out on every side.
+  const tools = ['Read', 'Grep', 'Edit', 'Bash', 'WebFetch', 'TodoWrite', 'Skill', 'AskUserQuestion', 'mcp__gh__x'];
+  await post(rec(sid, 'user_prompt', now - 20000, { prompt: 'where am I' }),
+    rec(sid, 'api_request', now - 19000, { request_id: 'y1', model: 'claude-opus-5-5', input_tokens: 10, output_tokens: 5 }),
+    ...tools.map((t, i) => rec(sid, 'tool_result', now - 18000 + i * 100, { tool_use_id: 'y' + i, request_id: 'y1', tool_name: t, success: 'true' })),
+    rec(sid, 'api_request', now - 15000, { request_id: 'y2', model: 'claude-haiku-5-5', agent_id: 'a1234123412341234', input_tokens: 10 }),
+    rec(sid, 'assistant_response', now - 14000, {}));
+  // Auto-arrange off, as it starts.
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await waitFor(`document.getElementById('conn')?.textContent === 'live'`, 'the page');
+  await page.evaluate(`localStorage.setItem('ccv.graph.arrange', '0')`);
+  await page.send('Page.reload');
+  await waitFor(`document.getElementById('conn')?.textContent === 'live'`, 'the reloaded page');
+  await page.evaluate(`location.hash = '#/graph/${sid}'`);
+  const icon = key => `document.querySelector('#gNodes > g[data-key=${JSON.stringify(key)}]')`;
+  const at = key => `${icon(key)}.getAttribute('transform').match(/translate\\(([-\\d.e]+) ([-\\d.e]+)\\)/).slice(1).map(Number)`;
+  // You in Claude Code's row and on its left; `cell`: in the grid cell just left of it. The
+  // layout must be saved and the icons still (an arrangement glides there), so a check made
+  // just after a click does not pass on the drawing from before it.
+  const youLeft = cell => `(() => { const [ux, uy] = ${at('user')}, [mx, my] = ${at('main')};
+    const now = JSON.stringify([...document.querySelectorAll('#gNodes > g')].map(g => g.getAttribute('transform')));
+    const still = window.lastIcons === now; window.lastIcons = now;
+    return still && localStorage.getItem('ccv.graph.${sid}') !== null && Math.abs(uy - my) < 1e-6 && ${cell ? 'Math.abs(mx - 250 - ux) < 1e-6' : 'ux < mx'}; })()`;
+  await waitFor(`!document.getElementById('graphView').hidden && !!${icon('user')} && !!${icon('agent:a1234123412341234')}`, 'the graph');
+  const pressed = `document.getElementById('gArrange').getAttribute('aria-pressed')`;
+  assert.equal(await page.evaluate(pressed), 'false');
+  await waitFor(youLeft(false), 'You left of Claude Code in the default layout');
+
+  const mouse = (type, x, y) => page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
+  const dragYou = async () => {
+    const [cx, cy] = await waitFor(`(() => {
+      const node = ${icon('user')}, r = node.querySelector('.body').getBoundingClientRect();
+      const x = r.x + r.width / 2, y = r.y + r.height / 2;
+      return node.contains(document.elementFromPoint(x, y)) && [x, y];
+    })()`, 'a draggable You icon');
+    await mouse('mousePressed', cx, cy);
+    for (let i = 1; i <= 5; i++) await mouse('mouseMoved', cx + i * 10, cy + i * 30);
+    await mouse('mouseReleased', cx + 50, cy + 150);
+    await waitFor(`(() => { const [, uy] = ${at('user')}, [, my] = ${at('main')}; return Math.abs(uy - my) > 50; })()`, 'You dragged out of the row');
+  };
+  // Dragged away, then Reset layout: back in the default place.
+  await dragYou();
+  await page.evaluate(`document.getElementById('gReset').click()`);
+  await waitFor(youLeft(false), 'You left of Claude Code after Reset layout');
+
+  // Auto-arrange on: You glides to the cell just left of Claude Code.
+  await page.evaluate(`document.getElementById('gArrange').click()`);
+  assert.equal(await page.evaluate(pressed), 'true');
+  await waitFor(youLeft(true), 'You beside Claude Code once arranged');
+  // Reset layout while auto-arrange is on starts the arrangement over: You is beside Claude Code again.
+  await page.evaluate(`document.getElementById('gReset').click()`);
+  await waitFor(youLeft(true), 'You beside Claude Code after Reset layout, arranged');
+
+  // Dragging You turns auto-arrange off; turning it back on puts You beside Claude Code again.
+  await dragYou();
+  await waitFor(`${pressed} === 'false'`, 'auto-arrange off after a drag');
+  await page.evaluate(`document.getElementById('gArrange').click()`);
+  await waitFor(youLeft(true), 'You beside Claude Code after auto-arrange is turned back on');
+  await page.evaluate(`document.getElementById('gArrange').click()`);
+  await page.evaluate(`location.hash = '#/'`);
+  assert.deepEqual(page.errors, []);
+});
+
+test('the You icon stands out: the only filled icon, with a ring, in its own colour, in dark and light mode', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const sid = 'sess-you-look', now = Date.now();
+  await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'look at me' }),
+    rec(sid, 'api_request', now - 8000, { request_id: 'l1', model: 'claude-opus-5-5', input_tokens: 10, output_tokens: 5 }),
+    rec(sid, 'tool_result', now - 7000, { tool_use_id: 'l2', request_id: 'l1', tool_name: 'Read', success: 'true' }),
+    rec(sid, 'assistant_response', now - 6000, {}));
+  // What the page draws: the You icon's parts, the other icons' bodies, the prompt arrow and the theme's colours.
+  const look = `(() => {
+    const cs = el => getComputedStyle(el), you = document.querySelector('#gNodes > g[data-key="user"]');
+    const root = cs(document.documentElement), color = v => { const d = document.createElement('div'); d.style.color = root.getPropertyValue(v);
+      document.body.append(d); const c = cs(d).color; d.remove(); return c; };
+    return JSON.stringify({ you: color('--you'), ink: color('--you-ink'), panel: color('--panel'),
+      body: cs(you.querySelector('.body')).fill, ring: you.querySelector('.ring') && cs(you.querySelector('.ring')).stroke,
+      icon: cs(you.querySelector('.icon')).stroke, label: cs(you.querySelector('.lbl')).fill,
+      others: [...document.querySelectorAll('#gNodes > g:not([data-key="user"]) .body')].map(b => cs(b).fill),
+      arrow: cs(document.querySelector('#gEdges path.e-user')).stroke });
+  })()`;
+  for (const scheme of ['dark', 'light']) {
+    await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }] });
+    await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
+    await waitFor(`!document.getElementById('graphView').hidden && !!document.querySelector('#gNodes > g[data-key="user"]') && !!document.querySelector('#gEdges path.e-user')`, `the graph (${scheme})`);
+    const l = JSON.parse(await page.evaluate(look));
+    assert.equal(l.body, l.you, `${scheme}: You is filled with its colour`);
+    assert.notEqual(l.you, l.panel, `${scheme}: a colour other than the panel's`);
+    assert.ok(l.others.length >= 3 && l.others.every(f => f !== l.you), `${scheme}: no other icon is filled like You (${l.others.join(', ')})`);
+    assert.equal(l.ring, l.you, `${scheme}: a ring around it, in its colour`);
+    assert.equal(l.icon, l.ink, `${scheme}: the figure contrasts with the fill`);
+    assert.equal(l.label, l.you, `${scheme}: its label in its colour`);
+    assert.equal(l.arrow, l.you, `${scheme}: the prompt arrow in its colour`);
+  }
+  await page.send('Emulation.setEmulatedMedia', { features: [] });
   await page.evaluate(`location.hash = '#/'`);
   assert.deepEqual(page.errors, []);
 });

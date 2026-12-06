@@ -302,12 +302,16 @@ test('a background task with no end seen stops running with its session, or for 
 const exitCmd = (ts, name = 'exit', attrs = {}) =>
   log('user_prompt', { 'prompt.id': 'p-' + name + ts, command_name: name, command_source: 'builtin', prompt: '/' + name, ...attrs }, { ts });
 
-test('exitedAt: the session ended at its last /exit or /quit, unless a log came after it', () => {
+test('exitedAt: the session ended at its last /exit, /quit or /clear, unless a log came after it', () => {
   const work = [log('user_prompt', { 'prompt.id': 'p1', prompt: 'hi' }, { ts: 10 }), log('api_request', { request_id: 'r1' }, { ts: 20 })];
   assert.equal(Graph.exitedAt(work), null);
   assert.equal(Graph.exitedAt([]), null);
   assert.equal(Graph.exitedAt([...work, exitCmd(30)]), 30);
   assert.equal(Graph.exitedAt([...work, exitCmd(30, 'quit')]), 30);   // an alias is logged as typed
+  // /clear goes on in a new session (a new session.id): this one logs nothing more.
+  assert.equal(Graph.exitedAt([...work, exitCmd(30, 'clear')]), 30);
+  assert.equal(Graph.exitedAt([...work, exitCmd(30, 'clear'), log('api_request', { request_id: 'r2' }, { ts: 40 })]), null);
+  assert.equal(Graph.exitedAt([...work, exitCmd(30, 'clear', { command_source: 'custom' })]), null);
   // Events arrive in any order: the latest log decides.
   assert.equal(Graph.exitedAt([exitCmd(30), ...work]), 30);
   // Without command_source (an older Claude Code), the command name is enough.
@@ -319,7 +323,7 @@ test('exitedAt: the session ended at its last /exit or /quit, unless a log came 
   // The exit's own interaction span may start after its prompt: spans don't bring the session back.
   assert.equal(Graph.exitedAt([...work, exitCmd(30), span('claude_code.interaction', { user_prompt: '/exit' }, { ts: 31 })]), 30);
   // Other commands, a custom or MCP command named exit, and plain prompts are no exit.
-  for (const p of [exitCmd(30, 'clear'), exitCmd(30, 'restart'), exitCmd(30, 'exit', { command_source: 'custom' }),
+  for (const p of [exitCmd(30, 'compact'), exitCmd(30, 'restart'), exitCmd(30, 'exit', { command_source: 'custom' }),
     exitCmd(30, 'exit', { command_source: 'mcp' }), log('user_prompt', { prompt: '/exit' }, { ts: 30 })]) {
     assert.equal(Graph.exitedAt([...work, p]), null, JSON.stringify(p.attrs));
   }
@@ -356,6 +360,20 @@ test('after /exit nothing runs: no call in flight, no background task, no runnin
   // Restarted (a log after the exit): running again.
   same(state(graph([ended, ...events, exitCmd(T(6)), log('managed_settings_resolved', {}, { ts: T(7) })])),
     { terminal: 2, bg: 2, read: 1, model: 1, sub: 'running' });
+});
+
+test('after /clear nothing of the cleared session runs, though its last event is recent', () => {
+  // Reported: a background Bash with no task notification still showed as running on the
+  // Terminal icon of a session cleared a minute before (the conversation went on in a new session).
+  const events = [
+    log('user_prompt', { 'prompt.id': 'p1', prompt: 'watch the log' }, { ts: T(0) }),
+    ...launch('b1', 'Bash', T(1), { command: 'until grep -q done log; do sleep 2; done', run_in_background: true }),
+    log('user_prompt', { 'prompt.id': 'p2', prompt: 'restart it' }, { ts: T(5) }),
+  ];
+  const term = g => { const e = g.edges.get('main>tool:terminal'); return { inflight: e.inflight, bg: e.bg, status: g.nodes.get('tool:terminal').status ?? null }; };
+  same(term(graph(events)), { inflight: 1, bg: 1, status: 'running' });
+  same(term(graph([...events, exitCmd(T(6), 'clear')])), { inflight: 0, bg: 0, status: null });
+  assert.match(graph([...events, exitCmd(T(6), 'clear')]).edges.get('tool:terminal>main').title, /Bash \(background task, no end notification seen\)/);
 });
 
 test('an Agent call keeps its task notification as a prompt: its subagent tells how it ends', () => {
