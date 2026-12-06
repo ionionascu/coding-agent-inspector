@@ -185,6 +185,162 @@ test('a call without a result is running only within the running window', () => 
   assert.equal(old.edges.get('main>tool:read').inflight, 0);
 });
 
+// ------------------------------------------------------------------ background tasks
+// A <task-notification> as Claude Code logs it, in a user_prompt.
+const notice = (tu, status, summary = 'Monitor "watch CI" stream ended') => [
+  '<task-notification>', '<task-id>b1</task-id>', `<tool-use-id>${tu}</tool-use-id>`, '<output-file>/tmp/b1.output</output-file>',
+  status != null ? `<status>${status}</status>` : '', `<summary>${summary}</summary>`, '</task-notification>'].join('\n');
+const notify = (tu, ts, status = 'completed', summary) => log('user_prompt', { 'prompt.id': 'p-' + tu + ts, prompt: notice(tu, status, summary) }, { ts });
+const launch = (tu, name, ts, input = {}, attrs = {}) => [
+  log('tool_decision', { tool_use_id: tu, tool_name: name, decision: 'accept', ...attrs }, { ts }),
+  log('tool_result', { tool_use_id: tu, tool_name: name, success: 'true', duration_ms: '6', tool_input: JSON.stringify(input), ...attrs }, { ts: ts + 6 }),
+];
+const monitor = (tu, ts, input = {}) => launch(tu, 'Monitor', ts, { description: 'watch CI', command: 'gh pr checks 3', ...input });
+
+test('taskNotice reads a task notification, also one cut off, and nothing else', () => {
+  same(Graph.taskNotice(notice('tu1', 'completed')), { toolUseId: 'tu1', taskId: 'b1', status: 'completed', summary: 'Monitor "watch CI" stream ended', end: true });
+  for (const st of ['failed', 'killed', 'stopped']) assert.equal(Graph.taskNotice(notice('tu1', st)).end, true, st);
+  // A Monitor's notification while it still streams, or one without a status, does not end it.
+  for (const st of ['running', 'in_progress', null]) assert.equal(Graph.taskNotice(notice('tu1', st)).end, false, String(st));
+  // Only the start of a long prompt reaches the browser: a cut summary is kept, a cut status or id is not read.
+  const full = notice('tu1', 'completed');
+  same(Graph.taskNotice(full.slice(0, full.indexOf('stream')) + '…'), { toolUseId: 'tu1', taskId: 'b1', status: 'completed', summary: 'Monitor "watch CI"', end: true });
+  same(Graph.taskNotice(full.slice(0, full.indexOf('ted</status>')) + '…'), { toolUseId: 'tu1', taskId: 'b1', status: null, summary: null, end: false });
+  assert.equal(Graph.taskNotice(full.slice(0, full.indexOf('</tool-use-id>'))).toolUseId, null);
+  assert.equal(Graph.taskNotice('  \n' + full).toolUseId, 'tu1');
+  for (const p of ['fix the bug', 'see <task-notification> below', '', null, undefined, '<REDACTED>']) assert.equal(Graph.taskNotice(p), null, String(p));
+});
+
+test('a Monitor runs in the background from its call until its notification ends it', () => {
+  const started = [log('user_prompt', { 'prompt.id': 'p1', prompt: 'wait for CI' }, { ts: T(0) }), ...monitor('m1', T(1))];
+  let g = graph(started);
+  const up = () => g.edges.get('main>tool:terminal'), term = () => g.nodes.get('tool:terminal');
+  // The call returned at once, but its task still runs: a pending arrow and a busy icon, no result yet.
+  assert.equal(up().inflight, 1);
+  assert.equal(up().bg, 1);
+  assert.equal(up().solid, false);
+  assert.equal(up().pl1, '⏳ 1 in background');
+  assert.match(up().ptitle, /It runs in the background: the call returned/);
+  assert.match(up().ptitle, /Monitor ⏳ \(running in the background\)/);
+  assert.equal(g.edges.has('tool:terminal>main'), false);
+  assert.equal(term().status, 'running');
+  assert.equal(term().sub2, '⏳ 1 in background');
+  assert.match(term().title, /1 background task still running/);
+  same(term().list.map(c => [c.bg, c.running]), [[true, true]]);
+
+  // A notification while it streams does not end it, and is not a prompt of yours.
+  g = graph([...started, notify('m1', T(30), 'running', 'Monitor "watch CI" event')]);
+  assert.equal(up().bg, 1);
+  assert.equal(g.edges.get('user>main').n, 1);
+
+  // Its end notification: a result, with how long the task ran; the prompt count leaves it out.
+  g = graph([...started, notify('m1', T(30), 'running'), notify('m1', T(241))]);
+  assert.equal(up().inflight, 0);
+  assert.equal(up().bg, 0);
+  assert.equal(up().l1, '1 call');
+  const down = g.edges.get('tool:terminal>main');
+  same([down.n, down.bg, down.fails], [1, 1, 0]);
+  assert.match(down.title, /1 background task ended \(task notification\)/);
+  assert.match(down.title, /Monitor \(background task completed after 4m00s\)/);
+  assert.equal(term().status, undefined);
+  assert.equal(term().sub2, '');
+  assert.equal(g.edges.get('user>main').n, 1);
+  assert.equal(g.nodes.get('user').list.length, 1);
+  // Only a notification that came was counted: one with no tool call it names stays a prompt.
+  g = graph([...started, notify('elsewhere', T(9))]);
+  assert.equal(g.edges.get('user>main').n, 2);
+});
+
+test('a background task that failed or was killed is a failed result', () => {
+  for (const st of ['failed', 'killed']) {
+    const g = graph([...launch('b1', 'Bash', T(1), { command: 'make', run_in_background: true }), notify('b1', T(9), st, 'Background command "make" failed')]);
+    const down = g.edges.get('tool:terminal>main');
+    same([down.n, down.fails, down.bg], [1, 1, 1]);
+    assert.match(down.title, new RegExp(`Bash ✗ ${st} \\(background task ${st} after 8\\.0s\\)`));
+  }
+  // A launch that failed starts no task: its own error is the reason.
+  const g = graph([log('tool_result', { tool_use_id: 'b2', tool_name: 'Bash', success: 'false', error_type: 'ShellError',
+    tool_input: '{"command":"x","run_in_background":true}' }, { ts: T(1) })]);
+  assert.equal(g.edges.get('main>tool:terminal').bg, 0);
+  assert.match(g.edges.get('tool:terminal>main').title, /Bash ✗ ShellError: /);
+});
+
+test('a terminal command runs in the background only when asked to, or once a notification names it', () => {
+  const bg = g => g.edges.get('main>tool:terminal').bg;
+  assert.equal(bg(graph(launch('b1', 'Bash', T(1), { command: 'sleep 60', run_in_background: true }))), 1);
+  assert.equal(bg(graph(launch('b1', 'PowerShell', T(1), { command: 'Start-Sleep 60', run_in_background: 'true' }))), 1);
+  assert.equal(bg(graph(launch('b1', 'Bash', T(1), { command: 'ls', run_in_background: false }))), 0);
+  assert.equal(bg(graph(launch('b1', 'Bash', T(1), { command: 'ls' }))), 0);
+  // A command moved to the background while it ran: known only from its notification.
+  const g = graph([...launch('b1', 'Bash', T(1), { command: 'npm test' }), notify('b1', T(70), 'completed', 'Background command "npm test" completed (exit code 0)')]);
+  same(g.nodes.get('tool:terminal').list.map(c => [c.bg, c.end?.status, c.ok]), [[true, 'completed', true]]);
+  // A rejected call starts nothing.
+  const r = graph([log('tool_decision', { tool_use_id: 'b2', tool_name: 'Monitor', decision: 'reject' }, { ts: T(1) })]);
+  same([r.edges.get('main>tool:terminal').rejects, r.edges.get('main>tool:terminal').bg], [1, 0]);
+  // Subagents' background tasks are theirs.
+  assert.equal(graph(monitor('m1', T(1)).map(e => ({ ...e, attrs: { ...e.attrs, agent_id: X } }))).edges.get(`agent:${X}>tool:terminal`).bg, 1);
+});
+
+test('a background task with no end seen stops running with its session, or for a Monitor once its timeout passed', () => {
+  const OLD = NOW - 30 * 60e3;   // the session's last event: half an hour ago
+  const bg = g => g.edges.get('main>tool:terminal').bg;
+  const g = graph(launch('b1', 'Bash', OLD, { command: 'sleep 9999', run_in_background: true }));
+  assert.equal(bg(g), 0);
+  assert.equal(g.edges.get('main>tool:terminal').inflight, 0);
+  // Then it counts as its launch result, marked as never seen to end.
+  const down = g.edges.get('tool:terminal>main');
+  same([down.n, down.bg, down.fails], [1, 0, 0]);
+  assert.match(down.title, /Bash \(background task, no end notification seen\)/);
+  // A Monitor's own timeout keeps it running while the session is quiet.
+  assert.equal(bg(graph(monitor('m1', OLD, { timeout_ms: 3600e3 }))), 1);
+  assert.equal(bg(graph(monitor('m1', OLD, { timeout_ms: 60e3 }))), 0);
+  assert.equal(bg(graph(monitor('m1', OLD))), 0);
+});
+
+test('an Agent call keeps its task notification as a prompt: its subagent tells how it ends', () => {
+  const g = graph([log('tool_result', { tool_use_id: 'ag1', tool_name: 'Agent', success: 'true',
+    tool_input: '{"description":"count","prompt":"count files","run_in_background":true}' }, { ts: T(1) }),
+  notify('ag1', T(9), 'completed', 'Agent "count" finished')]);
+  assert.equal(g.edges.get('user>main').n, 1);
+  assert.equal(g.edges.has('main>tool:terminal'), false);
+});
+
+test('a background flag cut off in the browser is read from the full stored event', async () => {
+  const input = JSON.stringify({ command: 'x'.repeat(40), run_in_background: true });
+  const fetched = [];
+  const app2 = load({ now: NOW, fetch: url => {
+    fetched.push(url);
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ id: 2, attrs: { tool_input: input } }) });
+  } });
+  const res = log('tool_result', { tool_use_id: 'b1', tool_name: 'Bash', success: 'true', tool_input: input.slice(0, 30) + '…' }, { ts: T(1), id: 2 });
+  res.truncated = true;
+  const s = { id: 's1', events: [res], dirty: true };
+  app2.buildSession(s);
+  assert.equal(app2.Graph.buildGraph(s).edges.get('main>tool:terminal').bg, 0, 'unknown until the full event is in');
+  same(fetched, ['/api/events/2']);
+  await new Promise(r => setImmediate(r));
+  assert.equal(app2.Graph.buildGraph(s).edges.get('main>tool:terminal').bg, 1);
+  assert.equal(fetched.length, 1, 'fetched once');
+  // A cut-off input that is not missing the flag needs no fetch.
+  const app3 = load({ now: NOW, fetch: url => { fetched.push(url); return new Promise(() => {}); } });
+  const r3 = log('tool_result', { tool_use_id: 'b1', tool_name: 'Bash', success: 'true', tool_input: '{"run_in_background":false,"command":"ls","description":"li…' }, { ts: T(1), id: 3 });
+  r3.truncated = true;
+  assert.equal(app3.Graph.buildGraph(session(app3, [r3])).edges.get('main>tool:terminal').bg, 0);
+  assert.equal(fetched.length, 1);
+});
+
+test('the tool panel tells a background task running from one that ended, and what its notification said', () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const evs = [...monitor('m1', T(1)), ...launch('b1', 'Bash', T(2), { command: 'make', run_in_background: true }), notify('b1', T(64), 'failed', 'Background command "make" failed (exit code 2)'),
+    ...launch('b2', 'Bash', T(3), { command: 'ls' })];
+  const n = dapp.Graph.buildGraph(session(dapp, evs)).nodes.get('tool:terminal');
+  const rows = dapp.Graph.callList(n.list).filter(x => x.classList.contains('gcall')).map(x => x.textContent);
+  assert.equal(rows.length, 3);
+  assert.match(rows[0], /Bash ✓ls$/);
+  assert.match(rows[1], /Bash ✗ failedmakebackground task failed after 1m02s: Background command "make" failed \(exit code 2\)$/);
+  assert.match(rows[2], /Monitor running in the backgroundgh pr checks 3$/);
+});
+
 test('finishedTools ends a call only by a later send of the same agent and query source', () => {
   const t = (id, ts, who = 'main', qsrc = 'repl_main_thread') => ({ id, ts, who, qsrc });
   const sends = [{ ts: 5, who: 'main', qsrc: 'repl_main_thread' }, { ts: 9, who: 'main', qsrc: 'classifier' }, { ts: 3, who: X, qsrc: 'agent:custom' }];

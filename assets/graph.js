@@ -577,9 +577,9 @@ const Graph = (() => {
   function callLines(list, max = 12) {
     if (!list.length) return '';
     const lines = list.slice(-max).reverse().map(c => {
-      const st = c.rejected ? ' ✗ rejected' : c.running ? ' ⏳' : c.result ? (c.ok ? '' : ' ✗ ' + (c.a.error_type || 'failed')) : ' · no result seen';
-      const args = oneLine(toolParamsPreview(c.a), 70);
-      return `${fmtTime(c.ts)} ${c.label}${st}${args ? ': ' + args : ''}`;
+      const st = c.rejected ? ' ✗ rejected' : c.running ? ' ⏳' : c.result ? (c.ok ? '' : ' ✗ ' + failure(c)) : ' · no result seen';
+      const args = oneLine(toolParamsPreview(c.a), 70), bg = bgNote(c);
+      return `${fmtTime(c.ts)} ${c.label}${st}${bg ? ` (${bg})` : ''}${args ? ': ' + args : ''}`;
     });
     return `\n\n${list.length > max ? `Latest ${max} of ${list.length}` : 'Calls'} (click the icon for details):\n` + lines.join('\n');
   }
@@ -597,8 +597,24 @@ const Graph = (() => {
   // The text of a terminal command. Long values reach the browser cut off (the websocket sends a
   // preview), so a command that was cut is read from its stored event, fetched once; until it
   // arrives the command is left out rather than read from the preview.
-  const fullCmds = new Map();   // event id -> { p: the fetch, cmd: the full text, null while fetching }
+  const fullEvs = new Map();   // event id -> { p: the fetch, attrs: its attributes, null while fetching, false if it failed }
   let fullVer = 0;
+  // The attributes of a cut-off event, fetched once; null until they arrive, false if the fetch failed.
+  function fullAttrs(e) {
+    let f = fullEvs.get(e.id);
+    // A new snapshot (S.full cleared) may reuse ids for other events: fetch again.
+    if (!f || (S.full.get(e.id) !== f.p && f.attrs !== null)) {
+      const p = fetchFull(e);
+      f = { p, attrs: null };
+      fullEvs.set(e.id, f);
+      p.then(full => {
+        f.attrs = full.attrs?.['inspector.fetch_error'] ? false : (full.attrs || {});
+        fullVer++;
+        scheduleRender();
+      });
+    }
+    return f.attrs;
+  }
   const cmdOf = a => field(a.tool_parameters, 'full_command') ?? field(a.tool_input, 'command') ?? a.full_command ?? null;
   function terminalCommand(c) {
     const preview = cmdOf(c.a);
@@ -606,24 +622,50 @@ const Graph = (() => {
     if (!cut.length || (preview != null && !String(preview).endsWith('…'))) return preview;
     let best = null, waiting = false;
     for (const e of cut) {
-      let f = fullCmds.get(e.id);
-      // A new snapshot (S.full cleared) may reuse ids for other events: fetch again.
-      if (!f || (S.full.get(e.id) !== f.p && f.cmd !== null)) {
-        const p = fetchFull(e);
-        f = { p, cmd: null };
-        fullCmds.set(e.id, f);
-        p.then(full => {
-          const v = full.attrs?.['inspector.fetch_error'] ? false : cmdOf(full.attrs || {});
-          f.cmd = v == null ? false : String(v);
-          fullVer++;
-          scheduleRender();
-        });
-      }
-      if (f.cmd === null) waiting = true;
-      else if (f.cmd !== false && (best == null || f.cmd.length > best.length)) best = f.cmd;
+      const fa = fullAttrs(e), v = fa ? cmdOf(fa) : null;
+      if (fa === null) waiting = true;
+      else if (v != null && (best == null || String(v).length > best.length)) best = String(v);
     }
     return best ?? (waiting ? null : preview);
   }
+
+  // ------------------------------------------------------------ background tasks
+  // Some tool calls start work that goes on after the call returns: Monitor always, a terminal
+  // command with run_in_background. The call's result only says the task started. When the task
+  // ends, Claude Code hands the agent a <task-notification> naming the call's tool_use_id, and logs
+  // it as a user_prompt. A Monitor may also notify while it still runs (one per event it streams).
+
+  // The notification a prompt carries: { toolUseId, taskId, status, summary, end }, or null for an
+  // ordinary prompt. `end`: the status says the task is over (completed, failed, killed …).
+  // Only the start of a long prompt reaches the browser, so a field cut off is null.
+  function taskNotice(prompt) {
+    const s = String(prompt ?? '').trimStart();
+    if (!s.startsWith('<task-notification>')) return null;
+    const tag = (t, cut = false) => {
+      const m = s.match(new RegExp(`<${t}>([^<]*)(</${t}>)?`));
+      return m && (m[2] || cut) ? m[1].replace(/…$/, '').trim() : null;
+    };
+    const status = tag('status');
+    return { toolUseId: tag('tool-use-id'), taskId: tag('task-id'), status, summary: tag('summary', true),
+      end: !!status && !/^(running|pending|queued|started|in[_ ]progress)$/i.test(status) };
+  }
+  // Whether a call's input asks to run it in the background. The input sits on its tool_result;
+  // when the browser got it cut off before the flag, the full event is read (fetched once).
+  function launchedInBackground(c) {
+    if (c.name === 'Monitor') return true;
+    const ti = c.result?.attrs?.tool_input;
+    const v = field(ti, 'run_in_background');
+    if (v != null) return truthy(v);
+    if (!c.result?.truncated || !String(ti ?? '').endsWith('…')) return false;
+    const fa = fullAttrs(c.result);
+    return !!fa && truthy(field(fa.tool_input, 'run_in_background'));
+  }
+  // Why a call that did not go well failed: its error, or the end status of its background task.
+  const failure = c => (c.end && truthy(c.result?.attrs?.success) ? c.end.status : c.a.error_type) || 'failed';
+  // A background task's own state, after the call's: how long it ran, or that it still runs.
+  const bgNote = c => !c.bg ? '' : c.running ? 'running in the background'
+    : c.end ? `background task ${c.end.status} after ${fmtDur(c.end.e.ts_ms - c.ts)}`
+    : 'background task, no end notification seen';
 
   // ------------------------------------------------------------ model calls without an end
   // Where a request stands in its agent's conversation: the assistant message a "continue"
@@ -726,7 +768,7 @@ const Graph = (() => {
       const k = from + '>' + to;
       let x = g.edges.get(k);
       if (!x) {
-        x = { key: k, from, to, cls, n: 0, tin: 0, cr: 0, cw: 0, tout: 0, cost: 0, errors: 0, refusals: 0, fallbacks: 0, bytes: 0, fails: 0, rejects: 0, inflight: 0, msgs: 0 };
+        x = { key: k, from, to, cls, n: 0, tin: 0, cr: 0, cw: 0, tout: 0, cost: 0, errors: 0, refusals: 0, fallbacks: 0, bytes: 0, fails: 0, rejects: 0, inflight: 0, bg: 0, msgs: 0 };
         g.edges.set(k, x);
       }
       return x;
@@ -776,6 +818,10 @@ const Graph = (() => {
       }
       switch (e.name) {
         case 'user_prompt': {
+          // A background task's notification is not a prompt of yours: it belongs to the tool call
+          // that started the task (Agent calls keep theirs: their subagent tells how they end).
+          const tn = taskNotice(a.prompt ?? a.prompt_text), tc = tn?.toolUseId && calls.get(tn.toolUseId);
+          if (tc && !AGENT_TOOLS.has(tc.name)) { (tc.notices ||= []).push({ ...tn, e }); break; }
           const u = node(USER, () => ({ kind: 'user' }));
           u.first = Math.min(u.first, e.ts_ms);
           u.list.push(e);
@@ -901,6 +947,12 @@ const Graph = (() => {
       // User-configured MCP tools are logged as "mcp_tool"; the real name is in tool_parameters.
       c.label = c.params.mcp_tool_name || c.name;
       if (AGENT_TOOLS.has(c.name)) { agentCalls.push(c); continue; }
+      // A background task runs from its call until a notification ends it, while its session is
+      // active or, for a Monitor, until its own timeout has passed.
+      c.end = c.notices?.find(x => x.end) || null;
+      c.bg = !c.rejected && !!c.result && (!!c.notices || (c.ok && launchedInBackground(c)));
+      if (c.bg && c.end) c.ok = c.ok && /^completed$/i.test(c.end.status);
+      else if (c.bg && c.ok) c.bgRunning = sessionActive || now < c.ts + (num(field(c.a.tool_input, 'timeout_ms')) || 0);
       if (c.name === 'SendMessage') { sendCalls.push(c); continue; }
       addToolCall(c);
     }
@@ -914,12 +966,16 @@ const Graph = (() => {
       up.n++; up.bytes += num(c.a.tool_input_size_bytes) || 0;
       (up.calls ||= []).push(c);
       if (c.rejected) up.rejects++;
-      else if (c.result) {
+      else if (c.result && !c.bgRunning) {
         const down = edge(grp.key, c.who, 'tin');
         down.n++; down.bytes += num(c.a.tool_result_size_bytes) || 0;
         (down.calls ||= []).push(c);
+        if (c.end) down.bg++;
         if (!c.ok) { down.fails++; n.fails++; }
-      } else if (!toolsOver.has(c.id) && now - c.ts < RUNNING_WINDOW) { up.inflight++; c.running = true; }
+      } else if (c.bgRunning || (!toolsOver.has(c.id) && now - c.ts < RUNNING_WINDOW)) {
+        up.inflight++; c.running = true;
+        if (c.bgRunning) { up.bg++; n.bg = (n.bg || 0) + 1; }
+      }
     }
 
     // ---- subagents
@@ -1073,7 +1129,11 @@ const Graph = (() => {
         const via = n.shell?.length || 0;
         n.sub = [n.calls || !via ? plural(n.calls, 'call') : '', n.fails ? `${n.fails} failed` : '', via ? `${via} via terminal` : ''].filter(Boolean).join(' · ');
         n.title = n.label + '\n' + [...n.names].map(([k, v]) => `${k}: ${v}`).join('\n')
-          + (via ? `${n.names.size ? '\n' : ''}${plural(via, 'terminal command')} (read from the command text)` : '');
+          + (via ? `${n.names.size ? '\n' : ''}${plural(via, 'terminal command')} (read from the command text)` : '')
+          + (n.bg ? `\n${plural(n.bg, 'background task')} still running` : '');
+        // A task still running in the background keeps the icon busy after its call returned.
+        n.sub2 = n.bg ? `⏳ ${n.bg} in background` : '';
+        n.status = n.bg ? 'running' : undefined;
       } else if (n.kind === 'user') {
         n.label = 'You';
         n.sub = plural(n.list.length, 'prompt');
@@ -1112,14 +1172,17 @@ const Graph = (() => {
           e.title = `${plural(done, 'call')}, ${fmtBytes(e.bytes)} of input` + (e.rejects ? ` · ${e.rejects} rejected` : '') + callLines(finished);
           e.w = done; e.sig = `${done}:${e.rejects}`;
           e.pend = e.inflight;
-          e.pl1 = `⏳ ${e.inflight} running`;
-          e.ptitle = `${plural(e.inflight, 'call')} without a result yet` + callLines(running);
+          e.pl1 = e.bg === e.inflight ? `⏳ ${e.bg} in background` : `⏳ ${e.inflight} running` + (e.bg ? ` (${e.bg} in background)` : '');
+          e.ptitle = `${plural(e.inflight, 'call')} without a result yet`
+            + (e.bg ? `\n${e.bg === e.inflight ? (e.bg === 1 ? 'It runs' : 'They run') : `${e.bg} of them run`} in the background: the call returned, the task has not reported its end yet` : '')
+            + callLines(running);
           break;
         }
         case 'tin':
           e.l1 = plural(e.n, 'result');
           e.l2 = (e.fails ? `${e.fails} failed · ` : '') + fmtBytes(e.bytes);
-          e.title = `${plural(e.n, 'result')}, ${fmtBytes(e.bytes)}` + (e.fails ? ` · ${e.fails} failed` : '') + callLines(e.calls);
+          e.title = `${plural(e.n, 'result')}, ${fmtBytes(e.bytes)}` + (e.fails ? ` · ${e.fails} failed` : '')
+            + (e.bg ? `\n${plural(e.bg, 'background task')} ended (task notification)` : '') + callLines(e.calls);
           e.w = e.n; e.sig = `${e.n}:${e.fails}`;
           break;
         case 'spawn':
@@ -1562,6 +1625,8 @@ const Graph = (() => {
         sv('text', { class: 'model-ini', y: 8, style: `fill:${c}`, text: n.label[0] || '?' }));
     } else if (n.kind === 'tool') {
       kids.push(sv('rect', { class: 'body', x: -r, y: -r, width: 2 * r, height: 2 * r, rx: 12 }), icon(n.icon, r));
+      // Around the corners of the square: a task of this tool still runs in the background.
+      if (n.status === 'running') kids.push(sv('circle', { class: 'spin', r: r + 7, style: 'stroke:var(--purple)' }));
     } else {
       kids.push(sv('circle', { class: 'body', r }), icon('user', r));
     }
@@ -1873,11 +1938,15 @@ const Graph = (() => {
 
   function callList(list, max = 40) {
     const rows = list.slice(-max).reverse().map(c => {
-      const st = c.rejected ? el('span', { class: 'bad', text: 'rejected' }) : c.result ? (c.ok ? el('span', { class: 'ok', text: '✓' }) : el('span', { class: 'bad', text: '✗ ' + (c.a.error_type || 'failed') })) : el('span', { class: 'warn', text: 'running' });
+      const st = c.rejected ? el('span', { class: 'bad', text: 'rejected' }) : c.running && c.bg ? el('span', { class: 'warn', text: 'running in the background' })
+        : c.result ? (c.ok ? el('span', { class: 'ok', text: '✓' }) : el('span', { class: 'bad', text: '✗ ' + failure(c) })) : el('span', { class: 'warn', text: 'running' });
+      // A background task's end: how long it ran and what its notification said.
+      const bg = c.bg && !c.running ? bgNote(c) + (c.end?.summary ? ': ' + c.end.summary : '') : '';
       return el('div', { class: 'gcall' },
         el('div', null, el('span', { class: 'time', text: fmtTime(c.ts) }), ' ', el('span', { class: 'toolname', text: c.label }), ' ', st,
           c.who !== MAIN ? el('span', { class: 'muted', text: ' · ' + nodeName(c.who) }) : null),
-        el('div', { class: 'muted mono', text: oneLine((GROUP_OF.get(c.name)?.key === 'tool:terminal' && terminalCommand(c)) || toolParamsPreview(c.a), 200) }));
+        el('div', { class: 'muted mono', text: oneLine((GROUP_OF.get(c.name)?.key === 'tool:terminal' && terminalCommand(c)) || toolParamsPreview(c.a), 200) }),
+        bg ? el('div', { class: 'muted', text: oneLine(bg, 200) }) : null);
     });
     return [el('h4', { text: list.length > max ? `Latest ${max} of ${list.length} calls` : `Calls (${list.length})` }), ...rows];
   }
@@ -2112,8 +2181,8 @@ const Graph = (() => {
     renderPanel();
   }
 
-  // graphEvents, canonAgent, shellEffects, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
+  // graphEvents, canonAgent, shellEffects, taskNotice, callList, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
   // supersededCalls, dismissedSuggestions, finishedTools and sentAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
-  return { render, buildGraph, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { render, buildGraph, taskNotice, callList, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

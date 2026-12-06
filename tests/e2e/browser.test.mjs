@@ -265,6 +265,43 @@ test('a tool call whose result was never logged stops running once its agent sen
   assert.deepEqual(page.errors, []);
 });
 
+test('a Monitor shows as running in the background until its task notification arrives', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now(), sid = 'sess-monitor';
+  // The Monitor call returns at once; its task goes on.
+  await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'wait for CI' }),
+    rec(sid, 'tool_decision', now - 8000, { tool_use_id: 'm1', tool_name: 'Monitor', decision: 'accept', source: 'config' }),
+    rec(sid, 'tool_result', now - 7994, { tool_use_id: 'm1', tool_name: 'Monitor', success: 'true', duration_ms: 6,
+      tool_input: '{"description":"Wait for CI","timeout_ms":300000,"command":"gh pr checks 3"}' }));
+
+  await page.evaluate(`location.hash = '#/graph/${sid}'`);
+  const term = `document.querySelector('#gNodes > g[data-key="tool:terminal"]')`;
+  const label = `[...document.querySelectorAll('#graphView .elbl')].map(l => l.querySelector('.l1')?.textContent || '')`;
+  await waitFor(`!document.getElementById('graphView').hidden && ${label}.includes('⏳ 1 in background')`, 'the background arrow');
+  assert.equal(await page.evaluate(`${term}.classList.contains('st-running') && !!${term}.querySelector('circle.spin')`), true, 'the Terminal icon is busy');
+  assert.match(await page.evaluate(`${term}.textContent`), /⏳ 1 in background/);
+  assert.equal(await page.evaluate(`${label}.includes('1 prompt')`), true);
+
+  // Its end notification comes as a user_prompt: the task is over, and it is not counted as a prompt.
+  await post(rec(sid, 'user_prompt', now - 1000, { prompt: '<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>m1</tool-use-id>\n'
+    + '<status>completed</status>\n<summary>Monitor "Wait for CI" stream ended</summary>\n</task-notification>' }));
+  await waitFor(`!${label}.some(t => t.includes('in background')) && ${label}.includes('1 result')`, 'the task ended');
+  assert.equal(await page.evaluate(`${term}.classList.contains('st-running') || !!${term}.querySelector('circle.spin')`), false);
+  assert.equal(await page.evaluate(`${label}.includes('1 prompt')`), true, 'the notification is no prompt of yours');
+
+  // The icon's panel says how long the task ran and what its notification said.
+  // Clicked only once the icon has stayed on top at the same place for 300 ms (the view can still refit).
+  const [cx, cy] = await waitFor(`(() => {
+    const node = ${term}, r = node.querySelector('.body').getBoundingClientRect();
+    const x = r.x + r.width / 2, y = r.y + r.height / 2, t = performance.now(), last = window.__termAt;
+    if (!node.contains(document.elementFromPoint(x, y)) || !last || last.x !== x || last.y !== y) { window.__termAt = { x, y, t }; return false; }
+    return t - last.t >= 300 && [x, y];
+  })()`, 'a Terminal icon that stays in place');
+  const mouse = type => page.send('Input.dispatchMouseEvent', { type, x: cx, y: cy, button: type === 'mouseMoved' ? 'none' : 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1 });
+  await mouse('mouseMoved'); await mouse('mousePressed'); await mouse('mouseReleased');
+  await waitFor(`!document.getElementById('gPanel').hidden && document.getElementById('gPanel').textContent.includes('background task completed after 7.0s: Monitor "Wait for CI" stream ended')`, 'the panel line');
+  assert.deepEqual(page.errors, []);
+});
+
 test('auto-arrange puts the icons on a grid, keeps arranging new icons, and stops when an icon is dragged', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const sid = 'sess-arrange', now = Date.now();
   await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'arrange me' }),
