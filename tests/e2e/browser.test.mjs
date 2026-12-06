@@ -644,6 +644,64 @@ test('a model icon lists its calls, newest first, and each opens its own details
   assert.deepEqual(page.errors, []);
 });
 
+test('a response Claude Code discarded is marked live in the list, the filter and the graph', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  // The captured sequence, with bodies in files as Claude Code writes them: a continue chain, a
+  // stream cut off after its thinking block (a normal api_request), then the user's "retry" in a
+  // new thread that holds the conversation without that response.
+  const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-discarded', model = 'claude-opus-5-5', now = Date.now();
+  const user = t => ({ role: 'user', content: [{ type: 'text', text: t }] });
+  const results = { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'dtu1', content: 'ok' }] };
+  const msg1 = [{ type: 'thinking', thinking: '<REDACTED>', signature: 'dsig1' }, { type: 'tool_use', id: 'dtu1', name: 'Bash', input: {} }];
+  const file = (name, v) => { fs.writeFileSync(path.join(raw, name), JSON.stringify(v)); return path.join(raw, name); };
+  const a = rb => ({ request_body_id: rb, request_id: 'rq-' + rb, model, query_source: 'repl_main_thread' });
+  const sent = (rb, ts, body) => rec(sid, 'api_request_body', ts, { ...a(rb), body_ref: file(rb + '.request.json', { model, ...body }) });
+  const ended = (rb, ts, body) => [rec(sid, 'api_response_body', ts, { ...a(rb), body_ref: file(rb + '.response.json', { model, ...body }) }),
+    rec(sid, 'api_request', ts, { ...a(rb), cost_usd: 0.11, input_tokens: 2, output_tokens: 8, duration_ms: 1000 })];
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'discard me' }),
+    sent('d1', now - 29000, { thread: { type: 'create' }, messages: [user('discard me')] }),
+    ...ended('d1', now - 28000, { id: 'msg_d1', content: msg1, stop_reason: 'tool_use' }),
+    sent('d2', now - 27000, { thread: { type: 'continue', previous_message_id: 'msg_d1' }, messages: [results] }),
+    ...ended('d2', now - 20000, { id: 'msg_d2', content: [{ type: 'thinking', thinking: '<REDACTED>', signature: 'dsig2' }], stop_reason: 'end_turn' }));
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  await waitFor(`${rowInfo(sid)}.join() === 'prompt,api,api'`, 'the rows before the retry');
+
+  // The follow-up request arrives while the row is on screen: the row turns without a reload.
+  await post(rec(sid, 'user_prompt', now - 10000, { prompt: 'retry' }),
+    sent('d3', now - 9000, { thread: { type: 'create' }, messages: [user('discard me'), { role: 'assistant', content: msg1 }, results, user('retry')] }));
+  await waitFor(`${rowInfo(sid)}.join() === 'prompt,api,discarded,prompt,api'`, 'the discarded row');
+  const row = `[...${rows(sid)}.querySelectorAll('.row')][2]`;
+  assert.ok(await page.evaluate(`${row}.classList.contains('k-discarded')`));
+  assert.match(await page.evaluate(`${row}.querySelector('.sum .l1').textContent`), /repl_main_thread⚠ response discarded: the next request went on without it/);
+  assert.equal(await page.evaluate(`getComputedStyle(${row}.querySelector('.badge')).borderTopStyle`), 'dashed');
+  // Its cost still counts, and the header counts it.
+  assert.equal(await page.evaluate(`${row}.querySelectorAll('.num')[0].textContent`), '$0.110');
+  assert.match(await page.evaluate(`${rows(sid)}.querySelector('.s-totals .discarded').textContent`), /^1 discarded$/);
+  // The Overview explains it and names the request that left it out.
+  await page.evaluate(`${row}.querySelector('.r-main').click()`);
+  await waitFor(`${row}.querySelector('.callout.discarded')?.textContent.includes('request body d3')`, 'the discard callout');
+
+  // The filter finds it.
+  const filter = q => page.evaluate(`(() => { const q = document.getElementById('q'); q.value = ${JSON.stringify(q)}; q.dispatchEvent(new Event('input')); })()`);
+  await filter('discarded');
+  await waitFor(`${rows(sid)}.querySelectorAll('.row').length === 1 && ${rowInfo(sid)}.join() === 'discarded:open'`, 'only the discarded row');
+  await filter('');
+
+  // The graph counts it on the model icon, and the model's call list shows it.
+  await page.evaluate(`location.hash = '#/graph/${sid}'`);
+  const icon = `document.querySelector('#gNodes > g[data-key="model:${model}"]')`;
+  const subs = `[...(${icon}?.querySelectorAll('.sub') || [])].map(t => t.textContent).join(' | ')`;
+  await waitFor(`${subs}.includes('discarded')`, 'the discard count on the model icon');
+  // The retry has not ended yet, so it is not counted as a call of the model.
+  assert.equal(await page.evaluate(subs), '2 calls · $0.220 | ⚠ 1 discarded');
+  await clickIcon('model:' + model);
+  await waitFor(`[...document.querySelectorAll('#gPanel .gmcall .badge')].map(b => b.textContent).join() === 'api,discarded,api'`, 'the model calls');
+  await page.evaluate(`location.hash = '#/'`);
+  assert.deepEqual(page.errors, []);
+});
+
 test('the list shows the 20 most recent sessions, and Show more / Show all list the rest',{ skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   await page.evaluate(`location.hash = '#/'`);
   // 45 sessions, later than any event the earlier tests sent: page-01 is the oldest of them.
@@ -674,7 +732,14 @@ test('the list shows the 20 most recent sessions, and Show more / Show all list 
   await page.evaluate(`document.getElementById('moreNext').click()`);
   await waitFor(`${visible}.length === 40`, 'the next 20 sessions');
   assert.deepEqual(await page.evaluate(visible), titles([...ids, 'page-46'].slice(6).reverse()));
-  assert.equal(await page.evaluate(more), `Showing 40 of ${total + 1} sessions | Show ${total + 1 - 40} more`);
+  // The earlier tests' sessions decide how many pages are left: page on while more than 20 are.
+  let shown = 40;
+  for (; total + 1 - shown > 20; shown += 20) {
+    assert.equal(await page.evaluate(more), `Showing ${shown} of ${total + 1} sessions | Show 20 more | Show all ${total + 1}`);
+    await page.evaluate(`document.getElementById('moreNext').click()`);
+    await waitFor(`${visible}.length === ${shown + 20}`, 'the next 20 sessions');
+  }
+  assert.equal(await page.evaluate(more), `Showing ${shown} of ${total + 1} sessions | Show ${total + 1 - shown} more`);
   await page.evaluate(`document.getElementById('moreNext').click()`);
   await waitFor(`${visible}.length === ${total + 1}`, 'every session');
   assert.equal(await page.evaluate(more), null, 'nothing more to show');

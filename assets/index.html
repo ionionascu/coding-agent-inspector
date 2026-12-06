@@ -77,6 +77,11 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .b-refusal { color: #fff; background: var(--red); border-color: var(--red); } .b-fallback { color: var(--yellow); }
 .row.k-refused > .r-main { box-shadow: inset 3px 0 0 var(--red); }
 .row.k-fallback > .r-main { box-shadow: inset 3px 0 0 var(--yellow); }
+/* A response Claude Code discarded: an error, but inferred, so its badge is dashed and its edge faint. */
+.b-discarded { color: var(--red); border-style: dashed; }
+.row.k-discarded > .r-main { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--red) 55%, transparent); }
+.s-totals .discarded b, .s-totals .discarded { color: var(--red); }
+.callout.discarded { border-left-style: dashed; } .callout.discarded .ct { color: var(--red); }
 .s-totals .refused b, .s-totals .refused { color: var(--red); } .s-totals .fellback b, .s-totals .fellback { color: var(--yellow); }
 .callout { border: 1px solid var(--border); border-left: 4px solid var(--red); border-radius: 6px; padding: 8px 10px; margin: 4px 0 12px; background: var(--panel); }
 .callout.fallback { border-left-color: var(--yellow); }
@@ -419,14 +424,19 @@ function buildSession(s) {
   const toolsOver = Graph.finishedTools(tools, sends);
   // Once the session exited (/exit or /clear), nothing it had started still waits.
   const exited = Graph.exitedAt(s.events);
-  let refused = 0, fellBack = 0;
+  // A call whose response the next request of its agent left out: Claude Code discarded it.
+  const discarded = Graph.discardedBodies(s.events);
+  let refused = 0, fellBack = 0, nDiscarded = 0;
   for (const r of rows) {
     r.superseded = gone.has(r.key) || toolsOver.has(r.key) || dropped.has(r.key);
     r.dropped = dropped.has(r.key);
     r.exited = exited != null;
+    const rb = r.type === 'api' && r.key.startsWith('api:rb:') ? r.key.slice(7) : null;
+    r.discardedBy = rb && discarded.has(rb) ? 'api:rb:' + discarded.get(rb) : null;
     r.view = rowView(r);
     if (r.view.refusal?.kind === 'refused') refused++;
     else if (r.view.refusal?.kind === 'fallback') fellBack++;
+    if (r.discardedBy) nDiscarded++;
   }
 
   // session stats
@@ -453,11 +463,12 @@ function buildSession(s) {
     if (!meta.terminal && a['terminal.type']) meta.terminal = a['terminal.type'];
     if (!meta.entry && a['app.entrypoint']) meta.entry = a['app.entrypoint'];
   }
-  Object.assign(s, { rows, cost, tin, tout, tcr, tcw, prompts, apis, title, last, first, exited, models: [...models], meta, refused, fellBack, dirty: false });
+  Object.assign(s, { rows, cost, tin, tout, tcr, tcw, prompts, apis, title, last, first, exited, models: [...models], meta, refused, fellBack, discarded: nDiscarded, dirty: false });
 }
 
 function first(row, name, kind = 'log') { return row.events.find(e => e.name === name && e.kind === kind); }
 const truthy = v => v === true || String(v) === 'true';
+const DISCARDED_LINE = '⚠ response discarded: the next request went on without it (likely a stream cut off mid-response: Claude Code then shows an API error or retries)';
 const baseModel = m => String(m || '').replace(/\[[^\]]*\]$/, '');   // claude-opus-5-5[1m] -> claude-opus-5-5
 
 // Whether a model call was refused, or refused and then answered by another model.
@@ -569,6 +580,9 @@ function rowView(row) {
       v.modelTitle = rf.kind === 'fallback' ? `asked for ${rf.asked || '?'}, answered by ${rf.served || 'another model'}` : null;
     } else if (err) { v.cls = 'b-error'; v.badge = 'api error'; l1.push(`${err.attrs.status_code ?? ''} ${err.attrs.error ?? ''}`.trim()); }
     else if (span && !ar && String(sa.success) === 'false') { v.cls = 'b-error'; v.badge = 'api error'; l1.push(`${sa.status_code ?? ''} ${sa.error ?? ''}`.trim()); }
+    // A refusal or an error already says the call went wrong; otherwise the discard is the news.
+    v.discarded = !!row.discardedBy;
+    if (v.discarded && v.badge === 'api') { v.cls = 'b-discarded'; v.badge = 'discarded'; l1.push(DISCARDED_LINE); }
     if (tools.length) l1.push('→ ' + tools.join(', '));
     if (text) l1.push(oneLine(text, 300));
     if (!l1.length) l1.push(resp || ar || span ? (stop ? `(${stop})` : '(no text)')
@@ -766,6 +780,7 @@ function renderSessionHead(s, head) {
         el('b', { text: fmtTok(s.tin + s.tcr + s.tcw) }), ' in / ', el('b', { text: fmtTok(s.tout) }), ' out'),
       el('span', null, el('b', { text: fmtCost(s.cost) || '$0' })),
       s.refused ? el('span', { class: 'refused', title: 'Model calls that ended in a refusal (stop_reason "refusal"). Type "refused" in the filter to list them.' }, el('b', { text: s.refused }), ' refused') : null,
+      s.discarded ? el('span', { class: 'discarded', title: 'Model calls whose response Claude Code discarded: the next request of the same agent went on without it (likely a stream cut off mid-response, for example by sleep). Type "discarded" in the filter to list them.' }, el('b', { text: s.discarded }), ' discarded') : null,
       s.fellBack ? el('span', { class: 'fellback', title: 'Model calls that a model refused and another model then answered (server-side fallback). Type "fallback" in the filter to list them.' }, el('b', { text: s.fellBack }), ' fallback') : null,
       el('a', { class: 'btn', href: '#/graph/' + encodeURIComponent(s.id), title: 'Show this session as a diagram of agents, models and tools (Cmd/Ctrl-click: new tab)',
         onclick: ev => ev.stopPropagation() }, '◎ Visual')));
@@ -777,8 +792,9 @@ function renderRows(s, body, rows) {
   for (const r of rows) {
     const id = s.id + '|' + r.key;
     const open = [...r.aliases].some(k => S.openRows.has(s.id + '|' + k));
-    // A row's text also depends on whether its session has exited (an /exit or /clear, or a restart after it).
-    const sig = r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '');
+    // A row's text also depends on whether its session has exited (an /exit or /clear, or a restart
+    // after it), and on whether a later request left its response out.
+    const sig = r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '') + (r.discardedBy ? 'd' : '');
     let re = rowEls.get(id);
     if (!re || re.sig !== sig) {
       const fresh = !re && S.live;
@@ -823,7 +839,7 @@ function buildRowEl(s, r, open) {
     tokCell(v.tokens),
     el('span', { class: 'num', text: fmtCost(v.cost) }),
     el('span', { class: 'num muted', text: fmtDur(v.dur) }));
-  const row = el('div', { class: 'row' + (open ? ' open' : '') + (v.refusal ? ' k-' + v.refusal.kind : '') }, mainRow);
+  const row = el('div', { class: 'row' + (open ? ' open' : '') + (v.refusal ? ' k-' + v.refusal.kind : '') + (v.discarded ? ' k-discarded' : '') }, mainRow);
   mainRow.addEventListener('click', () => {
     if (window.getSelection().toString()) return;   // don't toggle when selecting text
     const isOpen = [...r.aliases].some(k => S.openRows.has(s.id + '|' + k));
@@ -891,6 +907,7 @@ function overviewTab(r, evs) {
   const box = el('div');
   const rf = r.view.refusal;
   if (rf?.hops) box.append(refusalCallout(rf, evs));
+  if (r.discardedBy) box.append(discardCallout(r));
   if (r.type === 'api') {
     const ar = evs.find(e => e.name === 'api_request'), resp = evs.find(e => e.name === 'api_response_body'), req = evs.find(e => e.name === 'api_request_body');
     const rs = resp?.summary || {}, qs = req?.summary || {};
@@ -941,6 +958,17 @@ function refusalCallout(rf, evs) {
   return el('div', { class: 'callout ' + rf.kind },
     el('div', { class: 'ct', text: refused ? '🚫 The model refused this request' : '↪ A model refused; the API answered with another model' }),
     kvGrid(facts));
+}
+
+// Why the row says the response was discarded: the request that went on without it.
+function discardCallout(r) {
+  return el('div', { class: 'callout discarded' },
+    el('div', { class: 'ct', text: '⚠ Claude Code discarded this response' }),
+    kvGrid({
+      'left out by': r.discardedBy.replace(/^api:rb:/, 'request body '),
+      why: 'The next request of the same agent and query source did not build on this response: it resent the conversation up to this call\'s last message without it. Claude Code logs no error for this. It happens when a response stream is cut off (for example when the computer goes to sleep): Claude Code then shows an API error, or retries by itself. The error text is not logged.',
+      partial: 'What arrived of the response is still in the Response tab, and its tokens and cost still count.',
+    }));
 }
 
 function payloadOf(e) {
