@@ -677,18 +677,17 @@ const Graph = (() => {
   // user_prompt naming the built-in command. The session ended there unless a log came after it:
   // /restart and resuming the session log their start-up events again. Spans don't count: the
   // exit's own claude_code.interaction span can start just after its prompt.
+  // Logs are ordered as the list orders them, by (ts_ms, seq, id): logs of one millisecond keep
+  // the order Claude Code gave them (event.sequence).
   // Returns the time of the exit, or null while the session has not exited.
   const EXIT_COMMANDS = new Set(['exit', 'quit']);
+  const logAfter = (a, b) => a.ts_ms - b.ts_ms || (a.seq ?? 0) - (b.seq ?? 0) || a.id - b.id;
   function exitedAt(events) {
-    let exit = null, last = -Infinity;
-    for (const e of events) {
-      if (e.kind !== 'log') continue;
-      last = Math.max(last, e.ts_ms);
-      const a = e.attrs || {};
-      if (e.name === 'user_prompt' && EXIT_COMMANDS.has(a.command_name) && (a.command_source ?? 'builtin') === 'builtin'
-        && (exit == null || e.ts_ms > exit)) exit = e.ts_ms;
-    }
-    return exit != null && last <= exit ? exit : null;
+    let last = null;
+    for (const e of events) if (e.kind === 'log' && (last == null || logAfter(e, last) > 0)) last = e;
+    const a = last?.attrs || {};
+    return last?.name === 'user_prompt' && EXIT_COMMANDS.has(a.command_name) && (a.command_source ?? 'builtin') === 'builtin'
+      ? last.ts_ms : null;
   }
 
   // ------------------------------------------------------------ model calls without an end
@@ -1007,7 +1006,7 @@ const Graph = (() => {
       } else if (c.bgRunning || (!exited && !toolsOver.has(c.id) && now - c.ts < RUNNING_WINDOW)) {
         up.inflight++; c.running = true;
         if (c.bgRunning) { up.bg++; n.bg = (n.bg || 0) + 1; }
-      }
+      } else if (exited) c.exited = true;   // no result, and the session exited before one came
     }
 
     // ---- subagents
@@ -1971,7 +1970,8 @@ const Graph = (() => {
   function callList(list, max = 40) {
     const rows = list.slice(-max).reverse().map(c => {
       const st = c.rejected ? el('span', { class: 'bad', text: 'rejected' }) : c.running && c.bg ? el('span', { class: 'warn', text: 'running in the background' })
-        : c.result || c.end ? (c.ok ? el('span', { class: 'ok', text: '✓' }) : el('span', { class: 'bad', text: '✗ ' + failure(c) })) : el('span', { class: 'warn', text: 'running' });
+        : c.result || c.end ? (c.ok ? el('span', { class: 'ok', text: '✓' }) : el('span', { class: 'bad', text: '✗ ' + failure(c) }))
+        : c.exited ? el('span', { class: 'muted', text: 'no result logged (the session exited)' }) : el('span', { class: 'warn', text: 'running' });
       // A background task's end: how long it ran and what its notification said.
       const bg = c.bg && !c.running ? bgNote(c) + (c.end?.summary ? ': ' + c.end.summary : '') : '';
       return el('div', { class: 'gcall' },

@@ -337,6 +337,26 @@ test('after /exit the session is no longer active and nothing it started still r
   assert.deepEqual(page.errors, []);
 });
 
+test('rows already shown in the list stop waiting when /exit arrives, and wait again on a restart', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now(), sid = 'sess-exit-open';
+  await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'read a file' }),
+    rec(sid, 'tool_decision', now - 8000, { tool_use_id: 'r1', tool_name: 'Read', decision: 'accept', source: 'config', tool_input: '{"file_path":"/a.txt"}' }));
+  await page.evaluate(`location.hash = '#/'`);
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  const toolRow = `[...${rows(sid)}.querySelectorAll('.row')].find(r => r.textContent.includes('/a.txt'))`;
+  await waitFor(`${toolRow}?.textContent.includes('running…')`, 'the running tool row');
+
+  // /exit arrives while the row is on screen: it is redrawn without a reload.
+  await post(rec(sid, 'user_prompt', now - 1000, { prompt: '/exit', command_name: 'exit', command_source: 'builtin' }));
+  await waitFor(`${toolRow}?.textContent.includes('∅ no result logged (the session exited)') && !${toolRow}.textContent.includes('running…')`, 'the row after /exit');
+
+  // Restarted: the same row runs again.
+  await post(rec(sid, 'managed_settings_resolved', Date.now(), {}));
+  await waitFor(`${toolRow}?.textContent.includes('running…') && !${toolRow}.textContent.includes('the session exited')`, 'the row after a restart');
+  assert.deepEqual(page.errors, []);
+});
+
 test('auto-arrange puts the icons on a grid, keeps arranging new icons, and stops when an icon is dragged', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const sid = 'sess-arrange', now = Date.now();
   await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'arrange me' }),

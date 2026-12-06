@@ -325,6 +325,15 @@ test('exitedAt: the session ended at its last /exit or /quit, unless a log came 
   }
   // An exit known only from a span is not read.
   assert.equal(Graph.exitedAt([...work, { ...exitCmd(30), kind: 'span' }]), null);
+  // Logs of one millisecond keep the order Claude Code logged them in (event.sequence), in any arrival order.
+  const restart = (ts, seq) => log('managed_settings_resolved', {}, { ts, seq });
+  assert.equal(Graph.exitedAt([...work, { ...exitCmd(30), seq: 1 }, restart(30, 2)]), null);
+  assert.equal(Graph.exitedAt([...work, restart(30, 2), { ...exitCmd(30), seq: 1 }]), null);
+  assert.equal(Graph.exitedAt([...work, restart(30, 1), { ...exitCmd(30), seq: 2 }]), 30);
+  // Without a sequence, the order they were stored in (their id).
+  const first = exitCmd(30), then = restart(30);
+  assert.equal(Graph.exitedAt([...work, then, first]), null);
+  assert.equal(Graph.exitedAt([...work, restart(30), exitCmd(30)]), 30);
 });
 
 test('after /exit nothing runs: no call in flight, no background task, no running subagent', () => {
@@ -499,6 +508,22 @@ test('the tool panel tells a background task running from one that ended, and wh
   assert.match(rows[0], /Bash ✓ls$/);
   assert.match(rows[1], /Bash ✗ failedmakebackground task failed after 1m02s: Background command "make" failed \(exit code 2\)$/);
   assert.match(rows[2], /Monitor running in the backgroundgh pr checks 3$/);
+});
+
+test('the tool panel says a call with no result ended with the session, not that it still runs', () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const evs = [log('tool_decision', { tool_use_id: 'r1', tool_name: 'Read', decision: 'accept', tool_input: '{"file_path":"/a.txt"}' }, { ts: T(1) })];
+  const status = events => {
+    const n = dapp.Graph.buildGraph(session(dapp, events)).nodes.get('tool:read');
+    return dapp.Graph.callList(n.list).filter(x => x.classList.contains('gcall')).map(x => x.children[0].children[4].textContent);
+  };
+  same(status(evs), ['running']);
+  same(status([...evs, exitCmd(T(2))]), ['no result logged (the session exited)']);
+  // Restarted (a log after the exit): it runs again.
+  same(status([...evs, exitCmd(T(2)), log('managed_settings_resolved', {}, { ts: T(3) })]), ['running']);
+  // A call that has its result says so, exit or not.
+  const done = [...evs, log('tool_result', { tool_use_id: 'r1', tool_name: 'Read', success: 'true' }, { ts: T(2) })];
+  same(status([...done, exitCmd(T(3))]), ['✓']);
 });
 
 test('finishedTools ends a call only by a later send of the same agent and query source', () => {

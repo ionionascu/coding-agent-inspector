@@ -772,7 +772,8 @@ function renderRows(s, body, rows) {
   for (const r of rows) {
     const id = s.id + '|' + r.key;
     const open = [...r.aliases].some(k => S.openRows.has(s.id + '|' + k));
-    const sig = r.events.map(e => e.id).join(',') + (open ? '|o' : '|c');
+    // A row's text also depends on whether its session has exited (an /exit, or a restart after it).
+    const sig = r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '');
     let re = rowEls.get(id);
     if (!re || re.sig !== sig) {
       const fresh = !re && S.live;
