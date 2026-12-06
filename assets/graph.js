@@ -736,6 +736,12 @@ const Graph = (() => {
       n.first = Math.min(n.first, ts);
       return n;
     };
+    // The model calls behind a model icon, for its details panel: the keys under which the list
+    // view files the call's row (see buildSession), and the agent that made it.
+    const noteCall = (m, e, who) => {
+      const a = e.attrs || {}, rb = a.request_body_id, rq = a.request_id || rb2rq.get(rb);
+      m.list.push({ keys: [rb && 'api:rb:' + rb, rq && 'api:rq:' + rq, 'ev:' + e.id].filter(Boolean), who, ts: e.ts_ms });
+    };
     const main = node(MAIN, () => ({ kind: 'main' }));
     main.first = s.first;
 
@@ -791,6 +797,7 @@ const Graph = (() => {
           up.n++; up.tin += tin; up.cr += cr; up.cw += cw; up.cost += cost;
           down.n++; down.tout += out;
           m.calls++; m.cost += cost;
+          noteCall(m, e, who);
           const caller = node(who, () => ({ kind: 'agent' }));
           caller.calls++; caller.cost += cost;
           ends.push({ e, who });
@@ -800,6 +807,7 @@ const Graph = (() => {
           const m = modelNode(a.model, e.ts_ms);
           edge(who, m.key, 'mout').errors++;
           m.fails++;
+          noteCall(m, e, who);
           ends.push({ e, who });
           break;
         }
@@ -808,6 +816,7 @@ const Graph = (() => {
           // another model, which answered; otherwise the call ended in the refusal.
           const m = modelNode(a.model, e.ts_ms), up = edge(who, m.key, 'mout');
           if (truthy(a.server_fallback_hop)) { up.fallbacks++; m.fallbacks++; } else { up.refusals++; m.refusals++; }
+          noteCall(m, e, who);
           break;
         }
         case 'api_request_body':
@@ -868,6 +877,12 @@ const Graph = (() => {
       if (k && lastAttempt.get(k) !== b) continue;
       edge(b.who, modelNode(b.e.attrs.model || b.e.summary?.model, b.e.ts_ms).key, 'mout').inflight++;
       if (b.aid) agents.get(b.aid).inflight++;
+    }
+    // A sent request is one of its model's calls even before (or without) an end, but only adds
+    // to an icon already drawn: a body alone (one that never ended, say) makes no new icon.
+    for (const b of bodies) {
+      const m = g.nodes.get('model:' + (b.e.attrs.model || b.e.summary?.model || 'unknown'));
+      if (m) noteCall(m, b.e, b.who);
     }
 
     // ---- tool calls
@@ -1161,14 +1176,17 @@ const Graph = (() => {
     sid: null, pos: new Map(), view: { x: 0, y: 0, k: 1 }, autoFit: true, sel: null, model: null, session: null,
     nodeEls: new Map(), sigs: new Map(), pulses: new Map(), nodeCount: 0, drawn: false, optsSig: '', panelSig: '', bound: false,
     arrange: false, arrSig: '', anim: null,
+    openCalls: new Set(), callLimit: 40,   // model calls opened in the details panel ('<session>|<row key>'), and how many it lists
+    callEls: new Map(), panelBody: null,   // the panel's call elements by row key, kept while unchanged, and its body
   };
+  const CALL_PAGE = 40;
   const storeKey = sid => 'ccv.graph.' + sid;
   const ARRANGE_KEY = 'ccv.graph.arrange';   // auto-arrange on or off, for every session
   try { G.arrange = localStorage.getItem(ARRANGE_KEY) === '1'; } catch { /* storage disabled: off */ }
 
   function load(sid) {
     G.sid = sid; G.pos = new Map(); G.sel = null; G.autoFit = true; G.drawn = false; G.nodeCount = 0; G.arrSig = ''; G.anim = null;
-    G.sigs.clear(); G.pulses.clear(); G.panelSig = '';
+    G.sigs.clear(); G.pulses.clear(); G.panelSig = ''; G.callEls.clear();
     for (const ne of G.nodeEls.values()) ne.g.remove();
     G.nodeEls.clear();
     $('gEdges').replaceChildren(); $('gLabels').replaceChildren();
@@ -1835,6 +1853,7 @@ const Graph = (() => {
   function zoomCenter(f) { const r = $('gSvg').getBoundingClientRect(); zoomAt(r.left + r.width / 2, r.top + r.height / 2, f); }
 
   function select(key) {
+    if (key !== G.sel) { G.callLimit = CALL_PAGE; G.callEls.clear(); }
     G.sel = key; G.panelSig = '';
     if (G.model) { drawNodes(G.model); drawEdges(); }
     renderPanel();
@@ -1861,6 +1880,93 @@ const Graph = (() => {
         el('div', { class: 'muted mono', text: oneLine((GROUP_OF.get(c.name)?.key === 'tool:terminal' && terminalCommand(c)) || toolParamsPreview(c.a), 200) }));
     });
     return [el('h4', { text: list.length > max ? `Latest ${max} of ${list.length} calls` : `Calls (${list.length})` }), ...rows];
+  }
+
+  // The list view's rows (session.rows) for the calls behind a model icon, newest first, each
+  // once, with the agent that made it. A call whose row is missing is left out.
+  function modelCalls(n, rows) {
+    const byKey = new Map();
+    for (const r of rows || []) if (r.type === 'api') for (const k of r.aliases) byKey.set(k, r);
+    const seen = new Map();
+    for (const c of n.list) {
+      const r = c.keys.map(k => byKey.get(k)).find(Boolean);
+      if (r) seen.set(r, c.who);
+    }
+    return [...seen].map(([row, who]) => ({ row, who })).sort((x, y) => y.row.ts - x.row.ts);
+  }
+
+  // One model call: the facts of its list row, and on a click (or Enter or Space) the same
+  // details (Overview, Request, Response, Raw JSON) as the row has in the list. A call is open
+  // under every key of its row, so it stays open when a response body merges its rows. The panel
+  // is rebuilt on every new event of the session: a call whose row is unchanged keeps its element,
+  // and open details whose events are unchanged keep theirs, so what was expanded in them stays.
+  function modelCallEl(row, who, next) {
+    const v = row.view, ids = [...row.aliases].map(k => G.sid + '|' + k), open = ids.some(id => G.openCalls.has(id));
+    const name = nodeName(who), sig = [row.events.map(e => e.id).join(','), open, name, v.badge, v.l1, v.l2].join('|');
+    const prev = G.callEls.get(row.key);
+    if (prev && prev.sig === sig) { next.set(row.key, prev); return prev.el; }
+    const head = el('div', { class: 'gch', tabindex: 0, role: 'button', 'aria-expanded': String(open) },
+      el('div', null, el('span', { class: 'time', text: fmtTime(v.time), title: new Date(v.time).toISOString() }), ' ',
+        el('span', { class: 'badge ' + v.cls, text: v.badge }), ' ',
+        v.qsrc && v.qsrc !== 'main' ? el('span', { class: 'pill', text: v.qsrc }) : null,
+        v.stop && v.stop !== 'end_turn' && v.stop !== 'tool_use' && !(v.stop === 'refusal' && v.refusal) ? el('span', { class: 'pill warn', text: v.stop }) : null,
+        el('span', { class: 'muted', text: name })),
+      el('div', { class: 'gstats' }, tokCell(v.tokens), v.cost != null ? ' · ' + fmtCost(v.cost) : '', v.dur != null ? ' · ' + fmtDur(v.dur) : ''),
+      v.l1 ? el('div', { class: 'mono', text: oneLine(v.l1, 240) }) : null,
+      v.l2 ? el('div', { class: 'muted', text: v.l2 }) : null);
+    const box = el('div', { class: 'gcall gmcall' + (open ? ' open' : ''), 'data-row': row.key }, head);
+    const toggle = () => {
+      for (const id of ids) open ? G.openCalls.delete(id) : G.openCalls.add(id);
+      G.panelSig = ''; renderPanel();
+    };
+    head.addEventListener('click', () => {
+      if (window.getSelection().toString()) return;   // don't toggle when selecting text
+      toggle();
+    });
+    head.addEventListener('keydown', ev => {
+      if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      ev.preventDefault();   // Space would scroll the panel
+      toggle();
+    });
+    const entry = { sig, el: box, head };
+    if (open) {
+      const detSig = row.events.map(e => e.id).join(',');
+      entry.detSig = detSig;
+      entry.det = prev?.det && prev.detSig === detSig ? prev.det : el('div', { class: 'r-detail' }, el('div', { class: 'muted', text: 'loading…' }));
+      if (entry.det !== prev?.det) buildDetail(row, entry.det);
+      box.append(entry.det);
+    }
+    next.set(row.key, entry);
+    return box;
+  }
+
+  function modelCallList(n, rows) {
+    const list = modelCalls(n, rows);
+    const next = new Map();
+    const shown = list.slice(0, G.callLimit).map(x => modelCallEl(x.row, x.who, next));
+    // A call that newer ones pushed behind Show more keeps its element for when it is shown again.
+    for (const x of list.slice(G.callLimit)) { const e = G.callEls.get(x.row.key); if (e) next.set(x.row.key, e); }
+    G.callEls = next;
+    if (!list.length) return [];
+    const max = G.callLimit;
+    const more = el('button', { class: 'gmore', text: `Show ${Math.min(CALL_PAGE, list.length - max)} more` });
+    more.addEventListener('click', () => { G.callLimit += CALL_PAGE; G.panelSig = ''; renderPanel(); });
+    return [el('h4', { text: list.length > max ? `Latest ${max} of ${list.length} calls` : `Calls (${list.length}), newest first` }),
+      el('div', { class: 'muted', text: 'Click a call, or press Enter on it, for its request and response.' }),
+      ...shown,
+      list.length > max ? more : null];
+  }
+
+  // Puts `wanted` in `parent` in order, leaving an element that stays where it is: one that is
+  // moved or taken out of the page loses its scroll positions.
+  function reconcile(parent, wanted) {
+    const keep = new Set(wanted);
+    for (const c of [...parent.childNodes]) if (!keep.has(c)) c.remove();
+    let cur = parent.firstChild;
+    for (const w of wanted) {
+      if (cur === w) { cur = cur.nextSibling; continue; }
+      parent.insertBefore(w, cur);
+    }
   }
 
   function shellList(list, max = 40) {
@@ -1909,6 +2015,7 @@ const Graph = (() => {
       body.push(kvGrid({ model: n.model, calls: n.calls, errors: n.fails, refused: n.refusals || null,
         'refused, then answered by another model': n.fallbacks || null, cost: fmtCost(n.cost) || '$0' }));
       body.push(el('h4', { text: 'Callers' }), table(['agent', 'calls', 'sent', 'received', 'cost'], tokRows(inEdges, 'model')));
+      body.push(...modelCallList(n, G.session?.rows));
     } else if (n.kind === 'tool') {
       if (n.names.size) body.push(table(['tool', 'calls'], [...n.names].map(([k, v]) => [k, String(v)])));
       const by = inEdges.filter(e => e.cls === 'tout').map(e => [nodeName(e.from), String(e.n)]);
@@ -1937,7 +2044,18 @@ const Graph = (() => {
           (p && p !== '<REDACTED>') ? oneLine(p, 300) : el('span', { class: 'muted', text: `(hidden, ${e.attrs.prompt_length ?? '?'} chars)` })));
       }
     }
-    panel.replaceChildren(el('div', { class: 'ghead' }, el('b', { text: nodeName(n.key) }), close), el('div', { class: 'gbody' }, body));
+    // A call whose head has the focus keeps it, also when its element is rebuilt (opened, closed, changed).
+    const fe = document.activeElement, focusRow = fe?.classList?.contains('gch') && panel.contains(fe) ? fe.parentNode.getAttribute('data-row') : null;
+    const head = el('div', { class: 'ghead' }, el('b', { text: nodeName(n.key) }), close);
+    if (!G.panelBody || G.panelBody.parentNode !== panel) {
+      G.panelBody = el('div', { class: 'gbody' });
+      panel.replaceChildren(head, G.panelBody);
+    } else panel.replaceChild(head, panel.firstChild);
+    reconcile(G.panelBody, body.filter(Boolean));
+    const focusHead = focusRow && G.callEls.get(focusRow)?.head;
+    if (focusHead && document.activeElement !== focusHead) focusHead.focus();
+    // Wider while a call's details are open: they hold request and response bodies.
+    panel.classList.toggle('wide', !!panel.querySelector('.gmcall.open'));
     panel.hidden = false;
     panel.scrollTop = scroll;
   }
@@ -1994,8 +2112,8 @@ const Graph = (() => {
     renderPanel();
   }
 
-  // graphEvents, canonAgent and shellEffects are exported for the tests (tests/js); convPos,
+  // graphEvents, canonAgent, shellEffects, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
   // supersededCalls, dismissedSuggestions, finishedTools and sentAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
-  return { render, buildGraph, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { render, buildGraph, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

@@ -1,7 +1,7 @@
 // The visual view's model (assets/graph.js): agents, models, tools and the arrows between them.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { load, log, span, session, reset } from './harness.mjs';
+import { load, log, span, session, reset, fakeDom } from './harness.mjs';
 
 const NOW = 1_800_000_000_000;
 const app = load({ now: NOW });
@@ -394,6 +394,262 @@ test('model icons count calls, cost, errors, refusals and fallbacks', () => {
   assert.equal(g.edges.get('user>main').l1, '1 prompt');
   assert.equal(g.edges.get('main>user').l1, '1 reply');
   assert.equal(g.nodes.get('main').sub, '1 call · $0.500');
+});
+
+// ------------------------------------------------------------------ calls behind a model icon
+
+const callsOf = (s, model) => Graph.modelCalls(Graph.buildGraph(s).nodes.get('model:' + model), s.rows).map(x => ({ key: x.row.key, who: x.who, badge: x.row.view.badge }));
+
+test('a model icon lists its calls as the list rows, newest first, each once, with the agent that made it', () => {
+  const s = session(app, [
+    log('api_request_body', { request_body_id: 'rb1', model: 'm' }, { ts: T(1), summary: { model: 'm', fingerprint: 'f1' } }),
+    log('api_response_body', { request_body_id: 'rb1', request_id: 'r1' }, { ts: T(2) }),
+    log('api_request', { request_id: 'r1', model: 'm', cost_usd: 0.1 }, { ts: T(2) }),
+    log('api_request', { agent_id: X, request_id: 'r2', model: 'm' }, { ts: T(3) }),
+    log('api_error', { model: 'm', status_code: 529 }, { ts: T(4) }),
+    log('api_refusal', { request_id: 'r3', model: 'm' }, { ts: T(5) }),
+    log('api_request', { request_id: 'r4', model: 'other' }, { ts: T(6) }),
+  ]);
+  const errKey = s.rows.find(r => r.view.badge === 'api error').key;
+  same(callsOf(s, 'm'), [
+    { key: 'api:rq:r3', who: 'main', badge: 'refused' },
+    { key: errKey, who: 'main', badge: 'api error' },
+    { key: 'api:rq:r2', who: 'agent:' + X, badge: 'api' },
+    // Body, response body and api_request of one call are one row, under its request_body_id.
+    { key: 'api:rb:rb1', who: 'main', badge: 'api' },
+  ]);
+  same(callsOf(s, 'other'), [{ key: 'api:rq:r4', who: 'main', badge: 'api' }]);
+});
+
+test('a model icon lists a call still waiting for its response, and a call known only from its span', () => {
+  const s = session(app, [
+    log('api_request', { request_id: 'r1', model: 'm' }, { ts: T(1) }),
+    span('claude_code.llm_request', { request_id: 'r2', model: 'm', success: true }, { ts: T(2) }),
+    log('api_request_body', { request_body_id: 'rb3', model: 'm' }, { ts: T(3), summary: { model: 'm', fingerprint: 'f3' } }),
+  ]);
+  same(callsOf(s, 'm').map(x => x.key), ['api:rb:rb3', 'api:rq:r2', 'api:rq:r1']);
+  assert.match(s.rows.find(r => r.key === 'api:rb:rb3').view.l1, /waiting for response/);
+});
+
+test('a request body alone makes no model icon, and a call with no list row is left out', () => {
+  const s = session(app, [
+    log('api_request', { request_id: 'r1', model: 'm' }, { ts: T(1) }),
+    // Sent long ago and never ended: not in flight, so no icon for its model.
+    log('api_request_body', { request_body_id: 'old', model: 'gone' }, { ts: T(-3600) }),
+  ]);
+  const g = Graph.buildGraph(s);
+  assert.equal(g.nodes.has('model:gone'), false);
+  assert.equal(g.nodes.has('model:unknown'), false);
+  same(Graph.modelCalls(g.nodes.get('model:m'), []), []);
+  same(Graph.modelCalls(g.nodes.get('model:m'), undefined), []);
+  same(Graph.modelCalls(g.nodes.get('model:m'), s.rows).map(x => x.row.key), ['api:rq:r1']);
+});
+
+// The panel's call list, built in a fake DOM (one page per test: the list remembers what is open).
+const panelCalls = (dapp, s, model = 'm') => {
+  const n = dapp.Graph.buildGraph(s).nodes.get('model:' + model);
+  return dapp.Graph.modelCallList(n, s.rows).filter(Boolean);
+};
+const entries = list => list.filter(x => x.classList.contains('gmcall'));
+const tick = () => new Promise(r => setImmediate(r));
+
+test('the model panel lists each call with its key facts, and a click opens and closes that call alone', async () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const s = session(dapp, [
+    log('api_request_body', { request_body_id: 'rb1', model: 'm' }, { ts: T(1), summary: { model: 'm', fingerprint: 'f1', n_messages: 3, last_user_text: 'fix the bug' } }),
+    log('api_response_body', { request_body_id: 'rb1', request_id: 'r1' }, { ts: T(2), summary: { model: 'm', text: 'Done.', stop_reason: 'max_tokens' } }),
+    log('api_request', { request_id: 'r1', model: 'm', cost_usd: 0.25, input_tokens: 1200, output_tokens: 34, duration_ms: 900 }, { ts: T(2) }),
+    log('api_request', { agent_id: X, request_id: 'r2', model: 'm', query_source: 'agent:custom' }, { ts: T(3) }),
+    log('api_error', { model: 'm', status_code: 529, error: 'overloaded' }, { ts: T(4) }),
+  ]);
+  let list = panelCalls(dapp, s);
+  assert.equal(list[0].textContent, 'Calls (3), newest first');
+  assert.equal(list.some(x => x.classList.contains('gmore')), false);
+  const text = () => entries(list).map(e => e.textContent);
+  const [err, sub, first] = text();
+  assert.match(err, /api error.*529 overloaded/);
+  // The caller, by icon key here (names come from the drawn graph; the browser test checks those).
+  assert.match(sub, /agent:custom.*agent:a1111111111111111/);
+  // Tokens in/out, cost, duration; the stop reason when unusual; the response and the request's last user message.
+  assert.match(first, /max_tokens.*main1\.2k\/34 · \$0\.250 · 900ms.*Done\..*3 msgs · “fix the bug”/);
+  assert.equal(entries(list)[2].getAttribute('data-row'), 'api:rb:rb1');
+
+  entries(list)[2].findAll('gch')[0].click();
+  list = panelCalls(dapp, s);
+  same(entries(list).map(e => e.classList.contains('open')), [false, false, true]);
+  // The open call holds the list view's details: its tabs, once its events are in.
+  const det = entries(list)[2].findAll('r-detail')[0];
+  assert.match(det.textContent, /loading/);
+  await tick();
+  same(det.findAll('tab').map(t => t.textContent), ['Overview', 'Request', 'Response', 'Raw JSON']);
+  assert.equal(entries(list)[0].findAll('r-detail').length, 0);
+
+  entries(list)[0].findAll('gch')[0].click();
+  list = panelCalls(dapp, s);
+  same(entries(list).map(e => e.classList.contains('open')), [true, false, true]);
+  entries(list)[2].findAll('gch')[0].click();
+  list = panelCalls(dapp, s);
+  same(entries(list).map(e => e.classList.contains('open')), [true, false, false]);
+});
+
+test('a call opens and closes from the keyboard, and says whether it is open', () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const s = session(dapp, [log('api_request', { request_id: 'r1', model: 'm' }, { ts: T(1) })]);
+  const head = () => entries(panelCalls(dapp, s))[0].findAll('gch')[0];
+  assert.equal(head().getAttribute('tabindex'), '0');
+  assert.equal(head().getAttribute('role'), 'button');
+  assert.equal(head().getAttribute('aria-expanded'), 'false');
+  assert.equal(head().keydown('a'), false);   // other keys do nothing
+  assert.equal(head().getAttribute('aria-expanded'), 'false');
+  assert.equal(head().keydown('Enter'), true);
+  assert.equal(head().getAttribute('aria-expanded'), 'true');
+  assert.equal(entries(panelCalls(dapp, s))[0].findAll('r-detail').length, 1);
+  // Space toggles too, without scrolling the panel (preventDefault).
+  assert.equal(head().keydown(' '), true);
+  assert.equal(head().getAttribute('aria-expanded'), 'false');
+  assert.equal(entries(panelCalls(dapp, s))[0].findAll('r-detail').length, 0);
+});
+
+test('an open call stays open when a response body merges its row with its request body', () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const body = log('api_request_body', { request_body_id: 'rb1', model: 'm' }, { ts: T(1), summary: { model: 'm', fingerprint: 'f1' } });
+  const req = log('api_request', { request_id: 'r1', model: 'm' }, { ts: T(2) });
+  // The response body, which links the two, has not arrived: two rows.
+  let s = session(dapp, [body, req]);
+  let list = panelCalls(dapp, s);
+  same(entries(list).map(e => e.getAttribute('data-row')), ['api:rq:r1', 'api:rb:rb1']);
+  entries(list)[0].findAll('gch')[0].click();
+  s = session(dapp, [body, req, log('api_response_body', { request_body_id: 'rb1', request_id: 'r1' }, { ts: T(2) })]);
+  list = panelCalls(dapp, s);
+  same(entries(list).map(e => [e.getAttribute('data-row'), e.classList.contains('open')]), [['api:rb:rb1', true]]);
+  // Closing it closes it under both keys.
+  entries(list)[0].findAll('gch')[0].click();
+  same(entries(panelCalls(dapp, s)).map(e => e.classList.contains('open')), [false]);
+  same(entries(panelCalls(dapp, session(dapp, [body, req]))).map(e => e.classList.contains('open')), [false, false]);
+});
+
+test('a panel refresh keeps the elements of unchanged calls and of open details whose events are unchanged', async () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const events = [
+    log('api_request', { request_id: 'r1', model: 'm' }, { ts: T(1) }),
+    log('api_request', { request_id: 'r2', model: 'm' }, { ts: T(2) }),
+  ];
+  let s = session(dapp, events);
+  let list = panelCalls(dapp, s);
+  const call = key => entries(list).find(e => e.getAttribute('data-row') === key);
+  call('api:rq:r1').findAll('gch')[0].click();
+  list = panelCalls(dapp, s);
+  const open = call('api:rq:r1'), det = open.findAll('r-detail')[0], other = call('api:rq:r2');
+  await tick();
+  det.marker = 'expanded by the user';
+  // Unrelated new events, another call, Show more, opening another call: the open call is untouched.
+  s = session(dapp, [...events, log('user_prompt', { prompt: 'next' }, { ts: T(3) }), log('api_request', { request_id: 'r3', model: 'm' }, { ts: T(4) })]);
+  list = panelCalls(dapp, s);
+  assert.equal(entries(list).length, 3);
+  assert.equal(call('api:rq:r1'), open);
+  assert.equal(call('api:rq:r2'), other);
+  call('api:rq:r2').findAll('gch')[0].click();
+  list = panelCalls(dapp, s);
+  assert.equal(call('api:rq:r1'), open);
+  assert.notEqual(call('api:rq:r2'), other);   // the toggled call is rebuilt
+  assert.equal(call('api:rq:r1').findAll('r-detail')[0].marker, 'expanded by the user');
+  // New events of the open call itself rebuild its details.
+  s = session(dapp, [...s.events, log('api_refusal', { request_id: 'r1', model: 'm', server_fallback_hop: true }, { ts: T(5) })]);
+  list = panelCalls(dapp, s);
+  assert.notEqual(call('api:rq:r1'), open);
+  assert.equal(call('api:rq:r1').classList.contains('open'), true);
+  assert.equal('marker' in call('api:rq:r1').findAll('r-detail')[0], false);
+});
+
+test('an open call whose summary changes but whose events do not keeps its details', async () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const body = (rb, n, ts) => log('api_request_body', { request_body_id: rb, model: 'm' }, { ts, summary: { model: 'm', n_messages: n, fingerprint: 'f' + rb } });
+  const events = [body('rb1', 1, T(1)), body('rb2', 3, T(2))];
+  let s = session(dapp, events);
+  let list = panelCalls(dapp, s);
+  const call = key => entries(list).find(e => e.getAttribute('data-row') === key);
+  call('api:rb:rb1').findAll('gch')[0].click();
+  list = panelCalls(dapp, s);
+  assert.match(call('api:rb:rb1').textContent, /waiting for response/);
+  const box = call('api:rb:rb1'), det = box.findAll('r-detail')[0];
+  await tick();
+  det.marker = 'expanded by the user';
+  // A later call from further on ends, so rb1 is no longer waiting: its summary changes, its events don't.
+  s = session(dapp, [...events, log('api_response_body', { request_body_id: 'rb2', request_id: 'r2' }, { ts: T(3) }), log('api_request', { request_id: 'r2', model: 'm' }, { ts: T(3) })]);
+  list = panelCalls(dapp, s);
+  assert.match(call('api:rb:rb1').textContent, /no response logged/);
+  assert.notEqual(call('api:rb:rb1'), box);
+  assert.equal(call('api:rb:rb1').findAll('r-detail')[0], det);
+  assert.equal(det.marker, 'expanded by the user');
+});
+
+test('an open call pushed behind Show more by newer calls keeps its element for when it is shown again', () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const events = Array.from({ length: 40 }, (_, i) => log('api_request', { request_id: 'r' + i, model: 'm' }, { ts: T(i) }));
+  let s = session(dapp, events);
+  let list = panelCalls(dapp, s);
+  entries(list)[39].findAll('gch')[0].click();
+  list = panelCalls(dapp, s);
+  const box = entries(list)[39];
+  assert.equal(box.getAttribute('data-row'), 'api:rq:r0');
+  s = session(dapp, [...events, log('api_request', { request_id: 'r40', model: 'm' }, { ts: T(40) })]);
+  list = panelCalls(dapp, s);
+  assert.equal(entries(list).includes(box), false);
+  list.find(x => x.classList.contains('gmore')).click();
+  list = panelCalls(dapp, s);
+  assert.equal(entries(list)[40], box);
+  assert.equal(box.classList.contains('open'), true);
+});
+
+test('a panel refresh puts its new elements around the kept ones without moving them', () => {
+  const dom = fakeDom(), dapp = load({ now: NOW, dom }), { document } = dom;
+  const div = name => { const d = document.createElement('div'); d.className = name; return d; };
+  const panel = div('gbody');
+  const names = () => panel.childNodes.map(c => c.className);
+  const [facts, table, call1, call2] = ['facts', 'table', 'call1', 'call2'].map(div);
+  dapp.Graph.reconcile(panel, [facts, table, call1, call2]);
+  same(names(), ['facts', 'table', 'call1', 'call2']);
+  // A refresh: new facts and table, the same calls, and a new call on top.
+  const [facts2, table2, call0] = ['facts2', 'table2', 'call0'].map(div);
+  dapp.Graph.reconcile(panel, [facts2, table2, call0, call1, call2]);
+  same(names(), ['facts2', 'table2', 'call0', 'call1', 'call2']);
+  assert.equal(facts.parentNode, null);
+  assert.equal(call1.detached, 0);
+  assert.equal(call2.detached, 0);
+  // Elements whose order changes are moved into place; a call no longer listed is taken out.
+  dapp.Graph.reconcile(panel, [call2, call1]);
+  same(names(), ['call2', 'call1']);
+  assert.equal(call0.parentNode, null);
+  dapp.Graph.reconcile(panel, []);
+  same(names(), []);
+});
+
+test('the model panel lists the latest 40 calls, and Show more lists the rest', () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const s = session(dapp, Array.from({ length: 85 }, (_, i) => log('api_request', { request_id: 'r' + i, model: 'm' }, { ts: T(i) })));
+  let list = panelCalls(dapp, s);
+  assert.equal(list[0].textContent, 'Latest 40 of 85 calls');
+  assert.equal(entries(list).length, 40);
+  assert.equal(entries(list)[0].getAttribute('data-row'), 'api:rq:r84');
+  const more = () => list.find(x => x.classList.contains('gmore'));
+  assert.equal(more().textContent, 'Show 40 more');
+  more().click();
+  list = panelCalls(dapp, s);
+  assert.equal(entries(list).length, 80);
+  assert.equal(more().textContent, 'Show 5 more');
+  more().click();
+  list = panelCalls(dapp, s);
+  assert.equal(list[0].textContent, 'Calls (85), newest first');
+  assert.equal(entries(list).length, 85);
+  assert.equal(more(), undefined);
+});
+
+test('the model panel shows no call list when no call has a list row', () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const s = session(dapp, [log('api_request', { request_id: 'r1', model: 'm' }, { ts: T(1) })]);
+  const n = dapp.Graph.buildGraph(s).nodes.get('model:m');
+  assert.equal(dapp.Graph.modelCallList(n, []).length, 0);
+  assert.equal(dapp.Graph.modelCallList(n, s.rows).length > 0, true);
 });
 
 test('modelShort', () => {

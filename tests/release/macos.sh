@@ -2,6 +2,17 @@
 # Exercise release packaging with synthetic credentials and an offline notary.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
+
+# Actions logs print each step's environment and mask only secrets, so a public
+# repository may take nothing but the Developer ID team from variables.
+workflow="$repo/.github/workflows/release.yml"
+# shellcheck disable=SC2016 # Match the workflow expression literally.
+grep -qxF '          APPLE_ID: ${{ secrets.APPLE_ID }}' "$workflow"
+if grep -oE '\$\{\{ *vars\.[A-Za-z0-9_]+' "$workflow" | grep -vqE 'vars\.APPLE_TEAM_ID$'; then
+  echo "release.yml must read only APPLE_TEAM_ID from variables" >&2
+  exit 1
+fi
+
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"

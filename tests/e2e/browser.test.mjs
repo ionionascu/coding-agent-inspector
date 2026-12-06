@@ -319,7 +319,117 @@ test('auto-arrange puts the icons on a grid, keeps arranging new icons, and stop
   assert.deepEqual(page.errors, []);
 });
 
-test('the list shows the 20 most recent sessions, and Show more / Show all list the rest', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+test('a model icon lists its calls, newest first, and each opens its own details', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const sid = 'sess-model-calls', now = Date.now(), model = 'claude-opus-5-5';
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'model calls' }),
+    rec(sid, 'api_request_body', now - 29000, { request_body_id: 'mb1', model }),
+    rec(sid, 'api_response_body', now - 28000, { request_body_id: 'mb1', request_id: 'mq1' }),
+    // A long JSON attribute: the Overview shows it in a box that scrolls.
+    rec(sid, 'api_request', now - 28000, { request_id: 'mq1', model, cost_usd: 0.25, input_tokens: 1200, output_tokens: 34, duration_ms: 900,
+      long_json: JSON.stringify(Object.fromEntries(Array.from({ length: 80 }, (_, i) => ['key' + i, i]))) }),
+    rec(sid, 'api_request', now - 27000, { request_id: 'mq2', agent_id: 'a1111111111111111', model, query_source: 'agent:custom', input_tokens: 7 }),
+    rec(sid, 'api_error', now - 26000, { model, status_code: 529, error: 'overloaded' }));
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
+  const icon = `document.querySelector('#gNodes > g[data-key="model:${model}"]')`;
+  await waitFor(`!document.getElementById('graphView').hidden && !!${icon}`, 'the model icon');
+  // The view can still refit after the icon appears (it refits when the drawing area changes
+  // size), so click only once the icon has stayed on top at the same place for 300 ms.
+  const [cx, cy] = await waitFor(`(() => {
+    const node = ${icon}, r = node.querySelector('.body').getBoundingClientRect();
+    const x = r.x + r.width / 2, y = r.y + r.height / 2, t = performance.now(), last = window.__iconAt;
+    if (!node.contains(document.elementFromPoint(x, y)) || !last || last.x !== x || last.y !== y) { window.__iconAt = { x, y, t }; return false; }
+    return t - last.t >= 300 && [x, y];
+  })()`, 'a model icon that stays in place');
+  // Record where the pointer events land, to explain a click that opens nothing.
+  await page.evaluate(`(() => { window.__ptr = [];
+    for (const type of ['pointermove', 'pointerdown', 'pointerup', 'pointercancel']) window.addEventListener(type, e => window.__ptr.push(
+      type + ' ' + Math.round(e.clientX) + ',' + Math.round(e.clientY) + ' ' + (e.target.closest?.('[data-key]')?.getAttribute('data-key') || e.target.id || e.target.tagName)), true); })()`);
+  const mouse = type => page.send('Input.dispatchMouseEvent', { type, x: cx, y: cy, button: type === 'mouseMoved' ? 'none' : 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1 });
+  await mouse('mouseMoved'); await mouse('mousePressed'); await mouse('mouseReleased');
+  try {
+    await waitFor(`!document.getElementById('gPanel').hidden`, 'the details panel');
+  } catch (error) {
+    const seen = await page.evaluate(`JSON.stringify({ clicked: [${cx}, ${cy}], events: window.__ptr, now: (() => {
+      const r = ${icon}?.querySelector('.body').getBoundingClientRect(); return r && [r.x + r.width / 2, r.y + r.height / 2]; })(),
+      atPoint: document.elementFromPoint(${cx}, ${cy})?.closest('[data-key]')?.getAttribute('data-key') ?? null })`);
+    throw new Error(`${error.message}; pointer: ${seen}; page errors: ${JSON.stringify(page.errors)}`);
+  }
+
+  const calls = `[...document.querySelectorAll('#gPanel .gmcall')].map(c => c.querySelector('.badge').textContent + (c.classList.contains('open') ? ':open' : ''))`;
+  const head = i => `document.querySelectorAll('#gPanel .gmcall .gch')[${i}]`;
+  await waitFor(`${calls}.length === 3`, 'three calls');
+  assert.deepEqual(await page.evaluate(calls), ['api error', 'api', 'api']);
+  // Each call shows its key facts: the subagent that made it, its query source, tokens, cost and duration.
+  assert.match(await page.evaluate(`${head(1)}.textContent`), /agent:custom/);
+  assert.match(await page.evaluate(`${head(1)}.textContent`), /subagent/);
+  assert.doesNotMatch(await page.evaluate(`${head(2)}.textContent`), /subagent/);
+  assert.match(await page.evaluate(`${head(2)}.textContent`), /1\.2k\/34.*\$0\.250.*900ms/);
+  assert.match(await page.evaluate(`${head(0)}.textContent`), /529 overloaded/);
+  assert.equal(await page.evaluate(`document.getElementById('gPanel').classList.contains('wide')`), false);
+
+  // A click opens that call alone, with the list view's tabs, in a wider panel.
+  await page.evaluate(`${head(2)}.click()`);
+  await waitFor(`${calls}.join() === 'api error,api,api:open'`, 'the oldest call open');
+  await waitFor(`(() => { const d = document.querySelector('#gPanel .gmcall.open .r-detail');
+    return d && !d.textContent.includes('loading') && [...d.querySelectorAll('.tab')].map(t => t.textContent).join() === 'Overview,Request,Response,Raw JSON'; })()`, 'the call details');
+  assert.equal(await page.evaluate(`document.getElementById('gPanel').classList.contains('wide')`), true);
+  // Clicking a tab switches tabs and leaves the call open.
+  await page.evaluate(`[...document.querySelectorAll('#gPanel .gmcall.open .tab')].find(t => t.textContent === 'Raw JSON').click()`);
+  await waitFor(`document.querySelector('#gPanel .gmcall.open .tab.active')?.textContent === 'Raw JSON'`, 'the Raw JSON tab');
+  assert.equal(await page.evaluate(`${calls}.join()`), 'api error,api,api:open');
+  // Expand a section in the Overview tab: the panel's live refreshes must leave it as it is.
+  await page.evaluate(`[...document.querySelectorAll('#gPanel .gmcall.open .tab')].find(t => t.textContent === 'Overview').click()`);
+  await waitFor(`!!document.querySelector('#gPanel .gmcall.open details.blk')`, 'the Overview tab');
+  await page.evaluate(`(() => { const d = window.__det = document.querySelector('#gPanel .gmcall.open .r-detail');
+    d.querySelector('details.blk').open = true;
+    const pre = d.querySelector('.kv .v pre');
+    pre.scrollTop = 120;
+    if (pre.scrollTop !== 120) throw new Error('the long attribute does not scroll'); })()`);
+  // Taking an element out of the page, even to put it back, loses its scroll position, so a
+  // refresh must leave a shown call in place (`scrolled`: also check the scroll position).
+  const kept = scrolled => `(() => { const d = document.querySelector('#gPanel .gmcall.open[data-row="api:rb:mb1"] .r-detail');
+    return d === window.__det && d.querySelector('details.blk').open && (${!scrolled} || d.querySelector('.kv .v pre').scrollTop === 120) && d.querySelector('.tab.active').textContent; })()`;
+
+  // A new call shows up on top, live, and the open call stays open.
+  await post(rec(sid, 'api_request', Date.now() - 1000, { request_id: 'mq3', model }));
+  await waitFor(`${calls}.join() === 'api,api error,api,api:open'`, 'the live call on top');
+  assert.equal(await page.evaluate(kept(true)), 'Overview');
+  // More than 40 calls: the latest 40, and a button for the rest.
+  await post(...Array.from({ length: 40 }, (_, i) => rec(sid, 'api_request', Date.now() - 900 + i, { request_id: 'bulk' + i, model })));
+  await waitFor(`${calls}.length === 40`, 'the latest 40 calls');
+  assert.match(await page.evaluate(`document.getElementById('gPanel').textContent`), /Latest 40 of 44 calls/);
+  await page.evaluate(`document.querySelector('#gPanel .gmore').click()`);
+  await waitFor(`${calls}.length === 44 && !document.querySelector('#gPanel .gmore')`, 'all 44 calls');
+  assert.equal(await page.evaluate(`${calls}[43]`), 'api:open');
+  // Pushed behind Show more by the new calls and shown again, the open call kept its details (but not their scroll).
+  assert.equal(await page.evaluate(kept(false)), 'Overview');
+  await page.evaluate(`document.querySelector('#gPanel .gmcall.open .r-detail .kv .v pre').scrollTop = 120`);
+
+  // From the keyboard: Enter opens the focused call, which keeps the focus, also through a live refresh.
+  const key = async (k, code, vk) => { for (const type of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent', { type, key: k, code, windowsVirtualKeyCode: vk, text: type === 'keyDown' ? (k === 'Enter' ? '\r' : k) : undefined }); };
+  await page.evaluate(`${head(0)}.focus()`);
+  await key('Enter', 'Enter', 13);
+  await waitFor(`${calls}[0] === 'api:open'`, 'the newest call open from the keyboard');
+  assert.equal(await page.evaluate(`document.activeElement === ${head(0)} && document.activeElement.getAttribute('aria-expanded')`), 'true');
+  await post(rec(sid, 'api_request', Date.now(), { request_id: 'other-model', model: 'claude-haiku-5-5' }));
+  await waitFor(`!!document.querySelector('#gNodes > g[data-key="model:claude-haiku-5-5"]')`, 'a refresh from an unrelated call');
+  await page.evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+  assert.equal(await page.evaluate(`document.activeElement === ${head(0)}`), true, 'the focus stays on the call');
+  assert.equal(await page.evaluate(kept(true)), 'Overview');
+  // Space closes it again.
+  await key(' ', 'Space', 32);
+  await waitFor(`${calls}[0] === 'api' && document.activeElement === ${head(0)}`, 'the newest call closed from the keyboard');
+  assert.equal(await page.evaluate(`${head(0)}.getAttribute('aria-expanded')`), 'false');
+
+  // A second click closes it, and the panel narrows again.
+  await page.evaluate(`${head(43)}.click()`);
+  await waitFor(`!document.querySelector('#gPanel .gmcall.open')`, 'the call closed');
+  assert.equal(await page.evaluate(`document.getElementById('gPanel').classList.contains('wide')`), false);
+  await page.evaluate(`location.hash = '#/'`);
+  assert.deepEqual(page.errors, []);
+});
+
+test('the list shows the 20 most recent sessions, and Show more / Show all list the rest',{ skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   await page.evaluate(`location.hash = '#/'`);
   // 45 sessions, later than any event the earlier tests sent: page-01 is the oldest of them.
   const now = Date.now() + 60000;

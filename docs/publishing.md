@@ -37,10 +37,11 @@ The catch-all in `.github/CODEOWNERS` includes the workflows and CODEOWNERS itse
 
 ## macOS release credentials
 
-In the protected `release` environment, set the variables `APPLE_TEAM_ID` and `APPLE_ID` to the Developer ID team and the Apple Account used for notarization. Add these environment secrets before approving a release.
+In the protected `release` environment, set the variable `APPLE_TEAM_ID` to the Developer ID team. Add these environment secrets before approving a release. Keep `APPLE_ID` a secret, not a variable: Actions logs print each step's environment, mask only secrets, and are public on a public repository.
 
 | Secret | Contents |
 | --- | --- |
+| `APPLE_ID` | The email address of the Apple Account used for notarization. |
 | `BUILD_CERTIFICATE_BASE64` | A base64-encoded, password-protected PKCS#12 export containing the team's Developer ID Application certificate **and its private key**. In Keychain Access, export the identity from **My Certificates**. |
 | `P12_PASSWORD` | The export password for that PKCS#12 file. |
 | `APPLE_APP_SPECIFIC_PASSWORD` | An app-specific password generated for the notarization service under **Apple Account → Sign-In and Security → App-Specific Passwords**. |
