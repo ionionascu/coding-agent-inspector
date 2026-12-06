@@ -764,9 +764,19 @@ const Graph = (() => {
   //   for the same query source after the call ended judges it. /clear starts a new session, which
   //   is never compared with this one.
   // A call without a follow-up yet, without response keys (no content, or saved before keys
-  // existed) or without an anchor is never judged; nor is a follow-up saved without keys.
+  // existed) or without an anchor is never judged; nor is a follow-up saved without keys, or one
+  // of a thread type other than "continue" and "create". A request without a thread is a plain
+  // Messages API request, which sends the whole conversation, and is judged like "create".
+  // Times are compared in the order the list gives logs: (ts_ms, event.sequence, id), since logs
+  // of one millisecond keep Claude Code's order. A time is that triple, or a plain number.
   // calls: { id, who, qsrc, sent, end, req (request summary), resp (response summary) };
   // compactions: { ts, who }. Returns a Map from each discarded call's id to its follow-up's id.
+  const logOrder = (a, b) => {
+    a = [].concat(a); b = [].concat(b);
+    for (let i = 0; i < Math.max(a.length, b.length); i++) { const d = (a[i] ?? 0) - (b[i] ?? 0); if (d) return d; }
+    return 0;
+  };
+  const JUDGED_THREADS = new Set(['continue', 'create', null, undefined]);
   function discardedCalls(calls, compactions = []) {
     const groups = new Map(), out = new Map();
     for (const c of calls) {
@@ -776,17 +786,17 @@ const Graph = (() => {
       groups.get(k).push(c);
     }
     for (const list of groups.values()) {
-      list.sort((x, y) => x.sent - y.sent);
+      list.sort((x, y) => logOrder(x.sent, y.sent));
       const ids = new Set(), owned = new Set();
       for (const c of list) { if (c.resp?.id) ids.add(c.resp.id); for (const k of c.resp?.keys || []) owned.add(k); }
       if (!list.some(x => ids.has(x.req?.previous_message_id) || (x.req?.keys || []).some(k => owned.has(k)))) continue;
       for (const c of list) {
         const keys = c.resp?.keys, anchor = c.req?.anchor;
         if (c.end == null || !c.resp?.id || !keys?.length || !anchor?.length) continue;
-        const next = list.find(x => x !== c && x.sent > c.end);
+        const next = list.find(x => x !== c && logOrder(x.sent, c.end) > 0);
         const held = next?.req?.keys;
-        if (!Array.isArray(held) || next.req.previous_message_id === c.resp.id) continue;
-        if (compactions.some(p => p.who === c.who && p.ts >= c.end && p.ts <= next.sent)) continue;
+        if (!Array.isArray(held) || !JUDGED_THREADS.has(next.req.thread) || next.req.previous_message_id === c.resp.id) continue;
+        if (compactions.some(p => p.who === c.who && logOrder(p.ts, c.end) > 0 && logOrder(p.ts, next.sent) < 0)) continue;
         const has = new Set(held);
         if (anchor.every(k => has.has(k)) && !keys.some(k => has.has(k))) out.set(c.id, next.id);
       }
@@ -794,21 +804,29 @@ const Graph = (() => {
     return out;
   }
   // The input of discardedCalls from a session's events: one call per request body (by
-  // request_body_id), ended by its response body, and the compactions. Shared by the list and the
-  // graph. Returns a Map from each discarded call's request_body_id to its follow-up's.
+  // request_body_id), ended by its response body, and the compactions. The agent that made a call
+  // comes from the whole request: its request body, its response body, or any other event (log or
+  // span) of the same request_id, as the graph finds it. Shared by the list and the graph.
+  // Returns a Map from each discarded call's request_body_id to its follow-up's.
   function discardedBodies(events) {
-    const calls = new Map(), compactions = [];
-    const who = e => canonAgent(e.attrs?.agent_id) || '';
+    const calls = new Map(), compactions = [], rqAgent = new Map();
+    const at = e => [e.ts_ms, e.seq ?? 0, e.id];
     for (const e of events) {
-      if (e.kind !== 'log') continue;
       const a = e.attrs || {};
-      if (e.name === 'compaction') { compactions.push({ ts: e.ts_ms, who: who(e) }); continue; }
+      if (a.request_id && a.agent_id && !rqAgent.has(a.request_id)) rqAgent.set(a.request_id, a.agent_id);
+      if (e.kind !== 'log') continue;
+      if (e.name === 'compaction') { compactions.push({ ts: at(e), who: canonAgent(a.agent_id) || '' }); continue; }
       if (!a.request_body_id || (e.name !== 'api_request_body' && e.name !== 'api_response_body')) continue;
       let c = calls.get(a.request_body_id);
-      if (!c) calls.set(a.request_body_id, c = { id: a.request_body_id, who: '', qsrc: null, sent: null, end: null, req: null, resp: null });
-      if (e.name === 'api_response_body') { c.end = e.ts_ms; c.resp = e.summary; continue; }
-      Object.assign(c, { who: who(e), qsrc: a.query_source, sent: e.ts_ms, req: e.summary });
-      if (a.query_source === 'compact') compactions.push({ ts: e.ts_ms, who: c.who });
+      if (!c) calls.set(a.request_body_id, c = { id: a.request_body_id, who: '', qsrc: null, sent: null, end: null, req: null, resp: null, named: null, rq: null });
+      c.named ||= a.agent_id || null;
+      c.rq ||= a.request_id || null;
+      if (e.name === 'api_response_body') { c.end = at(e); c.resp = e.summary; continue; }
+      Object.assign(c, { qsrc: a.query_source, sent: at(e), req: e.summary });
+    }
+    for (const c of calls.values()) {
+      c.who = canonAgent(c.named || (c.rq && rqAgent.get(c.rq))) || '';
+      if (c.qsrc === 'compact' && c.sent) compactions.push({ ts: c.sent, who: c.who });
     }
     return discardedCalls([...calls.values()], compactions);
   }

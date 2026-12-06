@@ -216,6 +216,73 @@ test('a call is not judged without what the rule needs', () => {
   same(discarded([item('c', 1, 5, R({ anchor: ['r:t1'] }), ok), item('n', null, 8, R({ thread: 'create', keys: ['r:t1'] }), null)]), {});
 });
 
+test('review: a follow-up of an unknown thread type is not judged; one without a thread resends everything', () => {
+  const c = item('c', 1, 5, R({ anchor: ['r:t1'] }), { id: 'msg_m', keys: ['s:m'] });
+  const n = thread => item('n', 6, 8, R({ thread, keys: ['r:t1'] }), null);
+  same(discarded([c, n('fork')]), {});
+  // A request without a thread is a plain Messages API request: it sends the whole conversation.
+  same(discarded([c, n(null)]), { c: 'n' });
+  same(discarded([c, n(undefined)]), { c: 'n' });
+  same(discarded([c, n('create')]), { c: 'n' });
+  same(discarded([c, n('continue')]), { c: 'n' });
+});
+
+test('review: times are compared in log order, so a follow-up in the same millisecond counts', () => {
+  // [ts_ms, event.sequence, id], as the list orders logs.
+  const c = item('c', [1, 1, 1], [5, 2, 2], R({ anchor: ['r:t1'] }), { id: 'msg_m', keys: ['s:m'] });
+  const n = sent => item('n', sent, [8, 9, 9], R({ thread: 'create', keys: ['r:t1'] }), null);
+  same(discarded([c, n([5, 3, 3])]), { c: 'n' });
+  // Sent in the same millisecond but before the response ended: not its follow-up.
+  same(discarded([c, n([5, 1, 3])]), {});
+  // A compaction logged between the two in the same millisecond excuses it; one before the end does not.
+  same(discarded([c, n([5, 4, 4])], [{ ts: [5, 3, 3], who: '' }]), {});
+  same(discarded([c, n([5, 4, 4])], [{ ts: [5, 1, 3], who: '' }]), { c: 'n' });
+});
+
+test('review: times that tie, or mix plain numbers with log positions, keep their order', () => {
+  const c = item('c', [1, 1, 1], [5, 2, 2], R({ anchor: ['r:t1'] }), { id: 'msg_m', keys: ['s:m'] });
+  const twin = item('t', [1, 1, 1], null, R(), null);   // sent at the very same position as c
+  const n = item('n', [6, 1, 1], [8, 1, 1], R({ thread: 'create', keys: ['r:t1'] }), null);
+  same(discarded([c, twin, n]), { c: 'n' });
+  // A compaction at 6 ms (a plain number) comes before the request logged later in that millisecond.
+  same(discarded([c, twin, n], [{ ts: 6, who: '' }]), {});
+  // One at 5 ms comes before the response logged later in that millisecond: it excuses nothing.
+  same(discarded([c, twin, n], [{ ts: 5, who: '' }]), { c: 'n' });
+  // A call that ended at 5 ms (a plain number) is followed by a request logged in that millisecond.
+  const plainEnd = item('c', 1, 5, R({ anchor: ['r:t1'] }), { id: 'msg_m', keys: ['s:m'] });
+  same(discarded([plainEnd, item('n', [5, 1, 1], 8, R({ thread: 'create', keys: ['r:t1'] }), null)]), { c: 'n' });
+  // Events without attributes are skipped.
+  same(plain(Object.fromEntries(Graph.discardedBodies([{ kind: 'log', name: 'x', ts_ms: 1, id: 1 }, { kind: 'span', name: 'y', ts_ms: 2, id: 2 }]))), {});
+});
+
+test('review: a response body and the next request in the same millisecond, in a session', () => {
+  const at = (ev, seq) => ({ ...ev, seq });
+  const [q2, r2, d2] = call('rb2', T(4), T(9), 'msg_2', { prev: 'msg_1', keys: ['r:tu1'], anchor: ['r:tu1'] }, ['s:2']);
+  const [q3, r3, d3] = call('rb3', T(9), T(12), 'msg_3', { thread: 'create', keys: ['u:do it', 's:1', 't:tu1', 'r:tu1'], anchor: ['r:tu1'] }, ['x:ok']);
+  const events = [...captured().slice(0, 4), at(q2, 10), at(r2, 11), at(d2, 12), at(q3, 13), at(r3, 14), at(d3, 15)];
+  assert.equal(row(session(app, events), 'rb2').discardedBy, 'api:rb:rb3');
+});
+
+test('review: the caller comes from the whole request when a body does not name it', () => {
+  // Bodies without agent_id: the subagent's api_request (same request) names it.
+  const X = 'a1111111111111111';
+  const sub = (rb, sent, ended, msg, rq, keys, rs = {}) => {
+    const [q, r, d] = call(rb, sent, ended, msg, rq, keys, rs);
+    return [q, r, { ...d, attrs: { ...d.attrs, agent_id: 'aexplore-1111111111111111' } }];
+  };
+  const events = [
+    ...sub('x0', T(1), T(2), 'msg_x0', { thread: 'create', keys: ['u:task'], anchor: ['u:task'] }, ['t:a'], { stop: 'tool_use' }),
+    ...sub('x1', T(3), T(5), 'msg_x1', { prev: 'msg_x0', keys: ['r:a'], anchor: ['r:a'] }, ['s:x1']),
+    // The main agent's own call in between holds the subagent's tool result id by chance.
+    ...call('m1', T(6), T(7), 'msg_m1', { thread: 'create', keys: ['r:a'], anchor: ['u:main'] }, ['x:m']),
+    ...sub('x2', T(8), T(9), 'msg_x2', { thread: 'create', keys: ['u:task', 't:a', 'r:a', 'u:again'], anchor: ['u:again'] }, ['x:done']),
+  ];
+  const s = session(app, events);
+  assert.equal(row(s, 'x1').discardedBy, 'api:rb:x2');
+  assert.equal(row(s, 'm1').discardedBy, null);
+  assert.equal(s.discarded, 1);
+});
+
 // ------------------------------------------------------------------ in the session
 
 test('a rewind to an earlier prompt drops later responses but is not flagged', () => {
