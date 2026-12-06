@@ -19,9 +19,62 @@ function stub() {
   });
 }
 
+// A minimal DOM, enough for the page's element builders (el) and their click handlers: elements
+// keep their class, text, attributes, children and listeners, so a test can read what was built
+// and click it. Not a browser: no layout, selectors or events beyond click. Anything else (the
+// page's start-up wiring, say) reads as a stub, as without it.
+const orStub = o => new Proxy(o, { get: (t, k) => (k in t || typeof k === 'symbol' || k === 'then' ? t[k] : stub()) });
+class FakeNode {}
+class FakeText extends FakeNode {
+  constructor(text) { super(); this.data = text; }
+  get textContent() { return this.data; }
+}
+class FakeElement extends FakeNode {
+  constructor(tag) {
+    super();
+    this.tagName = tag.toUpperCase(); this.className = ''; this.attrs = {}; this.children = []; this.listeners = {}; this.dataset = {};
+    const el = orStub(this);
+    this.classList = {
+      contains: c => el.className.split(/\s+/).includes(c),
+      add: c => { if (!el.classList.contains(c)) el.className = (el.className + ' ' + c).trim(); },
+      remove: c => { el.className = el.className.split(/\s+/).filter(x => x && x !== c).join(' '); },
+      toggle: (c, on = !el.classList.contains(c)) => { on ? el.classList.add(c) : el.classList.remove(c); return on; },
+    };
+    return el;
+  }
+  set textContent(v) { this.children = [new FakeText(String(v))]; }
+  get textContent() { return this.children.map(c => c.textContent).join(''); }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k.startsWith('data-')) this.dataset[k.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  append(...kids) { for (const k of kids) this.children.push(typeof k === 'string' ? new FakeText(k) : k); }
+  replaceChildren(...kids) { this.children = []; this.append(...kids); }
+  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+  click() { for (const fn of this.listeners.click || []) fn({ stopPropagation() {}, target: this }); }
+  // Descendant elements, depth first, that have class `cls` (all of them without one).
+  findAll(cls) {
+    const out = [];
+    const walk = e => { for (const k of e.children) if (k instanceof FakeElement) { if (!cls || k.classList.contains(cls)) out.push(k); walk(k); } };
+    walk(this);
+    return out;
+  }
+}
+export function fakeDom() {
+  const ids = new Map();
+  return {
+    Node: FakeNode,
+    document: orStub({
+      createElement: tag => new FakeElement(tag),
+      createTextNode: text => new FakeText(text),
+      getElementById: id => { if (!ids.has(id)) ids.set(id, new FakeElement('div')); return ids.get(id); },
+    }),
+    window: orStub({ getSelection: () => ({ toString: () => '' }) }),
+  };
+}
+
 // `fetch` answers the page's requests (default: never), e.g. /api/events/<id> for full events.
 // `hash` is the page's address after #, as it is when the page loads (default: the list).
-export function load({ now, fetch, hash = '' } = {}) {
+// `dom` replaces the stubbed document and window (see fakeDom).
+export function load({ now, fetch, hash = '', dom } = {}) {
   const html = asset('index.html');
   const inline = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
   if (inline.length !== 1) throw new Error(`expected one inline script in index.html, found ${inline.length}`);
@@ -33,6 +86,7 @@ export function load({ now, fetch, hash = '' } = {}) {
     fetch: fetch ?? (() => new Promise(() => {})),
     requestAnimationFrame: () => 0,
     setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {},
+    ...dom,
   });
   if (now != null) vm.runInContext(`Date.now = () => ${now};`, ctx);
   vm.runInContext(asset('graph.js'), ctx, { filename: assetPath('graph.js') });

@@ -319,7 +319,69 @@ test('auto-arrange puts the icons on a grid, keeps arranging new icons, and stop
   assert.deepEqual(page.errors, []);
 });
 
-test('the list shows the 20 most recent sessions, and Show more / Show all list the rest', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+test('a model icon lists its calls, newest first, and each opens its own details', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const sid = 'sess-model-calls', now = Date.now(), model = 'claude-opus-5-5';
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'model calls' }),
+    rec(sid, 'api_request_body', now - 29000, { request_body_id: 'mb1', model }),
+    rec(sid, 'api_response_body', now - 28000, { request_body_id: 'mb1', request_id: 'mq1' }),
+    rec(sid, 'api_request', now - 28000, { request_id: 'mq1', model, cost_usd: 0.25, input_tokens: 1200, output_tokens: 34, duration_ms: 900 }),
+    rec(sid, 'api_request', now - 27000, { request_id: 'mq2', agent_id: 'a1111111111111111', model, query_source: 'agent:custom', input_tokens: 7 }),
+    rec(sid, 'api_error', now - 26000, { model, status_code: 529, error: 'overloaded' }));
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
+  const icon = `document.querySelector('#gNodes > g[data-key="model:${model}"]')`;
+  await waitFor(`!document.getElementById('graphView').hidden && !!${icon}`, 'the model icon');
+  const [cx, cy] = await waitFor(`(() => {
+    const node = ${icon}, r = node.querySelector('.body').getBoundingClientRect();
+    const x = r.x + r.width / 2, y = r.y + r.height / 2;
+    return node.contains(document.elementFromPoint(x, y)) && [x, y];
+  })()`, 'a clickable model icon');
+  const mouse = type => page.send('Input.dispatchMouseEvent', { type, x: cx, y: cy, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
+  await mouse('mousePressed'); await mouse('mouseReleased');
+  await waitFor(`!document.getElementById('gPanel').hidden`, 'the details panel');
+
+  const calls = `[...document.querySelectorAll('#gPanel .gmcall')].map(c => c.querySelector('.badge').textContent + (c.classList.contains('open') ? ':open' : ''))`;
+  const head = i => `document.querySelectorAll('#gPanel .gmcall .gch')[${i}]`;
+  await waitFor(`${calls}.length === 3`, 'three calls');
+  assert.deepEqual(await page.evaluate(calls), ['api error', 'api', 'api']);
+  // Each call shows its key facts: the subagent that made it, its query source, tokens, cost and duration.
+  assert.match(await page.evaluate(`${head(1)}.textContent`), /agent:custom/);
+  assert.match(await page.evaluate(`${head(1)}.textContent`), /subagent/);
+  assert.doesNotMatch(await page.evaluate(`${head(2)}.textContent`), /subagent/);
+  assert.match(await page.evaluate(`${head(2)}.textContent`), /1\.2k\/34.*\$0\.250.*900ms/);
+  assert.match(await page.evaluate(`${head(0)}.textContent`), /529 overloaded/);
+  assert.equal(await page.evaluate(`document.getElementById('gPanel').classList.contains('wide')`), false);
+
+  // A click opens that call alone, with the list view's tabs, in a wider panel.
+  await page.evaluate(`${head(2)}.click()`);
+  await waitFor(`${calls}.join() === 'api error,api,api:open'`, 'the oldest call open');
+  await waitFor(`(() => { const d = document.querySelector('#gPanel .gmcall.open .r-detail');
+    return d && !d.textContent.includes('loading') && [...d.querySelectorAll('.tab')].map(t => t.textContent).join() === 'Overview,Request,Response,Raw JSON'; })()`, 'the call details');
+  assert.equal(await page.evaluate(`document.getElementById('gPanel').classList.contains('wide')`), true);
+  // Clicking a tab switches tabs and leaves the call open.
+  await page.evaluate(`[...document.querySelectorAll('#gPanel .gmcall.open .tab')].find(t => t.textContent === 'Raw JSON').click()`);
+  await waitFor(`document.querySelector('#gPanel .gmcall.open .tab.active')?.textContent === 'Raw JSON'`, 'the Raw JSON tab');
+  assert.equal(await page.evaluate(`${calls}.join()`), 'api error,api,api:open');
+
+  // A new call shows up on top, live, and the open call stays open.
+  await post(rec(sid, 'api_request', Date.now() - 1000, { request_id: 'mq3', model }));
+  await waitFor(`${calls}.join() === 'api,api error,api,api:open'`, 'the live call on top');
+  // More than 40 calls: the latest 40, and a button for the rest.
+  await post(...Array.from({ length: 40 }, (_, i) => rec(sid, 'api_request', Date.now() - 900 + i, { request_id: 'bulk' + i, model })));
+  await waitFor(`${calls}.length === 40`, 'the latest 40 calls');
+  assert.match(await page.evaluate(`document.getElementById('gPanel').textContent`), /Latest 40 of 44 calls/);
+  await page.evaluate(`document.querySelector('#gPanel .gmore').click()`);
+  await waitFor(`${calls}.length === 44 && !document.querySelector('#gPanel .gmore')`, 'all 44 calls');
+  assert.equal(await page.evaluate(`${calls}[43]`), 'api:open');
+
+  // A second click closes it, and the panel narrows again.
+  await page.evaluate(`${head(43)}.click()`);
+  await waitFor(`!document.querySelector('#gPanel .gmcall.open')`, 'the call closed');
+  assert.equal(await page.evaluate(`document.getElementById('gPanel').classList.contains('wide')`), false);
+  await page.evaluate(`location.hash = '#/'`);
+  assert.deepEqual(page.errors, []);
+});
+
+test('the list shows the 20 most recent sessions, and Show more / Show all list the rest',{ skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   await page.evaluate(`location.hash = '#/'`);
   // 45 sessions, later than any event the earlier tests sent: page-01 is the oldest of them.
   const now = Date.now() + 60000;
