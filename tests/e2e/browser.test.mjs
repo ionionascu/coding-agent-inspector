@@ -302,6 +302,41 @@ test('a Monitor shows as running in the background until its task notification a
   assert.deepEqual(page.errors, []);
 });
 
+test('after /exit the session is no longer active and nothing it started still runs', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now(), sid = 'sess-exit';
+  // A background command whose end notification never came, and a tool call whose result never came.
+  await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'run the tests in the background' }),
+    rec(sid, 'tool_decision', now - 8000, { tool_use_id: 'b1', tool_name: 'Bash', decision: 'accept', source: 'config' }),
+    rec(sid, 'tool_result', now - 7994, { tool_use_id: 'b1', tool_name: 'Bash', success: 'true', duration_ms: 6,
+      tool_input: '{"command":"docker run tests","run_in_background":true}' }),
+    rec(sid, 'tool_decision', now - 7000, { tool_use_id: 'r1', tool_name: 'Read', decision: 'accept', source: 'config', tool_input: '{"file_path":"/a.txt"}' }));
+  await post(rec('sess-still-on', 'user_prompt', now - 5000, { prompt: 'a session that goes on' }));
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
+  const label = `[...document.querySelectorAll('#graphView .elbl')].map(l => l.querySelector('.l1')?.textContent || '')`;
+  const live = `document.getElementById('gLive').textContent`;
+  await waitFor(`!document.getElementById('graphView').hidden && ${label}.includes('⏳ 1 in background') && ${label}.includes('⏳ 1 running')`, 'the running calls');
+  assert.equal(await page.evaluate(live), '● active');
+
+  // /exit, live: the session ends there, so neither call still runs.
+  await post(rec(sid, 'user_prompt', now - 1000, { prompt: '/exit', command_name: 'exit', command_source: 'builtin' }));
+  await waitFor(`!${label}.some(t => t.includes('⏳')) && ${live} === ''`, 'nothing running after /exit');
+  assert.equal(await page.evaluate(`!!document.querySelector('#gNodes circle.spin')`), false, 'no busy icon');
+
+  // The list: no active mark on the session, and the tool row says why it has no result.
+  await page.evaluate(`location.hash = '#/'`);
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  await waitFor(`[...${rows(sid)}.querySelectorAll('.row')].some(r => r.textContent.includes('∅ no result logged (the session exited)'))`, 'the tool row');
+  assert.equal(await page.evaluate(`!!${rows(sid)}.querySelector('.s-title .live')`), false, 'the session is not marked active');
+  assert.equal(await page.evaluate(`!!${rows('sess-still-on')}.querySelector('.s-title .live')`), true, 'another recent session still is');
+
+  // Restarted: its start-up events bring it back to life.
+  await post(rec(sid, 'managed_settings_resolved', Date.now(), {}));
+  await waitFor(`!!${rows(sid)}.querySelector('.s-title .live')`, 'active again');
+  assert.deepEqual(page.errors, []);
+});
+
 test('auto-arrange puts the icons on a grid, keeps arranging new icons, and stops when an icon is dragged', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const sid = 'sess-arrange', now = Date.now();
   await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'arrange me' }),
