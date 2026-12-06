@@ -330,14 +330,28 @@ test('a model icon lists its calls, newest first, and each opens its own details
   await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
   const icon = `document.querySelector('#gNodes > g[data-key="model:${model}"]')`;
   await waitFor(`!document.getElementById('graphView').hidden && !!${icon}`, 'the model icon');
+  // The view can still refit after the icon appears (it refits when the drawing area changes
+  // size), so click only once the icon has stayed on top at the same place for 300 ms.
   const [cx, cy] = await waitFor(`(() => {
     const node = ${icon}, r = node.querySelector('.body').getBoundingClientRect();
-    const x = r.x + r.width / 2, y = r.y + r.height / 2;
-    return node.contains(document.elementFromPoint(x, y)) && [x, y];
-  })()`, 'a clickable model icon');
-  const mouse = type => page.send('Input.dispatchMouseEvent', { type, x: cx, y: cy, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
-  await mouse('mousePressed'); await mouse('mouseReleased');
-  await waitFor(`!document.getElementById('gPanel').hidden`, 'the details panel');
+    const x = r.x + r.width / 2, y = r.y + r.height / 2, t = performance.now(), last = window.__iconAt;
+    if (!node.contains(document.elementFromPoint(x, y)) || !last || last.x !== x || last.y !== y) { window.__iconAt = { x, y, t }; return false; }
+    return t - last.t >= 300 && [x, y];
+  })()`, 'a model icon that stays in place');
+  // Record where the pointer events land, to explain a click that opens nothing.
+  await page.evaluate(`(() => { window.__ptr = [];
+    for (const type of ['pointermove', 'pointerdown', 'pointerup', 'pointercancel']) window.addEventListener(type, e => window.__ptr.push(
+      type + ' ' + Math.round(e.clientX) + ',' + Math.round(e.clientY) + ' ' + (e.target.closest?.('[data-key]')?.getAttribute('data-key') || e.target.id || e.target.tagName)), true); })()`);
+  const mouse = type => page.send('Input.dispatchMouseEvent', { type, x: cx, y: cy, button: type === 'mouseMoved' ? 'none' : 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1 });
+  await mouse('mouseMoved'); await mouse('mousePressed'); await mouse('mouseReleased');
+  try {
+    await waitFor(`!document.getElementById('gPanel').hidden`, 'the details panel');
+  } catch (error) {
+    const seen = await page.evaluate(`JSON.stringify({ clicked: [${cx}, ${cy}], events: window.__ptr, now: (() => {
+      const r = ${icon}?.querySelector('.body').getBoundingClientRect(); return r && [r.x + r.width / 2, r.y + r.height / 2]; })(),
+      atPoint: document.elementFromPoint(${cx}, ${cy})?.closest('[data-key]')?.getAttribute('data-key') ?? null })`);
+    throw new Error(`${error.message}; pointer: ${seen}; page errors: ${JSON.stringify(page.errors)}`);
+  }
 
   const calls = `[...document.querySelectorAll('#gPanel .gmcall')].map(c => c.querySelector('.badge').textContent + (c.classList.contains('open') ? ':open' : ''))`;
   const head = i => `document.querySelectorAll('#gPanel .gmcall .gch')[${i}]`;
