@@ -1177,6 +1177,7 @@ const Graph = (() => {
     nodeEls: new Map(), sigs: new Map(), pulses: new Map(), nodeCount: 0, drawn: false, optsSig: '', panelSig: '', bound: false,
     arrange: false, arrSig: '', anim: null,
     openCalls: new Set(), callLimit: 40,   // model calls opened in the details panel ('<session>|<row key>'), and how many it lists
+    callEls: new Map(), panelBody: null,   // the panel's call elements by row key, kept while unchanged, and its body
   };
   const CALL_PAGE = 40;
   const storeKey = sid => 'ccv.graph.' + sid;
@@ -1185,7 +1186,7 @@ const Graph = (() => {
 
   function load(sid) {
     G.sid = sid; G.pos = new Map(); G.sel = null; G.autoFit = true; G.drawn = false; G.nodeCount = 0; G.arrSig = ''; G.anim = null;
-    G.sigs.clear(); G.pulses.clear(); G.panelSig = '';
+    G.sigs.clear(); G.pulses.clear(); G.panelSig = ''; G.callEls.clear();
     for (const ne of G.nodeEls.values()) ne.g.remove();
     G.nodeEls.clear();
     $('gEdges').replaceChildren(); $('gLabels').replaceChildren();
@@ -1852,7 +1853,7 @@ const Graph = (() => {
   function zoomCenter(f) { const r = $('gSvg').getBoundingClientRect(); zoomAt(r.left + r.width / 2, r.top + r.height / 2, f); }
 
   function select(key) {
-    if (key !== G.sel) G.callLimit = CALL_PAGE;
+    if (key !== G.sel) { G.callLimit = CALL_PAGE; G.callEls.clear(); }
     G.sel = key; G.panelSig = '';
     if (G.model) { drawNodes(G.model); drawEdges(); }
     renderPanel();
@@ -1894,43 +1895,78 @@ const Graph = (() => {
     return [...seen].map(([row, who]) => ({ row, who })).sort((x, y) => y.row.ts - x.row.ts);
   }
 
-  // One model call: the facts of its list row, and on a click the same details (Overview,
-  // Request, Response, Raw JSON) as the row has in the list.
-  function modelCallEl(row, who) {
-    const v = row.view, id = G.sid + '|' + row.key, open = G.openCalls.has(id);
-    const head = el('div', { class: 'gch' },
+  // One model call: the facts of its list row, and on a click (or Enter or Space) the same
+  // details (Overview, Request, Response, Raw JSON) as the row has in the list. A call is open
+  // under every key of its row, so it stays open when a response body merges its rows. The panel
+  // is rebuilt on every new event of the session: a call whose row is unchanged keeps its element,
+  // and open details whose events are unchanged keep theirs, so what was expanded in them stays.
+  function modelCallEl(row, who, next) {
+    const v = row.view, ids = [...row.aliases].map(k => G.sid + '|' + k), open = ids.some(id => G.openCalls.has(id));
+    const name = nodeName(who), sig = [row.events.map(e => e.id).join(','), open, name, v.badge, v.l1, v.l2].join('|');
+    const prev = G.callEls.get(row.key);
+    if (prev && prev.sig === sig) { next.set(row.key, prev); return prev.el; }
+    const head = el('div', { class: 'gch', tabindex: 0, role: 'button', 'aria-expanded': String(open) },
       el('div', null, el('span', { class: 'time', text: fmtTime(v.time), title: new Date(v.time).toISOString() }), ' ',
         el('span', { class: 'badge ' + v.cls, text: v.badge }), ' ',
         v.qsrc && v.qsrc !== 'main' ? el('span', { class: 'pill', text: v.qsrc }) : null,
         v.stop && v.stop !== 'end_turn' && v.stop !== 'tool_use' && !(v.stop === 'refusal' && v.refusal) ? el('span', { class: 'pill warn', text: v.stop }) : null,
-        el('span', { class: 'muted', text: nodeName(who) })),
+        el('span', { class: 'muted', text: name })),
       el('div', { class: 'gstats' }, tokCell(v.tokens), v.cost != null ? ' · ' + fmtCost(v.cost) : '', v.dur != null ? ' · ' + fmtDur(v.dur) : ''),
       v.l1 ? el('div', { class: 'mono', text: oneLine(v.l1, 240) }) : null,
       v.l2 ? el('div', { class: 'muted', text: v.l2 }) : null);
     const box = el('div', { class: 'gcall gmcall' + (open ? ' open' : ''), 'data-row': row.key }, head);
+    const toggle = () => {
+      for (const id of ids) open ? G.openCalls.delete(id) : G.openCalls.add(id);
+      G.panelSig = ''; renderPanel();
+    };
     head.addEventListener('click', () => {
       if (window.getSelection().toString()) return;   // don't toggle when selecting text
-      if (open) G.openCalls.delete(id); else G.openCalls.add(id);
-      G.panelSig = ''; renderPanel();
+      toggle();
     });
+    head.addEventListener('keydown', ev => {
+      if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      ev.preventDefault();   // Space would scroll the panel
+      toggle();
+    });
+    const entry = { sig, el: box, head };
     if (open) {
-      const det = el('div', { class: 'r-detail' }, el('div', { class: 'muted', text: 'loading…' }));
-      box.append(det);
-      buildDetail(row, det);
+      const detSig = row.events.map(e => e.id).join(',');
+      entry.detSig = detSig;
+      entry.det = prev?.det && prev.detSig === detSig ? prev.det : el('div', { class: 'r-detail' }, el('div', { class: 'muted', text: 'loading…' }));
+      if (entry.det !== prev?.det) buildDetail(row, entry.det);
+      box.append(entry.det);
     }
+    next.set(row.key, entry);
     return box;
   }
 
   function modelCallList(n, rows) {
     const list = modelCalls(n, rows);
+    const next = new Map();
+    const shown = list.slice(0, G.callLimit).map(x => modelCallEl(x.row, x.who, next));
+    // A call that newer ones pushed behind Show more keeps its element for when it is shown again.
+    for (const x of list.slice(G.callLimit)) { const e = G.callEls.get(x.row.key); if (e) next.set(x.row.key, e); }
+    G.callEls = next;
     if (!list.length) return [];
     const max = G.callLimit;
     const more = el('button', { class: 'gmore', text: `Show ${Math.min(CALL_PAGE, list.length - max)} more` });
     more.addEventListener('click', () => { G.callLimit += CALL_PAGE; G.panelSig = ''; renderPanel(); });
     return [el('h4', { text: list.length > max ? `Latest ${max} of ${list.length} calls` : `Calls (${list.length}), newest first` }),
-      el('div', { class: 'muted', text: 'Click a call for its request and response.' }),
-      ...list.slice(0, max).map(x => modelCallEl(x.row, x.who)),
+      el('div', { class: 'muted', text: 'Click a call, or press Enter on it, for its request and response.' }),
+      ...shown,
       list.length > max ? more : null];
+  }
+
+  // Puts `wanted` in `parent` in order, leaving an element that stays where it is: one that is
+  // moved or taken out of the page loses its scroll positions.
+  function reconcile(parent, wanted) {
+    const keep = new Set(wanted);
+    for (const c of [...parent.childNodes]) if (!keep.has(c)) c.remove();
+    let cur = parent.firstChild;
+    for (const w of wanted) {
+      if (cur === w) { cur = cur.nextSibling; continue; }
+      parent.insertBefore(w, cur);
+    }
   }
 
   function shellList(list, max = 40) {
@@ -2008,7 +2044,16 @@ const Graph = (() => {
           (p && p !== '<REDACTED>') ? oneLine(p, 300) : el('span', { class: 'muted', text: `(hidden, ${e.attrs.prompt_length ?? '?'} chars)` })));
       }
     }
-    panel.replaceChildren(el('div', { class: 'ghead' }, el('b', { text: nodeName(n.key) }), close), el('div', { class: 'gbody' }, body.filter(Boolean)));
+    // A call whose head has the focus keeps it, also when its element is rebuilt (opened, closed, changed).
+    const fe = document.activeElement, focusRow = fe?.classList?.contains('gch') && panel.contains(fe) ? fe.parentNode.getAttribute('data-row') : null;
+    const head = el('div', { class: 'ghead' }, el('b', { text: nodeName(n.key) }), close);
+    if (!G.panelBody || G.panelBody.parentNode !== panel) {
+      G.panelBody = el('div', { class: 'gbody' });
+      panel.replaceChildren(head, G.panelBody);
+    } else panel.replaceChild(head, panel.firstChild);
+    reconcile(G.panelBody, body.filter(Boolean));
+    const focusHead = focusRow && G.callEls.get(focusRow)?.head;
+    if (focusHead && document.activeElement !== focusHead) focusHead.focus();
     // Wider while a call's details are open: they hold request and response bodies.
     panel.classList.toggle('wide', !!panel.querySelector('.gmcall.open'));
     panel.hidden = false;
@@ -2067,8 +2112,8 @@ const Graph = (() => {
     renderPanel();
   }
 
-  // graphEvents, canonAgent, shellEffects, modelCalls and modelCallList are exported for the tests (tests/js); convPos,
+  // graphEvents, canonAgent, shellEffects, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
   // supersededCalls, dismissedSuggestions, finishedTools and sentAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
-  return { render, buildGraph, modelCalls, modelCallList, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { render, buildGraph, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

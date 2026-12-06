@@ -492,6 +492,138 @@ test('the model panel lists each call with its key facts, and a click opens and 
   same(entries(list).map(e => e.classList.contains('open')), [true, false, false]);
 });
 
+test('a call opens and closes from the keyboard, and says whether it is open', () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const s = session(dapp, [log('api_request', { request_id: 'r1', model: 'm' }, { ts: T(1) })]);
+  const head = () => entries(panelCalls(dapp, s))[0].findAll('gch')[0];
+  assert.equal(head().getAttribute('tabindex'), '0');
+  assert.equal(head().getAttribute('role'), 'button');
+  assert.equal(head().getAttribute('aria-expanded'), 'false');
+  assert.equal(head().keydown('a'), false);   // other keys do nothing
+  assert.equal(head().getAttribute('aria-expanded'), 'false');
+  assert.equal(head().keydown('Enter'), true);
+  assert.equal(head().getAttribute('aria-expanded'), 'true');
+  assert.equal(entries(panelCalls(dapp, s))[0].findAll('r-detail').length, 1);
+  // Space toggles too, without scrolling the panel (preventDefault).
+  assert.equal(head().keydown(' '), true);
+  assert.equal(head().getAttribute('aria-expanded'), 'false');
+  assert.equal(entries(panelCalls(dapp, s))[0].findAll('r-detail').length, 0);
+});
+
+test('an open call stays open when a response body merges its row with its request body', () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const body = log('api_request_body', { request_body_id: 'rb1', model: 'm' }, { ts: T(1), summary: { model: 'm', fingerprint: 'f1' } });
+  const req = log('api_request', { request_id: 'r1', model: 'm' }, { ts: T(2) });
+  // The response body, which links the two, has not arrived: two rows.
+  let s = session(dapp, [body, req]);
+  let list = panelCalls(dapp, s);
+  same(entries(list).map(e => e.getAttribute('data-row')), ['api:rq:r1', 'api:rb:rb1']);
+  entries(list)[0].findAll('gch')[0].click();
+  s = session(dapp, [body, req, log('api_response_body', { request_body_id: 'rb1', request_id: 'r1' }, { ts: T(2) })]);
+  list = panelCalls(dapp, s);
+  same(entries(list).map(e => [e.getAttribute('data-row'), e.classList.contains('open')]), [['api:rb:rb1', true]]);
+  // Closing it closes it under both keys.
+  entries(list)[0].findAll('gch')[0].click();
+  same(entries(panelCalls(dapp, s)).map(e => e.classList.contains('open')), [false]);
+  same(entries(panelCalls(dapp, session(dapp, [body, req]))).map(e => e.classList.contains('open')), [false, false]);
+});
+
+test('a panel refresh keeps the elements of unchanged calls and of open details whose events are unchanged', async () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const events = [
+    log('api_request', { request_id: 'r1', model: 'm' }, { ts: T(1) }),
+    log('api_request', { request_id: 'r2', model: 'm' }, { ts: T(2) }),
+  ];
+  let s = session(dapp, events);
+  let list = panelCalls(dapp, s);
+  const call = key => entries(list).find(e => e.getAttribute('data-row') === key);
+  call('api:rq:r1').findAll('gch')[0].click();
+  list = panelCalls(dapp, s);
+  const open = call('api:rq:r1'), det = open.findAll('r-detail')[0], other = call('api:rq:r2');
+  await tick();
+  det.marker = 'expanded by the user';
+  // Unrelated new events, another call, Show more, opening another call: the open call is untouched.
+  s = session(dapp, [...events, log('user_prompt', { prompt: 'next' }, { ts: T(3) }), log('api_request', { request_id: 'r3', model: 'm' }, { ts: T(4) })]);
+  list = panelCalls(dapp, s);
+  assert.equal(entries(list).length, 3);
+  assert.equal(call('api:rq:r1'), open);
+  assert.equal(call('api:rq:r2'), other);
+  call('api:rq:r2').findAll('gch')[0].click();
+  list = panelCalls(dapp, s);
+  assert.equal(call('api:rq:r1'), open);
+  assert.notEqual(call('api:rq:r2'), other);   // the toggled call is rebuilt
+  assert.equal(call('api:rq:r1').findAll('r-detail')[0].marker, 'expanded by the user');
+  // New events of the open call itself rebuild its details.
+  s = session(dapp, [...s.events, log('api_refusal', { request_id: 'r1', model: 'm', server_fallback_hop: true }, { ts: T(5) })]);
+  list = panelCalls(dapp, s);
+  assert.notEqual(call('api:rq:r1'), open);
+  assert.equal(call('api:rq:r1').classList.contains('open'), true);
+  assert.equal('marker' in call('api:rq:r1').findAll('r-detail')[0], false);
+});
+
+test('an open call whose summary changes but whose events do not keeps its details', async () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const body = (rb, n, ts) => log('api_request_body', { request_body_id: rb, model: 'm' }, { ts, summary: { model: 'm', n_messages: n, fingerprint: 'f' + rb } });
+  const events = [body('rb1', 1, T(1)), body('rb2', 3, T(2))];
+  let s = session(dapp, events);
+  let list = panelCalls(dapp, s);
+  const call = key => entries(list).find(e => e.getAttribute('data-row') === key);
+  call('api:rb:rb1').findAll('gch')[0].click();
+  list = panelCalls(dapp, s);
+  assert.match(call('api:rb:rb1').textContent, /waiting for response/);
+  const box = call('api:rb:rb1'), det = box.findAll('r-detail')[0];
+  await tick();
+  det.marker = 'expanded by the user';
+  // A later call from further on ends, so rb1 is no longer waiting: its summary changes, its events don't.
+  s = session(dapp, [...events, log('api_response_body', { request_body_id: 'rb2', request_id: 'r2' }, { ts: T(3) }), log('api_request', { request_id: 'r2', model: 'm' }, { ts: T(3) })]);
+  list = panelCalls(dapp, s);
+  assert.match(call('api:rb:rb1').textContent, /no response logged/);
+  assert.notEqual(call('api:rb:rb1'), box);
+  assert.equal(call('api:rb:rb1').findAll('r-detail')[0], det);
+  assert.equal(det.marker, 'expanded by the user');
+});
+
+test('an open call pushed behind Show more by newer calls keeps its element for when it is shown again', () => {
+  const dapp = load({ now: NOW, dom: fakeDom() });
+  const events = Array.from({ length: 40 }, (_, i) => log('api_request', { request_id: 'r' + i, model: 'm' }, { ts: T(i) }));
+  let s = session(dapp, events);
+  let list = panelCalls(dapp, s);
+  entries(list)[39].findAll('gch')[0].click();
+  list = panelCalls(dapp, s);
+  const box = entries(list)[39];
+  assert.equal(box.getAttribute('data-row'), 'api:rq:r0');
+  s = session(dapp, [...events, log('api_request', { request_id: 'r40', model: 'm' }, { ts: T(40) })]);
+  list = panelCalls(dapp, s);
+  assert.equal(entries(list).includes(box), false);
+  list.find(x => x.classList.contains('gmore')).click();
+  list = panelCalls(dapp, s);
+  assert.equal(entries(list)[40], box);
+  assert.equal(box.classList.contains('open'), true);
+});
+
+test('a panel refresh puts its new elements around the kept ones without moving them', () => {
+  const dom = fakeDom(), dapp = load({ now: NOW, dom }), { document } = dom;
+  const div = name => { const d = document.createElement('div'); d.className = name; return d; };
+  const panel = div('gbody');
+  const names = () => panel.childNodes.map(c => c.className);
+  const [facts, table, call1, call2] = ['facts', 'table', 'call1', 'call2'].map(div);
+  dapp.Graph.reconcile(panel, [facts, table, call1, call2]);
+  same(names(), ['facts', 'table', 'call1', 'call2']);
+  // A refresh: new facts and table, the same calls, and a new call on top.
+  const [facts2, table2, call0] = ['facts2', 'table2', 'call0'].map(div);
+  dapp.Graph.reconcile(panel, [facts2, table2, call0, call1, call2]);
+  same(names(), ['facts2', 'table2', 'call0', 'call1', 'call2']);
+  assert.equal(facts.parentNode, null);
+  assert.equal(call1.detached, 0);
+  assert.equal(call2.detached, 0);
+  // Elements whose order changes are moved into place; a call no longer listed is taken out.
+  dapp.Graph.reconcile(panel, [call2, call1]);
+  same(names(), ['call2', 'call1']);
+  assert.equal(call0.parentNode, null);
+  dapp.Graph.reconcile(panel, []);
+  same(names(), []);
+});
+
 test('the model panel lists the latest 40 calls, and Show more lists the rest', () => {
   const dapp = load({ now: NOW, dom: fakeDom() });
   const s = session(dapp, Array.from({ length: 85 }, (_, i) => log('api_request', { request_id: 'r' + i, model: 'm' }, { ts: T(i) })));

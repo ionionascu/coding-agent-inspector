@@ -21,10 +21,16 @@ function stub() {
 
 // A minimal DOM, enough for the page's element builders (el) and their click handlers: elements
 // keep their class, text, attributes, children and listeners, so a test can read what was built
-// and click it. Not a browser: no layout, selectors or events beyond click. Anything else (the
+// and click it or press a key on it. Not a browser: no layout, selectors or events beyond those. Anything else (the
 // page's start-up wiring, say) reads as a stub, as without it.
-const orStub = o => new Proxy(o, { get: (t, k) => (k in t || typeof k === 'symbol' || k === 'then' ? t[k] : stub()) });
-class FakeNode {}
+const orStub = o => new Proxy(o, { get: (t, k, self) => (k in t || typeof k === 'symbol' || k === 'then' ? Reflect.get(t, k, self) : stub()) });
+// `detached` counts how often a node was taken out of its parent, also to move it: a browser
+// loses the scroll positions inside an element taken out of the page, even if it is put back.
+class FakeNode {
+  constructor() { this.parentNode = null; this.detached = 0; }
+  get nextSibling() { const s = this.parentNode?.children; return s ? s[s.indexOf(this) + 1] ?? null : null; }
+  remove() { if (!this.parentNode) return; const s = this.parentNode.children; s.splice(s.indexOf(this), 1); this.parentNode = null; this.detached++; }
+}
 class FakeText extends FakeNode {
   constructor(text) { super(); this.data = text; }
   get textContent() { return this.data; }
@@ -46,10 +52,26 @@ class FakeElement extends FakeNode {
   get textContent() { return this.children.map(c => c.textContent).join(''); }
   setAttribute(k, v) { this.attrs[k] = String(v); if (k.startsWith('data-')) this.dataset[k.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = String(v); }
   getAttribute(k) { return this.attrs[k] ?? null; }
-  append(...kids) { for (const k of kids) this.children.push(typeof k === 'string' ? new FakeText(k) : k); }
-  replaceChildren(...kids) { this.children = []; this.append(...kids); }
+  append(...kids) { for (const k of kids) this.insertBefore(typeof k === 'string' ? new FakeText(k) : k, null); }
+  replaceChildren(...kids) { for (const k of [...this.children]) k.remove(); this.append(...kids); }
+  get childNodes() { return this.children; }
+  get firstChild() { return this.children[0] ?? null; }
+  // Inserting a node that is already in an element moves it: it is taken out first.
+  insertBefore(node, ref) {
+    node.remove();
+    const i = ref ? this.children.indexOf(ref) : -1;
+    this.children.splice(i < 0 ? this.children.length : i, 0, node);
+    node.parentNode = this;
+    return node;
+  }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   click() { for (const fn of this.listeners.click || []) fn({ stopPropagation() {}, target: this }); }
+  // A key pressed on the element; returns whether a listener called preventDefault.
+  keydown(key) {
+    let prevented = false;
+    for (const fn of this.listeners.keydown || []) fn({ key, target: this, stopPropagation() {}, preventDefault() { prevented = true; } });
+    return prevented;
+  }
   // Descendant elements, depth first, that have class `cls` (all of them without one).
   findAll(cls) {
     const out = [];

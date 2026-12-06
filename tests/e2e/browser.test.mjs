@@ -324,7 +324,9 @@ test('a model icon lists its calls, newest first, and each opens its own details
   await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'model calls' }),
     rec(sid, 'api_request_body', now - 29000, { request_body_id: 'mb1', model }),
     rec(sid, 'api_response_body', now - 28000, { request_body_id: 'mb1', request_id: 'mq1' }),
-    rec(sid, 'api_request', now - 28000, { request_id: 'mq1', model, cost_usd: 0.25, input_tokens: 1200, output_tokens: 34, duration_ms: 900 }),
+    // A long JSON attribute: the Overview shows it in a box that scrolls.
+    rec(sid, 'api_request', now - 28000, { request_id: 'mq1', model, cost_usd: 0.25, input_tokens: 1200, output_tokens: 34, duration_ms: 900,
+      long_json: JSON.stringify(Object.fromEntries(Array.from({ length: 80 }, (_, i) => ['key' + i, i]))) }),
     rec(sid, 'api_request', now - 27000, { request_id: 'mq2', agent_id: 'a1111111111111111', model, query_source: 'agent:custom', input_tokens: 7 }),
     rec(sid, 'api_error', now - 26000, { model, status_code: 529, error: 'overloaded' }));
   await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
@@ -375,10 +377,23 @@ test('a model icon lists its calls, newest first, and each opens its own details
   await page.evaluate(`[...document.querySelectorAll('#gPanel .gmcall.open .tab')].find(t => t.textContent === 'Raw JSON').click()`);
   await waitFor(`document.querySelector('#gPanel .gmcall.open .tab.active')?.textContent === 'Raw JSON'`, 'the Raw JSON tab');
   assert.equal(await page.evaluate(`${calls}.join()`), 'api error,api,api:open');
+  // Expand a section in the Overview tab: the panel's live refreshes must leave it as it is.
+  await page.evaluate(`[...document.querySelectorAll('#gPanel .gmcall.open .tab')].find(t => t.textContent === 'Overview').click()`);
+  await waitFor(`!!document.querySelector('#gPanel .gmcall.open details.blk')`, 'the Overview tab');
+  await page.evaluate(`(() => { const d = window.__det = document.querySelector('#gPanel .gmcall.open .r-detail');
+    d.querySelector('details.blk').open = true;
+    const pre = d.querySelector('.kv .v pre');
+    pre.scrollTop = 120;
+    if (pre.scrollTop !== 120) throw new Error('the long attribute does not scroll'); })()`);
+  // Taking an element out of the page, even to put it back, loses its scroll position, so a
+  // refresh must leave a shown call in place (`scrolled`: also check the scroll position).
+  const kept = scrolled => `(() => { const d = document.querySelector('#gPanel .gmcall.open[data-row="api:rb:mb1"] .r-detail');
+    return d === window.__det && d.querySelector('details.blk').open && (${!scrolled} || d.querySelector('.kv .v pre').scrollTop === 120) && d.querySelector('.tab.active').textContent; })()`;
 
   // A new call shows up on top, live, and the open call stays open.
   await post(rec(sid, 'api_request', Date.now() - 1000, { request_id: 'mq3', model }));
   await waitFor(`${calls}.join() === 'api,api error,api,api:open'`, 'the live call on top');
+  assert.equal(await page.evaluate(kept(true)), 'Overview');
   // More than 40 calls: the latest 40, and a button for the rest.
   await post(...Array.from({ length: 40 }, (_, i) => rec(sid, 'api_request', Date.now() - 900 + i, { request_id: 'bulk' + i, model })));
   await waitFor(`${calls}.length === 40`, 'the latest 40 calls');
@@ -386,6 +401,25 @@ test('a model icon lists its calls, newest first, and each opens its own details
   await page.evaluate(`document.querySelector('#gPanel .gmore').click()`);
   await waitFor(`${calls}.length === 44 && !document.querySelector('#gPanel .gmore')`, 'all 44 calls');
   assert.equal(await page.evaluate(`${calls}[43]`), 'api:open');
+  // Pushed behind Show more by the new calls and shown again, the open call kept its details (but not their scroll).
+  assert.equal(await page.evaluate(kept(false)), 'Overview');
+  await page.evaluate(`document.querySelector('#gPanel .gmcall.open .r-detail .kv .v pre').scrollTop = 120`);
+
+  // From the keyboard: Enter opens the focused call, which keeps the focus, also through a live refresh.
+  const key = async (k, code, vk) => { for (const type of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent', { type, key: k, code, windowsVirtualKeyCode: vk, text: type === 'keyDown' ? (k === 'Enter' ? '\r' : k) : undefined }); };
+  await page.evaluate(`${head(0)}.focus()`);
+  await key('Enter', 'Enter', 13);
+  await waitFor(`${calls}[0] === 'api:open'`, 'the newest call open from the keyboard');
+  assert.equal(await page.evaluate(`document.activeElement === ${head(0)} && document.activeElement.getAttribute('aria-expanded')`), 'true');
+  await post(rec(sid, 'api_request', Date.now(), { request_id: 'other-model', model: 'claude-haiku-5-5' }));
+  await waitFor(`!!document.querySelector('#gNodes > g[data-key="model:claude-haiku-5-5"]')`, 'a refresh from an unrelated call');
+  await page.evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+  assert.equal(await page.evaluate(`document.activeElement === ${head(0)}`), true, 'the focus stays on the call');
+  assert.equal(await page.evaluate(kept(true)), 'Overview');
+  // Space closes it again.
+  await key(' ', 'Space', 32);
+  await waitFor(`${calls}[0] === 'api' && document.activeElement === ${head(0)}`, 'the newest call closed from the keyboard');
+  assert.equal(await page.evaluate(`${head(0)}.getAttribute('aria-expanded')`), 'false');
 
   // A second click closes it, and the panel narrows again.
   await page.evaluate(`${head(43)}.click()`);
