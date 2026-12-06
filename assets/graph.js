@@ -672,6 +672,24 @@ const Graph = (() => {
     : c.end ? `background task ${c.end.status} after ${fmtDur(c.end.e.ts_ms - c.ts)}`
     : 'background task, no end notification seen';
 
+  // ------------------------------------------------------------ session end
+  // Claude Code logs no end of a session, but /exit (or its alias /quit, logged as typed) is a
+  // user_prompt naming the built-in command. The session ended there unless a log came after it:
+  // /restart and resuming the session log their start-up events again. Spans don't count: the
+  // exit's own claude_code.interaction span can start just after its prompt.
+  // Logs are ordered as the list orders them, by (ts_ms, seq, id): logs of one millisecond keep
+  // the order Claude Code gave them (event.sequence).
+  // Returns the time of the exit, or null while the session has not exited.
+  const EXIT_COMMANDS = new Set(['exit', 'quit']);
+  const logAfter = (a, b) => a.ts_ms - b.ts_ms || (a.seq ?? 0) - (b.seq ?? 0) || a.id - b.id;
+  function exitedAt(events) {
+    let last = null;
+    for (const e of events) if (e.kind === 'log' && (last == null || logAfter(e, last) > 0)) last = e;
+    const a = last?.attrs || {};
+    return last?.name === 'user_prompt' && EXIT_COMMANDS.has(a.command_name) && (a.command_source ?? 'builtin') === 'builtin'
+      ? last.ts_ms : null;
+  }
+
   // ------------------------------------------------------------ model calls without an end
   // Where a request stands in its agent's conversation: the assistant message a "continue"
   // request builds on, or else how many messages a full request sends. Calls running in
@@ -744,7 +762,9 @@ const Graph = (() => {
   function buildGraph(s) {
     const evs = graphEvents(s.events);
     const now = Date.now();
-    const sessionActive = now - s.last < RUNNING_WINDOW;
+    // A session that exited runs nothing any more: no call is in flight, no task in the background.
+    const exited = exitedAt(s.events) != null;
+    const sessionActive = !exited && now - s.last < RUNNING_WINDOW;
 
     // request_id -> agent, request_body_id -> request_id
     const rq2agent = new Map(), rb2rq = new Map();
@@ -923,7 +943,7 @@ const Graph = (() => {
     const lastAttempt = new Map();
     for (const b of bodies) { const k = sameReq(b); if (k) lastAttempt.set(k, b); }
     for (const b of bodies) {
-      if (closed.has(b.id) || now - b.e.ts_ms >= RUNNING_WINDOW) continue;
+      if (closed.has(b.id) || exited || now - b.e.ts_ms >= RUNNING_WINDOW) continue;
       const k = sameReq(b);
       if (k && lastAttempt.get(k) !== b) continue;
       edge(b.who, modelNode(b.e.attrs.model || b.e.summary?.model, b.e.ts_ms).key, 'mout').inflight++;
@@ -958,7 +978,7 @@ const Graph = (() => {
       c.end = c.notices?.find(x => x.end) || null;
       c.bg = !c.rejected && (!!c.notices || (!!c.result && c.ok && launchedInBackground(c)));
       if (c.bg && c.end) c.ok = c.ok !== false && /^completed$/i.test(c.end.status);
-      else if (c.bg && c.ok !== false) c.bgRunning = sessionActive || (c.name === 'Monitor' && monitorLasts(c));
+      else if (c.bg && c.ok !== false) c.bgRunning = sessionActive || (!exited && c.name === 'Monitor' && monitorLasts(c));
       if (c.name === 'SendMessage') { sendCalls.push(c); continue; }
       addToolCall(c);
     }
@@ -983,10 +1003,16 @@ const Graph = (() => {
         (down.calls ||= []).push(c);
         if (c.end) down.bg++;
         if (!c.ok) { down.fails++; n.fails++; }
-      } else if (c.bgRunning || (!toolsOver.has(c.id) && now - c.ts < RUNNING_WINDOW)) {
+      } else if (c.bgRunning || (!exited && !toolsOver.has(c.id) && now - c.ts < RUNNING_WINDOW)) {
         up.inflight++; c.running = true;
         if (c.bgRunning) { up.bg++; n.bg = (n.bg || 0) + 1; }
-      }
+      } else c.noResult = noResultReason(c);
+    }
+    // Why a call with no result no longer runs, most specific first, worded as in the list.
+    function noResultReason(c) {
+      if (toolsOver.has(c.id)) return 'no result logged (its agent has already sent its next request)';
+      if (exited) return 'no result logged (the session exited)';
+      return `no result logged within ${RUNNING_WINDOW / 60e3} minutes`;
     }
 
     // ---- subagents
@@ -1950,7 +1976,8 @@ const Graph = (() => {
   function callList(list, max = 40) {
     const rows = list.slice(-max).reverse().map(c => {
       const st = c.rejected ? el('span', { class: 'bad', text: 'rejected' }) : c.running && c.bg ? el('span', { class: 'warn', text: 'running in the background' })
-        : c.result || c.end ? (c.ok ? el('span', { class: 'ok', text: '✓' }) : el('span', { class: 'bad', text: '✗ ' + failure(c) })) : el('span', { class: 'warn', text: 'running' });
+        : c.result || c.end ? (c.ok ? el('span', { class: 'ok', text: '✓' }) : el('span', { class: 'bad', text: '✗ ' + failure(c) }))
+        : c.noResult ? el('span', { class: 'muted', text: c.noResult }) : el('span', { class: 'warn', text: 'running' });
       // A background task's end: how long it ran and what its notification said.
       const bg = c.bg && !c.running ? bgNote(c) + (c.end?.summary ? ': ' + c.end.summary : '') : '';
       return el('div', { class: 'gcall' },
@@ -2187,7 +2214,7 @@ const Graph = (() => {
     const nModels = [...g.nodes.values()].filter(n => n.kind === 'model').length;
     const nTools = [...g.nodes.values()].filter(n => n.kind === 'tool').length;
     $('gTitle').textContent = s.title ? oneLine(s.title, 120) : 'Session ' + s.id.slice(0, 8);
-    $('gLive').textContent = Date.now() - s.last < 120000 ? '● active' : '';
+    $('gLive').textContent = s.exited == null && Date.now() - s.last < 120000 ? '● active' : '';
     $('gTotals').textContent = `${plural(nAgents, 'subagent')} · ${plural(nModels, 'model')} · ${plural(nTools, 'tool group')} · ${plural(s.apis, 'API call')} · ${fmtCost(s.cost) || '$0'}`;
     if (G.autoFit && g.nodes.size !== G.nodeCount) fit();
     else applyView();
@@ -2197,7 +2224,7 @@ const Graph = (() => {
   }
 
   // graphEvents, canonAgent, shellEffects, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
-  // supersededCalls, dismissedSuggestions, finishedTools and sentAt are shared with the list view.
+  // supersededCalls, dismissedSuggestions, finishedTools, sentAt and exitedAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
-  return { render, buildGraph, taskNotice, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { render, buildGraph, taskNotice, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

@@ -2,7 +2,7 @@
 // and session totals.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { load, log, span, session, reset } from './harness.mjs';
+import { load, log, span, session, reset, fakeDom } from './harness.mjs';
 
 const app = load();
 // Values from the vm context have their own prototypes: compare them as plain JSON.
@@ -99,6 +99,53 @@ test('a prompt suggestion row with no response stops waiting once the next promp
     span('claude_code.interaction', { 'prompt.id': 'p1', user_prompt: 'next' }, { ts: 3 }),
   ]);
   assert.equal(bySpan.rows.find(r => r.key === 'api:rb:rb1').superseded, true);
+});
+
+test('after /exit a request no longer waits and a tool no longer runs, until the session starts again', () => {
+  const exit = ts => log('user_prompt', { command_name: 'exit', command_source: 'builtin', prompt: '/exit' }, { ts });
+  const open = [
+    log('api_request_body', { request_body_id: 'rb1' }, { ts: 1, summary: { n_messages: 2 } }),
+    log('tool_decision', { tool_use_id: 'tu1', tool_name: 'Bash', decision: 'accept', source: 'config' }, { ts: 2 }),
+  ];
+  const view = events => {
+    const s = session(app, events), v = k => s.rows.find(r => r.key === k).view;
+    return { exited: s.exited, l1: v('api:rb:rb1').l1, l2: v('tool:tu1').l2 };
+  };
+  same(view(open), { exited: null, l1: '⏳ waiting for response…', l2: 'accept (config) · running…' });
+  same(view([...open, exit(9)]), { exited: 9, l1: '∅ no response logged (the session exited)', l2: 'accept (config) · ∅ no result logged (the session exited)' });
+  same(view([...open, exit(9), log('managed_settings_resolved', {}, { ts: 12 })]),
+    { exited: null, l1: '⏳ waiting for response…', l2: 'accept (config) · running…' });
+  // A more specific reason wins: a later call of the agent had already ended.
+  const moved = [...open, log('api_request_body', { request_body_id: 'rb2' }, { ts: 3, summary: { n_messages: 4 } }),
+    log('api_response_body', { request_body_id: 'rb2', request_id: 'rq2' }, { ts: 4 }), exit(9)];
+  assert.equal(view(moved).l1, '∅ no response logged (a later call has already ended)');
+});
+
+test('rows already shown change their text when the session exits, and back when it starts again', () => {
+  const dom = fakeDom(), dapp = load({ dom });
+  const s = session(dapp, [
+    log('api_request_body', { request_body_id: 'rb1' }, { ts: 1, summary: { n_messages: 2 } }),
+    log('tool_decision', { tool_use_id: 'tu1', tool_name: 'Bash', decision: 'accept', source: 'config' }, { ts: 2 }),
+  ]);
+  const body = dom.document.createElement('div');
+  // As a live update does: the session's new event, then the list redrawn over the rows it shows.
+  const shown = (...events) => {
+    s.events.push(...events); dapp.buildSession(s); dapp.renderRows(s, body, s.rows);
+    return body.children.slice(1).map(r => r.textContent).join('\n');
+  };
+  let text = shown();
+  assert.match(text, /⏳ waiting for response…/);
+  assert.match(text, /accept \(config\) · running…/);
+  text = shown(log('user_prompt', { command_name: 'exit', command_source: 'builtin', prompt: '/exit' }, { ts: 9 }));
+  assert.match(text, /∅ no response logged \(the session exited\)/);
+  assert.match(text, /∅ no result logged \(the session exited\)/);
+  assert.doesNotMatch(text, /waiting for response|running…/);
+  // Redrawn only for the exit, the rows don't flash as rows with new events would.
+  assert.ok(body.children.slice(1).every(r => !r.classList.contains('flash')));
+  text = shown(log('managed_settings_resolved', {}, { ts: 12 }));
+  assert.match(text, /⏳ waiting for response…/);
+  assert.match(text, /accept \(config\) · running…/);
+  assert.doesNotMatch(text, /the session exited/);
 });
 
 test('tool rows are keyed by tool_use_id and never share the parent call\'s open state', () => {

@@ -111,6 +111,20 @@ after(async () => {
 const rows = sid => `[...document.querySelectorAll('section.session')].find(s => s.querySelector('.m')?.textContent.startsWith(${JSON.stringify(sid)}))`;
 const rowInfo = sid => `[...${rows(sid)}.querySelectorAll('.row')].map(r => r.querySelector('.badge').textContent + (r.classList.contains('open') ? ':open' : ''))`;
 const click = (sid, i) => page.evaluate(`${rows(sid)}.querySelectorAll('.row')[${i}].querySelector('.r-main').click()`);
+// Clicks a graph icon with the mouse, once it has stayed on top at the same place for 300 ms (the view can still refit).
+async function clickIcon(key) {
+  const [cx, cy] = await waitFor(`(() => {
+    const node = document.querySelector('#gNodes > g[data-key=${JSON.stringify(key)}]'), r = node?.querySelector('.body').getBoundingClientRect();
+    if (!r) return false;
+    const x = r.x + r.width / 2, y = r.y + r.height / 2, t = performance.now(), last = window.__iconAt;
+    if (!node.contains(document.elementFromPoint(x, y)) || !last || last.key !== ${JSON.stringify(key)} || last.x !== x || last.y !== y) {
+      window.__iconAt = { key: ${JSON.stringify(key)}, x, y, t }; return false;
+    }
+    return t - last.t >= 300 && [x, y];
+  })()`, `the ${key} icon staying in place`);
+  const mouse = type => page.send('Input.dispatchMouseEvent', { type, x: cx, y: cy, button: type === 'mouseMoved' ? 'none' : 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1 });
+  await mouse('mouseMoved'); await mouse('mousePressed'); await mouse('mouseReleased');
+}
 
 test('a browser wait retries a transient evaluation error', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const result = await waitFor(`(() => {
@@ -256,6 +270,10 @@ test('a tool call whose result was never logged stops running once its agent sen
   assert.ok(await page.evaluate(running), 'the classifier call must not end the tool call');
   await post(ask('q2', now - 1000));
   await waitFor(`!${running}`, 'no tool call running');
+  // The Terminal icon's panel says why the call no longer runs.
+  await clickIcon('tool:terminal');
+  await waitFor(`!document.getElementById('gPanel').hidden && document.getElementById('gPanel').textContent.includes('no result logged (its agent has already sent its next request)')`, 'the panel line');
+  assert.equal(await page.evaluate(`[...document.querySelectorAll('#gPanel .gcall .warn')].some(s => s.textContent === 'running')`), false, 'no call listed as running');
 
   // The list shows the tool call as over, not running.
   await page.evaluate(`location.hash = '#/'`);
@@ -289,16 +307,63 @@ test('a Monitor shows as running in the background until its task notification a
   assert.equal(await page.evaluate(`${label}.includes('1 prompt')`), true, 'the notification is no prompt of yours');
 
   // The icon's panel says how long the task ran and what its notification said.
-  // Clicked only once the icon has stayed on top at the same place for 300 ms (the view can still refit).
-  const [cx, cy] = await waitFor(`(() => {
-    const node = ${term}, r = node.querySelector('.body').getBoundingClientRect();
-    const x = r.x + r.width / 2, y = r.y + r.height / 2, t = performance.now(), last = window.__termAt;
-    if (!node.contains(document.elementFromPoint(x, y)) || !last || last.x !== x || last.y !== y) { window.__termAt = { x, y, t }; return false; }
-    return t - last.t >= 300 && [x, y];
-  })()`, 'a Terminal icon that stays in place');
-  const mouse = type => page.send('Input.dispatchMouseEvent', { type, x: cx, y: cy, button: type === 'mouseMoved' ? 'none' : 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1 });
-  await mouse('mouseMoved'); await mouse('mousePressed'); await mouse('mouseReleased');
+  await clickIcon('tool:terminal');
   await waitFor(`!document.getElementById('gPanel').hidden && document.getElementById('gPanel').textContent.includes('background task completed after 7.0s: Monitor "Wait for CI" stream ended')`, 'the panel line');
+  assert.deepEqual(page.errors, []);
+});
+
+test('after /exit the session is no longer active and nothing it started still runs', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now(), sid = 'sess-exit';
+  // A background command whose end notification never came, and a tool call whose result never came.
+  await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'run the tests in the background' }),
+    rec(sid, 'tool_decision', now - 8000, { tool_use_id: 'b1', tool_name: 'Bash', decision: 'accept', source: 'config' }),
+    rec(sid, 'tool_result', now - 7994, { tool_use_id: 'b1', tool_name: 'Bash', success: 'true', duration_ms: 6,
+      tool_input: '{"command":"docker run tests","run_in_background":true}' }),
+    rec(sid, 'tool_decision', now - 7000, { tool_use_id: 'r1', tool_name: 'Read', decision: 'accept', source: 'config', tool_input: '{"file_path":"/a.txt"}' }));
+  await post(rec('sess-still-on', 'user_prompt', now - 5000, { prompt: 'a session that goes on' }));
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
+  const label = `[...document.querySelectorAll('#graphView .elbl')].map(l => l.querySelector('.l1')?.textContent || '')`;
+  const live = `document.getElementById('gLive').textContent`;
+  await waitFor(`!document.getElementById('graphView').hidden && ${label}.includes('⏳ 1 in background') && ${label}.includes('⏳ 1 running')`, 'the running calls');
+  assert.equal(await page.evaluate(live), '● active');
+
+  // /exit, live: the session ends there, so neither call still runs.
+  await post(rec(sid, 'user_prompt', now - 1000, { prompt: '/exit', command_name: 'exit', command_source: 'builtin' }));
+  await waitFor(`!${label}.some(t => t.includes('⏳')) && ${live} === ''`, 'nothing running after /exit');
+  assert.equal(await page.evaluate(`!!document.querySelector('#gNodes circle.spin')`), false, 'no busy icon');
+
+  // The list: no active mark on the session, and the tool row says why it has no result.
+  await page.evaluate(`location.hash = '#/'`);
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  await waitFor(`[...${rows(sid)}.querySelectorAll('.row')].some(r => r.textContent.includes('∅ no result logged (the session exited)'))`, 'the tool row');
+  assert.equal(await page.evaluate(`!!${rows(sid)}.querySelector('.s-title .live')`), false, 'the session is not marked active');
+  assert.equal(await page.evaluate(`!!${rows('sess-still-on')}.querySelector('.s-title .live')`), true, 'another recent session still is');
+
+  // Restarted: its start-up events bring it back to life.
+  await post(rec(sid, 'managed_settings_resolved', Date.now(), {}));
+  await waitFor(`!!${rows(sid)}.querySelector('.s-title .live')`, 'active again');
+  assert.deepEqual(page.errors, []);
+});
+
+test('rows already shown in the list stop waiting when /exit arrives, and wait again on a restart', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now(), sid = 'sess-exit-open';
+  await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'read a file' }),
+    rec(sid, 'tool_decision', now - 8000, { tool_use_id: 'r1', tool_name: 'Read', decision: 'accept', source: 'config', tool_input: '{"file_path":"/a.txt"}' }));
+  await page.evaluate(`location.hash = '#/'`);
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  const toolRow = `[...${rows(sid)}.querySelectorAll('.row')].find(r => r.textContent.includes('/a.txt'))`;
+  await waitFor(`${toolRow}?.textContent.includes('running…')`, 'the running tool row');
+
+  // /exit arrives while the row is on screen: it is redrawn without a reload.
+  await post(rec(sid, 'user_prompt', now - 1000, { prompt: '/exit', command_name: 'exit', command_source: 'builtin' }));
+  await waitFor(`${toolRow}?.textContent.includes('∅ no result logged (the session exited)') && !${toolRow}.textContent.includes('running…')`, 'the row after /exit');
+
+  // Restarted: the same row runs again.
+  await post(rec(sid, 'managed_settings_resolved', Date.now(), {}));
+  await waitFor(`${toolRow}?.textContent.includes('running…') && !${toolRow}.textContent.includes('the session exited')`, 'the row after a restart');
   assert.deepEqual(page.errors, []);
 });
 

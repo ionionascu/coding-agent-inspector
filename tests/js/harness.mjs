@@ -29,6 +29,8 @@ const orStub = o => new Proxy(o, { get: (t, k, self) => (k in t || typeof k === 
 class FakeNode {
   constructor() { this.parentNode = null; this.detached = 0; }
   get nextSibling() { const s = this.parentNode?.children; return s ? s[s.indexOf(this) + 1] ?? null : null; }
+  get nextElementSibling() { let n = this.nextSibling; while (n && !(n instanceof FakeElement)) n = n.nextSibling; return n; }
+  replaceWith(node) { const p = this.parentNode; if (p) { p.insertBefore(node, this); this.remove(); } }
   remove() { if (!this.parentNode) return; const s = this.parentNode.children; s.splice(s.indexOf(this), 1); this.parentNode = null; this.detached++; }
 }
 class FakeText extends FakeNode {
@@ -114,7 +116,7 @@ export function load({ now, fetch, hash = '', dom } = {}) {
   vm.runInContext(asset('graph.js'), ctx, { filename: assetPath('graph.js') });
   vm.runInContext(inline[0], ctx, { filename: assetPath('index.html') });
   // Top-level const/let/function declarations of both scripts.
-  return vm.runInContext(`({ S, PAGE_SIZE, parseRoute, addEvents, buildSession, listPage, showMore, rowView, rowVisible, refusalInfo, toolParamsPreview, eventSummary,
+  return vm.runInContext(`({ S, PAGE_SIZE, parseRoute, addEvents, buildSession, listPage, showMore, renderRows, rowView, rowVisible, refusalInfo, toolParamsPreview, eventSummary,
     fmtTok, fmtCost, fmtDur, oneLine, tryJson, stripReminders, baseModel, Graph })`, ctx);
 }
 

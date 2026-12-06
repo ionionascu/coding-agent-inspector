@@ -297,6 +297,67 @@ test('a background task with no end seen stops running with its session, or for 
   assert.equal(bg(graph(monitor('m1', OLD))), 0);
 });
 
+// ------------------------------------------------------------------ session end
+// /exit as Claude Code logs it: a user_prompt naming the built-in command.
+const exitCmd = (ts, name = 'exit', attrs = {}) =>
+  log('user_prompt', { 'prompt.id': 'p-' + name + ts, command_name: name, command_source: 'builtin', prompt: '/' + name, ...attrs }, { ts });
+
+test('exitedAt: the session ended at its last /exit or /quit, unless a log came after it', () => {
+  const work = [log('user_prompt', { 'prompt.id': 'p1', prompt: 'hi' }, { ts: 10 }), log('api_request', { request_id: 'r1' }, { ts: 20 })];
+  assert.equal(Graph.exitedAt(work), null);
+  assert.equal(Graph.exitedAt([]), null);
+  assert.equal(Graph.exitedAt([...work, exitCmd(30)]), 30);
+  assert.equal(Graph.exitedAt([...work, exitCmd(30, 'quit')]), 30);   // an alias is logged as typed
+  // Events arrive in any order: the latest log decides.
+  assert.equal(Graph.exitedAt([exitCmd(30), ...work]), 30);
+  // Without command_source (an older Claude Code), the command name is enough.
+  assert.equal(Graph.exitedAt([...work, exitCmd(30, 'exit', { command_source: undefined })]), 30);
+  // /restart or a resumed session logs its start-up events after the exit: running again.
+  assert.equal(Graph.exitedAt([...work, exitCmd(30), log('managed_settings_resolved', {}, { ts: 40 })]), null);
+  // ... until it exits again.
+  assert.equal(Graph.exitedAt([...work, exitCmd(30), log('managed_settings_resolved', {}, { ts: 40 }), exitCmd(50)]), 50);
+  // The exit's own interaction span may start after its prompt: spans don't bring the session back.
+  assert.equal(Graph.exitedAt([...work, exitCmd(30), span('claude_code.interaction', { user_prompt: '/exit' }, { ts: 31 })]), 30);
+  // Other commands, a custom or MCP command named exit, and plain prompts are no exit.
+  for (const p of [exitCmd(30, 'clear'), exitCmd(30, 'restart'), exitCmd(30, 'exit', { command_source: 'custom' }),
+    exitCmd(30, 'exit', { command_source: 'mcp' }), log('user_prompt', { prompt: '/exit' }, { ts: 30 })]) {
+    assert.equal(Graph.exitedAt([...work, p]), null, JSON.stringify(p.attrs));
+  }
+  // An exit known only from a span is not read.
+  assert.equal(Graph.exitedAt([...work, { ...exitCmd(30), kind: 'span' }]), null);
+  // Logs of one millisecond keep the order Claude Code logged them in (event.sequence), in any arrival order.
+  const restart = (ts, seq) => log('managed_settings_resolved', {}, { ts, seq });
+  assert.equal(Graph.exitedAt([...work, { ...exitCmd(30), seq: 1 }, restart(30, 2)]), null);
+  assert.equal(Graph.exitedAt([...work, restart(30, 2), { ...exitCmd(30), seq: 1 }]), null);
+  assert.equal(Graph.exitedAt([...work, restart(30, 1), { ...exitCmd(30), seq: 2 }]), 30);
+  // Without a sequence, the order they were stored in (their id).
+  const first = exitCmd(30), then = restart(30);
+  assert.equal(Graph.exitedAt([...work, then, first]), null);
+  assert.equal(Graph.exitedAt([...work, restart(30), exitCmd(30)]), 30);
+});
+
+test('after /exit nothing runs: no call in flight, no background task, no running subagent', () => {
+  const events = [
+    log('user_prompt', { 'prompt.id': 'p1', prompt: 'go' }, { ts: T(0) }),
+    ...launch('b1', 'Bash', T(1), { command: 'docker run x', run_in_background: true }),
+    ...monitor('m1', T(2), { timeout_ms: 3600e3 }),
+    log('tool_decision', { tool_use_id: 'r1', tool_name: 'Read', decision: 'accept' }, { ts: T(3) }),
+    log('api_request', { agent_id: X, request_id: 'x1' }, { ts: T(4) }),
+    log('api_request_body', { request_body_id: 'rb9', model: 'm' }, { ts: T(5), summary: { model: 'm', fingerprint: 'f9' } }),
+  ];
+  const state = g => ({
+    terminal: g.edges.get('main>tool:terminal').inflight, bg: g.edges.get('main>tool:terminal').bg,
+    read: g.edges.get('main>tool:read').inflight, model: g.edges.get('main>model:m').inflight, sub: g.nodes.get(`agent:${X}`).status,
+  });
+  // The model icon is drawn by an ended call; rb9 is the one still in flight.
+  const ended = log('api_request', { request_id: 'r0', model: 'm' }, { ts: T(0) });
+  same(state(graph([ended, ...events])), { terminal: 2, bg: 2, read: 1, model: 1, sub: 'running' });
+  same(state(graph([ended, ...events, exitCmd(T(6))])), { terminal: 0, bg: 0, read: 0, model: 0, sub: 'stopped' });
+  // Restarted (a log after the exit): running again.
+  same(state(graph([ended, ...events, exitCmd(T(6)), log('managed_settings_resolved', {}, { ts: T(7) })])),
+    { terminal: 2, bg: 2, read: 1, model: 1, sub: 'running' });
+});
+
 test('an Agent call keeps its task notification as a prompt: its subagent tells how it ends', () => {
   const g = graph([log('tool_result', { tool_use_id: 'ag1', tool_name: 'Agent', success: 'true',
     tool_input: '{"description":"count","prompt":"count files","run_in_background":true}' }, { ts: T(1) }),
@@ -447,6 +508,35 @@ test('the tool panel tells a background task running from one that ended, and wh
   assert.match(rows[0], /Bash ✓ls$/);
   assert.match(rows[1], /Bash ✗ failedmakebackground task failed after 1m02s: Background command "make" failed \(exit code 2\)$/);
   assert.match(rows[2], /Monitor running in the backgroundgh pr checks 3$/);
+});
+
+test('the tool panel says why a call with no result no longer runs, instead of "running"', () => {
+  const panel = now => {
+    const dapp = load({ now, dom: fakeDom() });
+    return events => {
+      const n = dapp.Graph.buildGraph(session(dapp, events)).nodes.get('tool:read');
+      return dapp.Graph.callList(n.list).filter(x => x.classList.contains('gcall')).map(x => x.children[0].children[4].textContent);
+    };
+  };
+  const status = panel(NOW);
+  const read = log('tool_decision', { tool_use_id: 'r1', request_id: 'rq1', tool_name: 'Read', decision: 'accept', tool_input: '{"file_path":"/a.txt"}' }, { ts: T(1) });
+  const evs = [log('api_request', { request_id: 'rq1', model: 'm', query_source: 'repl_main_thread', duration_ms: 1000 }, { ts: T(1.5) }), read];
+  same(status(evs), ['running']);
+  // The session exited.
+  same(status([...evs, exitCmd(T(2))]), ['no result logged (the session exited)']);
+  // Restarted (a log after the exit): it runs again.
+  same(status([...evs, exitCmd(T(2)), log('managed_settings_resolved', {}, { ts: T(3) })]), ['running']);
+  // Its agent sent its next request, so every result it waited for had come: worded as in the list,
+  // and more telling than the exit that followed.
+  const next = log('api_request_body', { request_body_id: 'rb2', query_source: 'repl_main_thread' }, { ts: T(5) });
+  same(status([...evs, next]), ['no result logged (its agent has already sent its next request)']);
+  same(status([...evs, next, exitCmd(T(6))]), ['no result logged (its agent has already sent its next request)']);
+  // Nothing more about it within the running window.
+  same(panel(T(1) + 10 * 60e3)(evs), ['no result logged within 10 minutes']);
+  same(panel(T(1) + 10 * 60e3 - 1)(evs), ['running']);
+  // A call that has its result says so, exit or not.
+  const done = [...evs, log('tool_result', { tool_use_id: 'r1', tool_name: 'Read', success: 'true' }, { ts: T(2) })];
+  same(status([...done, exitCmd(T(3))]), ['✓']);
 });
 
 test('finishedTools ends a call only by a later send of the same agent and query source', () => {
