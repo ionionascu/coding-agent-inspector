@@ -329,6 +329,114 @@ test('a background flag cut off in the browser is read from the full stored even
   assert.equal(fetched.length, 1);
 });
 
+// A page whose full events are the given ones (by id), counting what it fetched.
+const fullPage = (full, now = NOW) => {
+  const fetched = [];
+  const app = load({ now, fetch: url => {
+    fetched.push(url);
+    const ev = full[url.split('/').pop()];
+    return Promise.resolve(ev ? { ok: true, json: () => Promise.resolve(ev) } : { ok: false, statusText: 'Not Found' });
+  } });
+  return { app, fetched };
+};
+// A tool_result whose input reached the browser cut off after `keep` characters.
+const cutResult = (tu, name, input, keep, ts, id) => {
+  const r = log('tool_result', { tool_use_id: tu, tool_name: name, success: 'true', tool_input: input.slice(0, keep) + '…' }, { ts, id });
+  r.truncated = true;
+  return r;
+};
+
+test('only a terminal tool has its cut-off input fetched to see whether it runs in the background', async () => {
+  const big = JSON.stringify({ file_path: '/a.txt', content: 'x'.repeat(800) });
+  for (const name of ['Write', 'Edit', 'Read', 'mcp_tool']) {
+    const { app, fetched } = fullPage({ 5: { id: 5, attrs: { tool_input: big } } });
+    const g = app.Graph.buildGraph(session(app, [cutResult('w1', name, big, 600, T(1), 5)]));
+    await tick();
+    assert.equal([...g.edges.values()].find(e => e.from === 'main' && e.cls === 'tout').bg, 0, name);
+    same(fetched, [], name);
+  }
+});
+
+test('a run_in_background value cut off in the browser is read from the full event, not taken as false', async () => {
+  const input = JSON.stringify({ command: 'Start-Sleep 60', run_in_background: 'true' });
+  const { app, fetched } = fullPage({ 6: { id: 6, attrs: { tool_input: input } } });
+  const s = session(app, [cutResult('p1', 'PowerShell', input, input.indexOf('true"') + 2, T(1), 6)]);
+  assert.match(s.events[0].attrs.tool_input, /"run_in_background":"tr…$/);
+  app.Graph.buildGraph(s);
+  same(fetched, ['/api/events/6']);
+  await tick();
+  assert.equal(app.Graph.buildGraph(s).edges.get('main>tool:terminal').bg, 1);
+  // A boolean cut off the same way is read in full too.
+  const b = JSON.stringify({ command: 'sleep 60', run_in_background: true });
+  const p2 = fullPage({ 7: { id: 7, attrs: { tool_input: b } } });
+  const s2 = session(p2.app, [cutResult('b1', 'Bash', b, b.indexOf('true') + 2, T(1), 7)]);
+  p2.app.Graph.buildGraph(s2);
+  await tick();
+  assert.equal(p2.app.Graph.buildGraph(s2).edges.get('main>tool:terminal').bg, 1);
+  // A complete value in a cut-off input needs no fetch (the command, first, is not cut either).
+  const c = JSON.stringify({ command: 'ls', run_in_background: 'true', description: 'x'.repeat(50) });
+  const p3 = fullPage({});
+  assert.equal(p3.app.Graph.buildGraph(session(p3.app, [cutResult('b1', 'Bash', c, 60, T(1), 8)])).edges.get('main>tool:terminal').bg, 1);
+  same(p3.fetched, []);
+  // A fetch that failed leaves it a plain call.
+  const p4 = load({ now: NOW, fetch: () => Promise.resolve({ ok: false, statusText: 'gone' }) });
+  const s4 = session(p4, [cutResult('p1', 'PowerShell', input, input.indexOf('true"') + 2, T(1), 9)]);
+  p4.Graph.buildGraph(s4);
+  await tick();
+  assert.equal(p4.Graph.buildGraph(s4).edges.get('main>tool:terminal').bg, 0);
+});
+
+test('a task notification settles a call whose launch result was never logged', () => {
+  const decided = (tu, name) => log('tool_decision', { tool_use_id: tu, tool_name: name, decision: 'accept' }, { ts: T(1) });
+  // It ended: one result, failed or not by its status, and nothing left running.
+  for (const [st, fails] of [['completed', 0], ['failed', 1], ['killed', 1]]) {
+    const g = graph([decided('m1', 'Monitor'), notify('m1', T(40), st)]);
+    same([g.edges.get('main>tool:terminal').inflight, g.edges.get('main>tool:terminal').bg], [0, 0], st);
+    const down = g.edges.get('tool:terminal>main');
+    same([down.n, down.bg, down.fails], [1, 1, fails], st);
+    assert.match(down.title, new RegExp(`Monitor${fails ? ` ✗ ${st}` : ''} \\(background task ${st} after 39\\.0s\\)`), st);
+    assert.equal(g.edges.get('user>main'), undefined, st);
+  }
+  // Only notified while it streams: it runs in the background.
+  const g = graph([decided('m1', 'Monitor'), notify('m1', T(40), 'running')]);
+  same([g.edges.get('main>tool:terminal').inflight, g.edges.get('main>tool:terminal').bg], [1, 1]);
+  assert.equal(g.edges.has('tool:terminal>main'), false);
+});
+
+test("a Monitor's timeout cut off in the browser is read from the full event", async () => {
+  const OLD = NOW - 30 * 60e3;   // the session is quiet: only the timeout can keep it running
+  for (const [input, keep] of [
+    [JSON.stringify({ description: 'watch', command: 'y'.repeat(700), timeout_ms: 3600000 }), 600],   // cut before the field
+    [JSON.stringify({ description: 'watch', timeout_ms: 3600000, command: 'y'.repeat(50) }), 40],     // cut inside the number
+  ]) {
+    const { app, fetched } = fullPage({ 3: { id: 3, attrs: { tool_input: input } } });
+    const s = session(app, [cutResult('m1', 'Monitor', input, keep, OLD, 3)]);
+    app.Graph.buildGraph(s);
+    same(fetched, ['/api/events/3']);
+    await tick();
+    assert.equal(app.Graph.buildGraph(s).edges.get('main>tool:terminal').bg, 1);
+    assert.equal(fetched.length, 1, 'fetched once');
+  }
+  // While its session is active nothing needs fetching (its command, first, is not cut).
+  const input = JSON.stringify({ command: 'gh pr checks 3', description: 'y'.repeat(700), timeout_ms: 3600000 });
+  const { app, fetched } = fullPage({});
+  assert.equal(app.Graph.buildGraph(session(app, [cutResult('m1', 'Monitor', input, 600, T(1), 3)])).edges.get('main>tool:terminal').bg, 1);
+  same(fetched, []);
+});
+
+test('an open tool panel is redrawn when a background task stops running without a notification', () => {
+  const evs = [...launch('b1', 'Bash', NOW - 9 * 60e3, { command: 'sleep 9999', run_in_background: true })];
+  const key = now => {
+    const a = load({ now });
+    const s = session(a, evs);
+    const n = a.Graph.buildGraph(s).nodes.get('tool:terminal');
+    return a.Graph.panelKey('tool:terminal', n, s);
+  };
+  // Same events, but the session has since gone quiet: the call no longer runs.
+  assert.notEqual(key(NOW), key(NOW + 60 * 60e3));
+  assert.equal(key(NOW), key(NOW + 1));
+});
+
 test('the tool panel tells a background task running from one that ended, and what its notification said', () => {
   const dapp = load({ now: NOW, dom: fakeDom() });
   const evs = [...monitor('m1', T(1)), ...launch('b1', 'Bash', T(2), { command: 'make', run_in_background: true }), notify('b1', T(64), 'failed', 'Background command "make" failed (exit code 2)'),

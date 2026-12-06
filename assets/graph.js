@@ -577,7 +577,7 @@ const Graph = (() => {
   function callLines(list, max = 12) {
     if (!list.length) return '';
     const lines = list.slice(-max).reverse().map(c => {
-      const st = c.rejected ? ' ✗ rejected' : c.running ? ' ⏳' : c.result ? (c.ok ? '' : ' ✗ ' + failure(c)) : ' · no result seen';
+      const st = c.rejected ? ' ✗ rejected' : c.running ? ' ⏳' : c.result || c.end ? (c.ok ? '' : ' ✗ ' + failure(c)) : ' · no result seen';
       const args = oneLine(toolParamsPreview(c.a), 70), bg = bgNote(c);
       return `${fmtTime(c.ts)} ${c.label}${st}${bg ? ` (${bg})` : ''}${args ? ': ' + args : ''}`;
     });
@@ -649,19 +649,24 @@ const Graph = (() => {
     return { toolUseId: tag('tool-use-id'), taskId: tag('task-id'), status, summary: tag('summary', true),
       end: !!status && !/^(running|pending|queued|started|in[_ ]progress)$/i.test(status) };
   }
-  // Whether a call's input asks to run it in the background. The input sits on its tool_result;
-  // when the browser got it cut off before the flag, the full event is read (fetched once).
+  // One field of a call's input, which sits on its tool_result. When the browser got the input cut
+  // off before the field's value ended, the full event is read (fetched once): undefined until it
+  // arrives, null if the fetch failed or the field is absent.
+  function inputField(c, key) {
+    const ti = c.result?.attrs?.tool_input;
+    if (ti == null || typeof ti === 'object' || !c.result.truncated || !String(ti).endsWith('…')) return field(ti, key);
+    const whole = new RegExp(`"${key}"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*"|-?[\\d.]+|true|false|null)\\s*[,}]`);
+    if (whole.test(ti)) return field(ti, key);
+    const fa = fullAttrs(c.result);
+    return fa === null ? undefined : fa ? field(fa.tool_input, key) : null;
+  }
+  // Whether a call's input asks to run it in the background. Only a terminal tool can.
   function launchedInBackground(c) {
     if (c.name === 'Monitor') return true;
-    const ti = c.result?.attrs?.tool_input;
-    const v = field(ti, 'run_in_background');
-    if (v != null) return truthy(v);
-    if (!c.result?.truncated || !String(ti ?? '').endsWith('…')) return false;
-    const fa = fullAttrs(c.result);
-    return !!fa && truthy(field(fa.tool_input, 'run_in_background'));
+    return GROUP_OF.get(c.name)?.key === 'tool:terminal' && truthy(inputField(c, 'run_in_background'));
   }
   // Why a call that did not go well failed: its error, or the end status of its background task.
-  const failure = c => (c.end && truthy(c.result?.attrs?.success) ? c.end.status : c.a.error_type) || 'failed';
+  const failure = c => (c.end && (!c.result || truthy(c.result.attrs.success)) ? c.end.status : c.a.error_type) || 'failed';
   // A background task's own state, after the call's: how long it ran, or that it still runs.
   const bgNote = c => !c.bg ? '' : c.running ? 'running in the background'
     : c.end ? `background task ${c.end.status} after ${fmtDur(c.end.e.ts_ms - c.ts)}`
@@ -948,13 +953,19 @@ const Graph = (() => {
       c.label = c.params.mcp_tool_name || c.name;
       if (AGENT_TOOLS.has(c.name)) { agentCalls.push(c); continue; }
       // A background task runs from its call until a notification ends it, while its session is
-      // active or, for a Monitor, until its own timeout has passed.
+      // active or, for a Monitor, until its own timeout has passed. A notification also settles a
+      // call whose launch result was never logged.
       c.end = c.notices?.find(x => x.end) || null;
-      c.bg = !c.rejected && !!c.result && (!!c.notices || (c.ok && launchedInBackground(c)));
-      if (c.bg && c.end) c.ok = c.ok && /^completed$/i.test(c.end.status);
-      else if (c.bg && c.ok) c.bgRunning = sessionActive || now < c.ts + (num(field(c.a.tool_input, 'timeout_ms')) || 0);
+      c.bg = !c.rejected && (!!c.notices || (!!c.result && c.ok && launchedInBackground(c)));
+      if (c.bg && c.end) c.ok = c.ok !== false && /^completed$/i.test(c.end.status);
+      else if (c.bg && c.ok !== false) c.bgRunning = sessionActive || (c.name === 'Monitor' && monitorLasts(c));
       if (c.name === 'SendMessage') { sendCalls.push(c); continue; }
       addToolCall(c);
+    }
+    // Whether a Monitor's own timeout has not passed yet (or is still being read).
+    function monitorLasts(c) {
+      const t = inputField(c, 'timeout_ms');
+      return t === undefined || now < c.ts + (num(t) || 0);
     }
     // All calls between one agent and one tool icon share an arrow pair; the edges list their calls.
     function addToolCall(c) {
@@ -966,7 +977,7 @@ const Graph = (() => {
       up.n++; up.bytes += num(c.a.tool_input_size_bytes) || 0;
       (up.calls ||= []).push(c);
       if (c.rejected) up.rejects++;
-      else if (c.result && !c.bgRunning) {
+      else if ((c.result || c.end) && !c.bgRunning) {
         const down = edge(grp.key, c.who, 'tin');
         down.n++; down.bytes += num(c.a.tool_result_size_bytes) || 0;
         (down.calls ||= []).push(c);
@@ -1939,7 +1950,7 @@ const Graph = (() => {
   function callList(list, max = 40) {
     const rows = list.slice(-max).reverse().map(c => {
       const st = c.rejected ? el('span', { class: 'bad', text: 'rejected' }) : c.running && c.bg ? el('span', { class: 'warn', text: 'running in the background' })
-        : c.result ? (c.ok ? el('span', { class: 'ok', text: '✓' }) : el('span', { class: 'bad', text: '✗ ' + failure(c) })) : el('span', { class: 'warn', text: 'running' });
+        : c.result || c.end ? (c.ok ? el('span', { class: 'ok', text: '✓' }) : el('span', { class: 'bad', text: '✗ ' + failure(c) })) : el('span', { class: 'warn', text: 'running' });
       // A background task's end: how long it ran and what its notification said.
       const bg = c.bg && !c.running ? bgNote(c) + (c.end?.summary ? ': ' + c.end.summary : '') : '';
       return el('div', { class: 'gcall' },
@@ -2046,11 +2057,15 @@ const Graph = (() => {
     return [el('h4', { text: (list.length > max ? `Latest ${max} of ${list.length}` : `${list.length}`) + ' via terminal commands (read from the command text)' }), ...rows];
   }
 
+  // What the open panel shows depends on: the icon, its session's events, the full events read so
+  // far, and how many of its calls still run (a call stops running as time passes, with no event).
+  const panelKey = (sel, n, s) => [sel, s?.events.length || 0, fullVer, (n.list || []).filter(c => c.running).length].join('|');
+
   function renderPanel() {
     const panel = $('gPanel');
     const g = G.model, n = G.sel && g?.nodes.get(G.sel);
     if (!n) { panel.hidden = true; return; }
-    const sig = G.sel + '|' + (G.session?.events.length || 0) + '|' + fullVer;
+    const sig = panelKey(G.sel, n, G.session);
     if (sig === G.panelSig && !panel.hidden) return;
     G.panelSig = sig;
     const scroll = panel.scrollTop;
@@ -2181,8 +2196,8 @@ const Graph = (() => {
     renderPanel();
   }
 
-  // graphEvents, canonAgent, shellEffects, taskNotice, callList, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
+  // graphEvents, canonAgent, shellEffects, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
   // supersededCalls, dismissedSuggestions, finishedTools and sentAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
-  return { render, buildGraph, taskNotice, callList, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { render, buildGraph, taskNotice, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, finishedTools, sentAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();
