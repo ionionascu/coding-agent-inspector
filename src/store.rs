@@ -9,16 +9,19 @@
 //! - Exporters resend a batch when its acknowledgement is lost or refused, so the same event can
 //!   arrive more than once. The writer skips events already on disk (it handles batches one at a
 //!   time, so a retry is checked after the first attempt has finished or failed), and `add`
-//!   skips events already shown. Events without an identity (see `dedupe_key`) are never skipped.
+//!   skips events already shown. A log's identity is its `event.sequence` (Claude Code) or, without
+//!   one, its exporter timestamp and content (Codex). Events without an identity (see
+//!   `dedupe_key`) are never skipped.
 //!   `open` also drops duplicates, for files written by older versions.
 //! - `shutdown` stops accepting batches, finishes every queued write and joins the writer thread.
 
-use crate::model::Event;
+use crate::model::{Event, fnv64, is_codex};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
 use tokio::sync::{broadcast, oneshot};
@@ -33,7 +36,15 @@ pub struct Store {
     events: RwLock<Vec<Arc<Event>>>,
     /// Dedupe keys of the events in `events`. Locked only while `events` is write-locked.
     shown: Mutex<HashSet<String>>,
+    /// The writer, and the next `ingest_seq`: numbers are handed out while it is locked, so they
+    /// follow the order batches are written in.
     writer: Mutex<Option<mpsc::Sender<WriteJob>>>,
+    next_ingest: AtomicU64,
+    /// Held by `add` from numbering a batch to publishing it, so batches are written, added to
+    /// `events` and pushed to the browser in the order of their `ingest_seq`. The writer works
+    /// through one batch at a time anyway; this keeps a request whose write finished first from
+    /// publishing ahead of an earlier one.
+    in_order: tokio::sync::Mutex<()>,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     /// Pre-serialized websocket messages for newly added events.
     pub tx: broadcast::Sender<Arc<String>>,
@@ -62,8 +73,21 @@ fn dedupe_key(e: &Event) -> Option<String> {
         let tid = span.get("trace_id").and_then(|t| t.as_str()).unwrap_or("");
         return Some(format!("s|{tid}|{sid}"));
     }
-    let seq = e.seq?;
-    Some(format!("l|{}|{}|{}|{seq}", e.session_id, e.name, e.ts_ms))
+    if let Some(seq) = e.seq {
+        return Some(format!("l|{}|{}|{}|{seq}", e.session_id, e.name, e.ts_ms));
+    }
+    // Codex logs no event.sequence. A retry resends the same record: same nanosecond timestamp,
+    // same attributes and body. Two different Codex records never share all of them (each names
+    // its conversation in its attributes). The session is left out: a message receive is filed by
+    // its send (codex::Messages), so a copy resent after its send arrived gets another session
+    // than the first, but it is the same record. Other exporters' logs without a sequence are not
+    // deduplicated: theirs may differ only in their resource.
+    if !is_codex(&e.name, &e.resource) {
+        return None;
+    }
+    let ns = e.time_ns?;
+    let content = serde_json::to_string(&(&e.attrs, &e.body)).ok()?;
+    Some(format!("n|{}|{ns}|{}", e.name, fnv64(content.as_bytes())))
 }
 
 impl Store {
@@ -74,6 +98,7 @@ impl Store {
         let mut bad = 0usize;
         let mut dupes = 0usize;
         let mut seen = HashSet::new();
+        let mut last_ingest = 0u64;
         for entry in fs::read_dir(&events_dir)? {
             let path = entry?.path();
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -89,6 +114,7 @@ impl Store {
                 }
                 match serde_json::from_slice::<Event>(&line) {
                     Ok(e) => {
+                        last_ingest = last_ingest.max(e.ingest_seq);
                         if let Some(k) = dedupe_key(&e)
                             && !seen.insert(k)
                         {
@@ -133,6 +159,8 @@ impl Store {
             events: RwLock::new(events),
             shown: Mutex::new(seen),
             writer: Mutex::new(Some(wtx)),
+            next_ingest: AtomicU64::new(last_ingest + 1),
+            in_order: tokio::sync::Mutex::new(()),
             writer_thread: Mutex::new(Some(handle)),
             tx,
         }))
@@ -153,19 +181,27 @@ impl Store {
     /// Persist a batch, then make it visible. Returns an error if any part of the batch could
     /// not be written; in that case nothing from the batch is shown. Events already received
     /// are skipped (see the module docs).
-    pub async fn add(&self, new: Vec<Event>) -> Result<(), String> {
+    pub async fn add(&self, mut new: Vec<Event>) -> Result<(), String> {
         if new.is_empty() {
             return Ok(());
         }
-        let mut lines = Vec::with_capacity(new.len());
-        for e in &new {
-            let line = serde_json::to_string(e).map_err(|err| format!("serialize event: {err}"))?;
-            lines.push((e.session_id.clone(), dedupe_key(e), line));
-        }
+        let _in_order = self.in_order.lock().await;
         let (done_tx, done_rx) = oneshot::channel();
         {
             let writer = self.writer.lock().unwrap();
             let w = writer.as_ref().ok_or("shutting down")?;
+            // Numbered in the order batches reach the writer. A copy the writer then skips (an
+            // exporter retry) uses up a number; the order of the others is what matters.
+            let first = self
+                .next_ingest
+                .fetch_add(new.len() as u64, Ordering::Relaxed);
+            let mut lines = Vec::with_capacity(new.len());
+            for (i, e) in new.iter_mut().enumerate() {
+                e.ingest_seq = first + i as u64;
+                let line =
+                    serde_json::to_string(e).map_err(|err| format!("serialize event: {err}"))?;
+                lines.push((e.session_id.clone(), dedupe_key(e), line));
+            }
             w.send(WriteJob {
                 lines,
                 done: done_tx,
@@ -218,6 +254,11 @@ impl Store {
         if let Some(h) = self.writer_thread.lock().unwrap().take() {
             let _ = h.join();
         }
+    }
+
+    /// Read every event, in order.
+    pub fn with_events<R>(&self, f: impl FnOnce(&[Arc<Event>]) -> R) -> R {
+        f(&self.events.read().unwrap())
     }
 
     pub fn get(&self, id: u64) -> Option<Arc<Event>> {
@@ -340,8 +381,10 @@ mod tests {
             ts_ms: ts,
             end_ts_ms: None,
             seq,
+            time_ns: None,
             session_id: session.into(),
             received_ms: ts,
+            ingest_seq: 0,
             attrs: Map::new(),
             resource: Map::new(),
             body: None,
@@ -403,6 +446,56 @@ mod tests {
             Some("l|s|n|5|2")
         );
         assert_eq!(dedupe_key(&log("s", "n", 5, None)), None);
+        // Another exporter's log without event.sequence is not deduplicated by its content: two
+        // such records may differ only in a session.id of their resource.
+        let mut other_agent = log("s", "user_prompt", 5, None);
+        other_agent.time_ns = Some(5_000_000_123);
+        assert_eq!(dedupe_key(&other_agent), None);
+        // Codex's are, also those known as Codex by their service.name.
+        let mut by_service = other_agent.clone();
+        by_service
+            .resource
+            .insert("service.name".into(), json!("codex_exec"));
+        assert!(dedupe_key(&by_service).is_some());
+        // A Codex log with no timestamp at all has nothing to be known by.
+        by_service.time_ns = None;
+        assert_eq!(dedupe_key(&by_service), None);
+        // A log without event.sequence (Codex) is known by its exporter time and its content.
+        let mut a = log("s", "codex.tool_result", 5, None);
+        a.time_ns = Some(5_000_000_123);
+        a.attrs.insert("call_id".into(), json!("c1"));
+        let key = dedupe_key(&a).unwrap();
+        assert!(key.starts_with("n|codex.tool_result|5000000123|"), "{key}");
+        assert_eq!(
+            dedupe_key(&a.clone()),
+            Some(key.clone()),
+            "a resent copy has the same key"
+        );
+        let mut other = a.clone();
+        other.attrs.insert("call_id".into(), json!("c2"));
+        assert_ne!(
+            dedupe_key(&other),
+            Some(key.clone()),
+            "another call at the same instant"
+        );
+        // A copy filed under another session (a message receive resent once its send is known)
+        // is the same record.
+        let mut refiled = a.clone();
+        refiled.session_id = "t".into();
+        assert_eq!(dedupe_key(&refiled), Some(key.clone()));
+        let mut later = a.clone();
+        later.time_ns = Some(5_000_000_124);
+        assert_ne!(dedupe_key(&later), Some(key.clone()));
+        let mut body = a.clone();
+        body.body = Some(json!("text"));
+        assert_ne!(dedupe_key(&body), Some(key.clone()));
+        // event.sequence still wins.
+        let mut seq = a.clone();
+        seq.seq = Some(3);
+        assert_eq!(
+            dedupe_key(&seq).as_deref(),
+            Some("l|s|codex.tool_result|5|3")
+        );
         assert_eq!(dedupe_key(&span("s", "sp", 1)).as_deref(), Some("s|t|sp"));
         let mut no_id = span("s", "", 1);
         assert_eq!(dedupe_key(&no_id), None);
@@ -603,6 +696,38 @@ mod tests {
         assert_eq!(fs::read(&p).unwrap(), b"abc\n");
         end_with_newline(&mut open(&p)).unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"abc\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn batches_in_flight_together_reach_the_browser_in_the_order_they_were_stored() {
+        let tmp = TempDir::new();
+        let store = Store::open(tmp.path().join("events")).unwrap();
+        let mut rx = store.tx.subscribe();
+        let tasks: Vec<_> = (0..300)
+            .map(|i| {
+                let st = store.clone();
+                tokio::spawn(async move { st.add(vec![log("s", "e", i, Some(i))]).await })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        // What the browser gets, message by message, follows ingest_seq; so does the list in memory
+        // (event ids), which a new page's snapshot is taken from.
+        let mut sent = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&msg).unwrap();
+            for e in v["events"].as_array().unwrap() {
+                sent.push(e["ingest_seq"].as_u64().unwrap());
+            }
+        }
+        assert_eq!(sent.len(), 300);
+        assert!(
+            sent.windows(2).all(|w| w[0] < w[1]),
+            "out of order: {sent:?}"
+        );
+        let evs = store.events.read().unwrap();
+        assert!(evs.windows(2).all(|w| w[0].ingest_seq < w[1].ingest_seq));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

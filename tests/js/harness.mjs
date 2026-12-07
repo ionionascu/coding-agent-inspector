@@ -113,11 +113,12 @@ export function load({ now, fetch, hash = '', dom } = {}) {
     ...dom,
   });
   if (now != null) vm.runInContext(`Date.now = () => ${now};`, ctx);
+  vm.runInContext(asset('codex.js'), ctx, { filename: assetPath('codex.js') });
   vm.runInContext(asset('graph.js'), ctx, { filename: assetPath('graph.js') });
   vm.runInContext(inline[0], ctx, { filename: assetPath('index.html') });
   // Top-level const/let/function declarations of both scripts.
   return vm.runInContext(`({ S, PAGE_SIZE, parseRoute, addEvents, buildSession, listPage, showMore, renderRows, rowView, rowVisible, refusalInfo, toolParamsPreview, eventSummary,
-    fmtTok, fmtCost, fmtDur, oneLine, tryJson, stripReminders, baseModel, Graph })`, ctx);
+    fmtTok, fmtCost, fmtDur, oneLine, tryJson, stripReminders, baseModel, agentOf, renderSessionHead, fetchFull, overviewTab, rawTab, rootThread, renderStats, renderMore, Codex, Graph })`, ctx);
 }
 
 // ------------------------------------------------------------------ event builders

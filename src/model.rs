@@ -18,8 +18,18 @@ pub struct Event {
     pub end_ts_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<i64>,
+    /// When the exporter says a log record happened, in nanoseconds (its time, else its observed
+    /// time). Identifies a record that has no `event.sequence` (Codex logs) for de-duplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_ns: Option<u64>,
     pub session_id: String,
     pub received_ms: i64,
+    /// The order the store accepted the event in, across batches and restarts (see
+    /// `store::Store::add`); 0 for events stored before it was kept. Ties of `received_ms` are
+    /// broken by it, so the page can replay what it decided live (which Codex thread link came
+    /// first) after a restart, when the events come sorted by time.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ingest_seq: u64,
     #[serde(default)]
     pub attrs: Map<String, Value>,
     #[serde(default)]
@@ -42,16 +52,53 @@ pub struct Event {
 
 pub const UNKNOWN_SESSION: &str = "unknown";
 
-fn session_of(attrs: &Map<String, Value>, resource: &Map<String, Value>) -> String {
-    fn id(m: &Map<String, Value>) -> Option<&str> {
-        m.get("session.id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// The session an event belongs to.
+/// - Claude Code (and any other agent) names it in `session.id`, on the event or its resource.
+/// - Codex names the conversation (its thread) in `conversation.id`. An agent-to-agent message
+///   names only the thread that sent it (`sender_thread_id`), and a guardian check `thread_id`.
+///   The `session.id` on Codex's spans belongs to a code-mode sandbox, not to a conversation, so
+///   a Codex span never uses it (a Codex log may, last). Each Codex subagent runs in a thread of
+///   its own: the page folds those threads into the conversation that spawned them.
+fn session_of(
+    kind: &str,
+    name: &str,
+    attrs: &Map<String, Value>,
+    resource: &Map<String, Value>,
+) -> String {
+    fn id<'a>(m: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+        m.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
     }
-    id(attrs)
-        .or_else(|| id(resource))
-        .unwrap_or(UNKNOWN_SESSION)
-        .to_string()
+    let found = if is_codex(name, resource) {
+        let span = kind == "span";
+        [
+            "conversation.id",
+            "sender_thread_id",
+            "thread_id",
+            "session.id",
+        ]
+        .into_iter()
+        .filter(|k| !(span && *k == "session.id"))
+        .find_map(|k| id(attrs, k).or_else(|| id(resource, k)))
+    } else {
+        ["session.id", "conversation.id"]
+            .into_iter()
+            .find_map(|k| id(attrs, k).or_else(|| id(resource, k)))
+    };
+    found.unwrap_or(UNKNOWN_SESSION).to_string()
+}
+
+/// Whether an event comes from Codex: its log events are named `codex.*`, and its exporter sets
+/// a `service.name` naming Codex (`codex_cli_rs`, `codex_exec`, …), which its spans carry too.
+pub fn is_codex(name: &str, resource: &Map<String, Value>) -> bool {
+    name.starts_with("codex.")
+        || resource
+            .get("service.name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.to_ascii_lowercase().contains("codex"))
 }
 
 fn as_i64(v: Option<&Value>) -> Option<i64> {
@@ -97,7 +144,8 @@ pub fn from_log(r: RawLog, now_ms: i64) -> Event {
         .unwrap_or(now_ms);
 
     let seq = as_i64(attrs.get("event.sequence"));
-    let session_id = session_of(&attrs, &r.resource);
+    let time_ns = [r.time_ns, r.observed_ns].into_iter().find(|&t| t > 0);
+    let session_id = session_of("log", &name, &attrs, &r.resource);
     if !r.severity.is_empty() {
         attrs
             .entry("otel.severity")
@@ -114,8 +162,10 @@ pub fn from_log(r: RawLog, now_ms: i64) -> Event {
         ts_ms,
         end_ts_ms: None,
         seq,
+        time_ns,
         session_id,
         received_ms: now_ms,
+        ingest_seq: 0,
         attrs,
         resource: r.resource,
         body,
@@ -127,7 +177,7 @@ pub fn from_log(r: RawLog, now_ms: i64) -> Event {
 }
 
 pub fn from_span(s: RawSpan, now_ms: i64) -> Event {
-    let session_id = session_of(&s.attrs, &s.resource);
+    let session_id = session_of("span", &s.name, &s.attrs, &s.resource);
     let ts_ms = ns_to_ms(s.start_ns).unwrap_or(now_ms);
     Event {
         id: 0,
@@ -136,8 +186,10 @@ pub fn from_span(s: RawSpan, now_ms: i64) -> Event {
         ts_ms,
         end_ts_ms: ns_to_ms(s.end_ns),
         seq: None,
+        time_ns: None,
         session_id,
         received_ms: now_ms,
+        ingest_seq: 0,
         attrs: s.attrs,
         resource: s.resource,
         body: None,
@@ -170,17 +222,21 @@ impl Event {
         });
     }
 
-    /// A light version for the browser list: no raw body, long strings truncated.
+    /// A light version for the browser list: no raw body, long strings truncated. A Codex tool
+    /// result cut this way gets a summary of what the page needs from the whole event.
     pub fn lite_json(&self) -> Value {
         let has_payload = self.payload.is_some() || self.payload_ref.is_some();
-        let summary = self.summary.clone();
+        let summary = self
+            .summary
+            .clone()
+            .or_else(|| crate::codex::tool_summary(self));
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         let mut truncated = false;
         if let Value::Object(o) = &mut v {
             o.remove("payload");
             o.remove("summary");
             for (_, val) in o.iter_mut() {
-                truncate_strings(val, 600, &mut truncated);
+                truncate_strings(val, PREVIEW_CHARS, &mut truncated);
             }
             o.insert("has_payload".into(), Value::Bool(has_payload));
             o.insert("truncated".into(), Value::Bool(truncated));
@@ -192,7 +248,10 @@ impl Event {
     }
 }
 
-fn truncate_strings(v: &mut Value, max: usize, truncated: &mut bool) {
+/// Strings longer than this many characters reach the browser cut off (see `Event::lite_json`).
+pub const PREVIEW_CHARS: usize = 600;
+
+pub fn truncate_strings(v: &mut Value, max: usize, truncated: &mut bool) {
     match v {
         Value::String(s) => {
             if s.chars().count() > max {
@@ -229,7 +288,7 @@ fn content_blocks(content: &Value) -> Vec<Value> {
 }
 
 /// FNV-1a of `bytes` as 16 hex digits. Stable across builds, because summaries are saved to disk.
-fn fnv64(bytes: &[u8]) -> String {
+pub fn fnv64(bytes: &[u8]) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
         h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
@@ -673,6 +732,97 @@ mod tests {
         r.resource.insert("session.id".into(), json!("res"));
         assert_eq!(from_log(r, 0).session_id, "res");
         assert_eq!(from_log(raw_log(json!({})), 0).session_id, UNKNOWN_SESSION);
+    }
+
+    #[test]
+    fn without_a_session_id_another_agent_s_conversation_id_is_the_session() {
+        let e = from_log(raw_log(json!({"conversation.id": "conv"})), 0);
+        assert_eq!(e.session_id, "conv");
+        // session.id wins over it.
+        let e = from_log(
+            raw_log(json!({"session.id": "s", "conversation.id": "conv"})),
+            0,
+        );
+        assert_eq!(e.session_id, "s");
+        let mut r = raw_log(json!({}));
+        r.resource
+            .insert("conversation.id".into(), json!("res-conv"));
+        assert_eq!(from_log(r, 0).session_id, "res-conv");
+    }
+
+    fn codex_resource(r: &mut RawLog) {
+        r.resource
+            .insert("service.name".into(), json!("codex_cli_rs"));
+    }
+
+    #[test]
+    fn a_codex_event_s_session_is_its_conversation_never_its_code_mode_session() {
+        // A codex.* event names its thread in conversation.id.
+        let e = from_log(
+            raw_log(
+                json!({"event.name": "codex.user_prompt", "conversation.id": "t1", "session.id": "sandbox"}),
+            ),
+            0,
+        );
+        assert_eq!(e.session_id, "t1");
+        assert_eq!(e.name, "codex.user_prompt", "Codex names keep their prefix");
+        // A message names only the sending thread; a guardian check thread_id.
+        let e = from_log(
+            raw_log(
+                json!({"event.name": "codex.agent_communication", "sender_thread_id": "t2", "receiver_thread_id": "t3"}),
+            ),
+            0,
+        );
+        assert_eq!(e.session_id, "t2");
+        let e = from_log(
+            raw_log(json!({"event.name": "codex.guardian_probe_comparison", "thread_id": "t4"})),
+            0,
+        );
+        assert_eq!(e.session_id, "t4");
+        // A log from Codex's exporter with no thread at all (a /models request) has no session.
+        let mut r = raw_log(json!({"event.name": "event otel/src/metrics/client.rs:332"}));
+        codex_resource(&mut r);
+        assert_eq!(from_log(r, 0).session_id, UNKNOWN_SESSION);
+        // A Codex log that names only a session.id is filed under it, last of all.
+        let mut r = raw_log(json!({"event.name": "codex.user_prompt", "session.id": "s"}));
+        codex_resource(&mut r);
+        assert_eq!(from_log(r, 0).session_id, "s");
+        // Its spans are known by service.name, and their session.id names a code-mode sandbox.
+        let mut s = raw_span("code_mode.grpc.callback", json!({"session.id": "sandbox"}));
+        s.resource
+            .insert("service.name".into(), json!("codex_exec"));
+        assert_eq!(from_span(s, 0).session_id, UNKNOWN_SESSION);
+        let mut s = raw_span("exec_command", json!({"conversation.id": "t5"}));
+        s.resource.insert("service.name".into(), json!("Codex"));
+        assert_eq!(from_span(s, 0).session_id, "t5");
+    }
+
+    #[test]
+    fn is_codex_by_event_name_or_service_name() {
+        let mut res = Map::new();
+        assert!(is_codex("codex.sse_event", &res));
+        assert!(!is_codex("user_prompt", &res));
+        assert!(!is_codex("codexish", &res));
+        res.insert("service.name".into(), json!("claude-code"));
+        assert!(!is_codex("user_prompt", &res));
+        res.insert("service.name".into(), json!("codex_vscode"));
+        assert!(is_codex("fs.read_file", &res));
+        res.insert("service.name".into(), json!(7));
+        assert!(!is_codex("x", &res));
+    }
+
+    #[test]
+    fn a_log_keeps_its_exporter_time_in_nanoseconds() {
+        let mut r = raw_log(json!({}));
+        r.time_ns = 11;
+        r.observed_ns = 12;
+        assert_eq!(from_log(r, 0).time_ns, Some(11));
+        let mut r = raw_log(json!({}));
+        r.observed_ns = 12;
+        assert_eq!(from_log(r, 0).time_ns, Some(12));
+        assert_eq!(from_log(raw_log(json!({})), 0).time_ns, None);
+        // Spans are told apart by their ids instead.
+        assert_eq!(from_span(raw_span("x", json!({})), 0).time_ns, None);
     }
 
     #[test]

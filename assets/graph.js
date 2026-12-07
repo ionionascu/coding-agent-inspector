@@ -10,17 +10,26 @@ const Graph = (() => {
   // A subagent or tool call with no end event counts as still running for this long.
   const RUNNING_WINDOW = 10 * 60e3;
   const R = { main: 40, agent: 30, model: 34, tool: 26, user: 24 };
-  const AGENT_TOOLS = new Set(['Agent', 'Task']);
+  // Tools that start a subagent: Claude Code's Agent (formerly Task), Codex's spawn_agent.
+  const AGENT_TOOLS = new Set(['Agent', 'Task', 'spawn_agent']);
+  // Codex logs no cost: its sessions say so instead of $0 (set per session by buildGraph).
+  let noCost = false;
+  const money = c => noCost ? 'no cost logged' : fmtCost(c) || '$0';
 
   const TOOL_GROUPS = [
-    ['terminal', 'Terminal', 'terminal', ['Bash', 'PowerShell', 'BashOutput', 'KillShell', 'KillBash', 'Monitor']],
-    ['read', 'Read files', 'read', ['Read', 'NotebookRead']],
-    ['write', 'Write / edit files', 'write', ['Write', 'Edit', 'MultiEdit', 'NotebookEdit']],
-    ['search', 'Search files', 'search', ['Grep', 'Glob', 'LS']],
-    ['web', 'Web', 'web', ['WebFetch', 'WebSearch']],
-    ['tasks', 'Tasks / todos', 'todo', ['TodoWrite', 'TodoRead', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskOutput', 'TaskStop']],
+    // Claude Code's tool names, then Codex's.
+    ['terminal', 'Terminal', 'terminal', ['Bash', 'PowerShell', 'BashOutput', 'KillShell', 'KillBash', 'Monitor',
+      'exec_command', 'write_stdin', 'shell', 'local_shell', 'shell_command', 'container.exec', 'unified_exec']],
+    ['read', 'Read files', 'read', ['Read', 'NotebookRead', 'view_image', 'read_file']],
+    ['write', 'Write / edit files', 'write', ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'apply_patch']],
+    ['search', 'Search files', 'search', ['Grep', 'Glob', 'LS', 'grep_files', 'list_dir']],
+    ['web', 'Web', 'web', ['WebFetch', 'WebSearch', 'web_search']],
+    ['tasks', 'Tasks / todos', 'todo', ['TodoWrite', 'TodoRead', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskOutput', 'TaskStop', 'update_plan']],
     ['skill', 'Skills', 'skill', ['Skill']],
-    ['ask', 'Plan / questions', 'ask', ['AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode']],
+    ['ask', 'Plan / questions', 'ask', ['AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode', 'request_user_input']],
+    // Codex: a code-mode script (JavaScript that calls the other tools), and its subagent controls.
+    ['code', 'Code mode scripts', 'code', ['exec']],
+    ['agents', 'Subagent control', 'agents', ['wait_agent', 'send_input', 'close_agent', 'resume_agent', 'list_agents']],
   ];
   const GROUP_OF = new Map();
   for (const [key, label, icon, names] of TOOL_GROUPS) for (const n of names) GROUP_OF.set(n, { key: 'tool:' + key, label, icon });
@@ -37,6 +46,8 @@ const Graph = (() => {
     ask: 'M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14M12 17v.5',
     tool: 'M14.5 4a4.5 4.5 0 0 0-4.2 6.1L4 16.4 7.6 20l6.3-6.3A4.5 4.5 0 0 0 20 9.5l-2.8 2.8-3.5-3.5L16.5 6A4.5 4.5 0 0 0 14.5 4z',
     user: 'M12 4a4 4 0 1 0 0 8a4 4 0 1 0 0-8zM4 21c0-4 4-6 8-6s8 2 8 6',
+    code: 'M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16',
+    agents: 'M8 4a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM2 20c0-3 3-5 6-5s6 2 6 5M17 6a2.5 2.5 0 1 0 0 5M16 15c3 0 6 1.5 6 5',
   };
 
   // ------------------------------------------------------------ small helpers
@@ -89,7 +100,13 @@ const Graph = (() => {
   function modelColor(m) {
     const s = String(m).toLowerCase();
     return s.includes('opus') ? 'var(--purple)' : s.includes('sonnet') ? 'var(--blue)' : s.includes('haiku') ? 'var(--green)'
-      : s.includes('fable') ? 'var(--yellow)' : 'var(--muted)';
+      : s.includes('fable') ? 'var(--yellow)' : /^(gpt|o\d|codex)/.test(s) ? 'var(--text)' : 'var(--muted)';
+  }
+
+  // The text in a model's icon: "gpt" for OpenAI's GPT models, else the label's first letter.
+  function modelMark(label) {
+    const s = String(label ?? '');
+    return /^gpt/i.test(s) ? 'gpt' : s[0] || '?';
   }
 
   function toolGroup(name, params) {
@@ -846,9 +863,13 @@ const Graph = (() => {
       if (!(latest.get(k) >= s.ts)) latest.set(k, s.ts);
     }
     const over = new Set();
-    for (const t of tools) if (t.qsrc && latest.get(t.who + '|' + t.qsrc) > t.ts) over.add(t.id);
+    for (const t of tools) if (t.qsrc != null && latest.get(t.who + '|' + t.qsrc) > t.ts) over.add(t.id);
     return over;
   }
+  // The query source of the call that asked for a tool (its decision event `d`), for
+  // finishedTools; undefined when unknown. Codex has no query sources: each of its threads runs
+  // one query, so a Codex tool's query is the thread's ('', as its requests carry none).
+  const toolQuery = (d, rqSrc) => rqSrc.get(d?.attrs?.request_id) ?? (d?.rawName ? '' : undefined);
   // When a model request was sent: its body's time, or the end of its api_request / api_error
   // minus its duration. null when that can't be told.
   const sentAt = e => e.name === 'api_request_body' ? e.ts_ms
@@ -856,10 +877,16 @@ const Graph = (() => {
 
   // ------------------------------------------------------------ graph model
   function buildGraph(s) {
-    const evs = graphEvents(s.events);
+    // The session's events in the page's terms (Codex's mapped by codex.js; see buildSession).
+    const all = s.cevents ?? s.events;
+    const evs = graphEvents(all);
     const now = Date.now();
+    noCost = !!s.noCost;
+    // The main icon is the session's agent: the one its service.name names, as the badge in the
+    // list does. Without one, the events tell: Codex's are codex.*, the rest are Claude Code's.
+    const agentName = s.meta?.service ? agentOf(s.meta.service).name : all.some(e => e.rawName) ? 'Codex' : 'Claude Code';
     // A session that exited runs nothing any more: no call is in flight, no task in the background.
-    const exited = exitedAt(s.events) != null;
+    const exited = exitedAt(all) != null;
     const sessionActive = !exited && now - s.last < RUNNING_WINDOW;
 
     // request_id -> agent, request_body_id -> request_id
@@ -1016,6 +1043,8 @@ const Graph = (() => {
     // body: an end event without one (api_error, or api_request when bodies are not paired) closes
     // the open body of the same agent that started nearest to it (end time minus duration_ms).
     const closed = new Set(rb2rq.keys()), answered = new Set(rb2rq.values());
+    // A Codex request that a later request of its thread interrupted never ends.
+    for (const b of bodies) if (Codex.interrupted(b.e)) closed.add(b.id);
     for (const { e, who } of ends) {
       if (e.name === 'api_request' && answered.has(e.attrs.request_id)) continue;
       const start = e.ts_ms - (num(e.attrs.duration_ms) || 0);
@@ -1062,7 +1091,7 @@ const Graph = (() => {
     for (const e of evs) { const a = e.attrs || {}; if (a.request_id && a.query_source) rqSrc.set(a.request_id, a.query_source); }
     const sends = [...bodies, ...ends].map(({ e, who }) => ({ ts: sentAt(e), who, qsrc: e.attrs.query_source })).filter(x => x.ts != null);
     const pending = [...calls.values()].filter(c => !c.result);
-    const toolsOver = finishedTools(pending.map(c => ({ id: c.id, ts: c.ts, who: c.who, qsrc: rqSrc.get(c.decision?.attrs?.request_id) })), sends);
+    const toolsOver = finishedTools(pending.map(c => ({ id: c.id, ts: c.ts, who: c.who, qsrc: toolQuery(c.decision, rqSrc) })), sends);
     const agentCalls = [], sendCalls = [];
     for (const c of calls.values()) {
       c.a = { ...(c.decision?.attrs || {}), ...(c.result?.attrs || {}) };
@@ -1174,7 +1203,7 @@ const Graph = (() => {
       const comp = r.completed, ca = comp?.attrs || {}, res = c?.result;
       n.type = [ca.agent_type, ...r.types, c && callType(c)].find(t => t && t !== 'custom') || ca.agent_type || [...r.types][0]
         || (String(r.id).startsWith('name:') ? r.id.slice(5) : 'subagent');
-      n.desc = field(c?.a?.tool_input, 'description') || '';
+      n.desc = field(c?.a?.tool_input, 'description') || c?.params?.description || '';
       n.prompt = field(c?.a?.tool_input, 'prompt') || '';
       // Done: a subagent_completed newer than the subagent's latest activity (a subagent resumed
       // under the same id is running again). A background launch returns its Agent call at once,
@@ -1241,12 +1270,14 @@ const Graph = (() => {
     // ---- per-node and per-edge text
     for (const n of g.nodes.values()) {
       if (n.first === Infinity) n.first = s.first;
+      // The agent's own mark on its icons, as in the session list: Codex's prompt, else the spark.
+      if (n.kind === 'main' || n.kind === 'agent') n.mark = agentName === 'Codex' ? 'codex' : 'spark';
       const toolCalls = [...calls.values()].filter(c => c.who === n.key && !AGENT_TOOLS.has(c.name)).length;
       if (n.kind === 'main') {
-        n.label = 'Claude Code';
-        n.sub = `${plural(n.calls, 'call')} · ${fmtCost(n.cost) || '$0'}`;
+        n.label = agentName;
+        n.sub = `${plural(n.calls, 'call')} · ${money(n.cost)}`;
         n.sub2 = toolCalls ? plural(toolCalls, 'tool call') : '';
-        n.title = `Claude Code (main session)\n${plural(n.calls, 'model call')}, ${fmtCost(n.cost) || '$0'}\n${plural(toolCalls, 'tool call')}`;
+        n.title = `${agentName} (main session)\n${plural(n.calls, 'model call')}, ${money(n.cost)}\n${plural(toolCalls, 'tool call')}`;
       } else if (n.kind === 'agent') {
         n.toolCalls = toolCalls;
         n.sub = n.desc ? short(n.desc, 30) : (String(n.id).startsWith('call:') ? 'no events yet' : 'agent ' + String(n.id).slice(0, 8));
@@ -1256,13 +1287,13 @@ const Graph = (() => {
         n.sub2 = { running: '● running', done: '✓ done', failed: '✗ failed', stopped: 'no end event' }[n.status]
           + (n.calls ? ` · ${plural(n.calls, 'call')}` : '') + (n.swap ? ' · ↪ switched model' : '');
         n.hue = hue(n.id || n.key);
-        n.title = [`Subagent ${n.type}`, n.desc, `id: ${n.id}`, `status: ${n.status}`, `${plural(n.calls, 'model call')}, ${fmtCost(n.cost) || '$0'}`, plural(toolCalls, 'tool call'), n.swap && `model switched: ${n.swap}`].filter(Boolean).join('\n');
+        n.title = [`Subagent ${n.type}`, n.desc, `id: ${n.id}`, `status: ${n.status}`, `${plural(n.calls, 'model call')}, ${money(n.cost)}`, plural(toolCalls, 'tool call'), n.swap && `model switched: ${n.swap}`].filter(Boolean).join('\n');
       } else if (n.kind === 'model') {
         n.label = modelShort(n.model);
-        n.sub = `${plural(n.calls, 'call')} · ${fmtCost(n.cost) || '$0'}`;
+        n.sub = `${plural(n.calls, 'call')} · ${money(n.cost)}`;
         const trouble = { errors: n.fails, refusals: n.refusals, fallbacks: n.fallbacks, discards: n.discards };
         n.sub2 = modelTrouble(trouble).join(' · ');
-        n.title = `${n.model}\n${plural(n.calls, 'call')}, ${fmtCost(n.cost) || '$0'}` + troubleLines(trouble);
+        n.title = `${n.model}\n${plural(n.calls, 'call')}, ${money(n.cost)}` + troubleLines(trouble);
       } else if (n.kind === 'tool') {
         const via = n.shell?.length || 0;
         n.sub = [n.calls || !via ? plural(n.calls, 'call') : '', n.fails ? `${n.fails} failed` : '', via ? `${via} via terminal` : ''].filter(Boolean).join(' · ');
@@ -1290,7 +1321,7 @@ const Graph = (() => {
           e.solid = e.n + e.errors + e.refusals + e.fallbacks > 0;
           e.l1 = e.n ? fmtTok(sent) + ' tok' : bad[0] || '';
           e.l2 = (e.n ? [plural(e.n, 'call'), ...bad] : bad.slice(1)).join(' · ');
-          e.title = `Sent to the model: ${sent.toLocaleString()} tokens\n  input (uncached): ${e.tin.toLocaleString()}\n  cache read: ${e.cr.toLocaleString()}\n  cache write: ${e.cw.toLocaleString()}\n${plural(e.n, 'call')} · ${fmtCost(e.cost) || '$0'}` + troubleLines(e);
+          e.title = `Sent to the model: ${sent.toLocaleString()} tokens\n  input (uncached): ${e.tin.toLocaleString()}\n  cache read: ${e.cr.toLocaleString()}\n  cache write: ${e.cw.toLocaleString()}\n${plural(e.n, 'call')} · ${money(e.cost)}` + troubleLines(e);
           e.w = sent; e.sig = `${e.n}:${sent}:${e.errors}:${e.refusals}:${e.fallbacks}:${e.discards}`;
           e.pend = e.inflight;
           e.pl1 = `⏳ ${e.inflight} in flight`;
@@ -1328,7 +1359,7 @@ const Graph = (() => {
           e.l1 = e.n ? 'spawn' : plural(e.msgs, 'message');
           e.l2 = e.n && e.msgs ? `+ ${plural(e.msgs, 'message')}` : '';
           e.title = e.n ? 'Subagent started by this agent' + (e.msgs ? `, then sent ${plural(e.msgs, 'message')}` : '')
-            : e.to === MAIN ? `This agent sent Claude Code ${plural(e.msgs, 'message')} (SendMessage)`
+            : e.to === MAIN ? `This agent sent ${agentName} ${plural(e.msgs, 'message')} (SendMessage)`
             : `This agent sent the subagent ${plural(e.msgs, 'message')} (SendMessage resumes a finished subagent)`;
           e.sig = `${e.n}:${e.msgs}`;
           break;
@@ -1806,16 +1837,23 @@ const Graph = (() => {
     }
     return sv('path', { d, class: 'spark', stroke: color, 'stroke-width': (r * 0.2).toFixed(1) });
   }
+  // Codex's mark: a terminal prompt (>_), drawn in the spark's place and stroke.
+  function prompt(r, color) {
+    const p = v => (v * r).toFixed(1);
+    return sv('path', { d: `M${p(-0.7)} ${p(-0.5)}L${p(-0.15)} 0L${p(-0.7)} ${p(0.5)}M${p(0)} ${p(0.55)}L${p(0.7)} ${p(0.55)}`,
+      class: 'spark prompt', stroke: color, 'stroke-width': (r * 0.2).toFixed(1), 'stroke-linejoin': 'round' });
+  }
+  const mark = (n, r, color) => (n.mark === 'codex' ? prompt : spark)(r, color);
   const icon = (name, r) => sv('path', { class: 'icon', d: ICONS[name] || ICONS.tool, transform: `translate(${-r * 0.6} ${-r * 0.6}) scale(${(r * 1.2 / 24).toFixed(3)})` });
 
   function nodeContent(n) {
     const r = R[n.kind] || 26;
     const kids = [sv('circle', { class: 'halo', r: r + 7 })];
     if (n.kind === 'main') {
-      kids.push(sv('circle', { class: 'body', r }), spark(r * 0.7, 'var(--accent)'));
+      kids.push(sv('circle', { class: 'body', r }), mark(n, r * 0.7, 'var(--ag)'));
     } else if (n.kind === 'agent') {
       const c = `hsl(${n.hue} 65% 60%)`;
-      kids.push(sv('circle', { class: 'body', r, style: `stroke:${c}` }), spark(r * 0.62, c));
+      kids.push(sv('circle', { class: 'body', r, style: `stroke:${c}` }), mark(n, r * 0.62, c));
       if (n.status === 'running') kids.push(sv('circle', { class: 'spin', r: r + 4, style: `stroke:${c}` }));
       if (n.status === 'done' || n.status === 'failed') {
         kids.push(sv('circle', { class: 'badge-dot ' + n.status, cx: r * 0.72, cy: -r * 0.72, r: 8 }),
@@ -1824,7 +1862,7 @@ const Graph = (() => {
     } else if (n.kind === 'model') {
       const c = modelColor(n.model);
       kids.push(sv('circle', { class: 'body', r, style: `stroke:${c}` }),
-        sv('text', { class: 'model-ini', y: 8, style: `fill:${c}`, text: n.label[0] || '?' }));
+        sv('text', { class: modelMark(n.label).length > 1 ? 'model-ini wide' : 'model-ini', y: 8, style: `fill:${c}`, text: modelMark(n.label) }));
     } else if (n.kind === 'tool') {
       kids.push(sv('rect', { class: 'body', x: -r, y: -r, width: 2 * r, height: 2 * r, rx: 12 }), icon(n.icon, r));
       // Around the corners of the square: a task of this tool still runs in the background.
@@ -1852,11 +1890,11 @@ const Graph = (() => {
         if (G.drawn) ne.appear = true;
       }
       const sel = G.sel === n.key;
-      const sig = JSON.stringify([n.label, n.sub, n.sub2, n.status, n.title, n.hue, sel]);
+      const sig = JSON.stringify([n.label, n.sub, n.sub2, n.status, n.title, n.hue, n.mark, sel]);
       if (ne.sig !== sig) {
         ne.sig = sig;
         ne.g.replaceChildren(...nodeContent(n));
-        ne.g.setAttribute('class', `gn k-${n.kind}${n.status ? ' st-' + n.status : ''}${sel ? ' sel' : ''}${ne.appear ? ' appear' : ''}`);
+        ne.g.setAttribute('class', `gn k-${n.kind}${n.mark ? ' m-' + n.mark : ''}${n.status ? ' st-' + n.status : ''}${sel ? ' sel' : ''}${ne.appear ? ' appear' : ''}`);
         ne.appear = false;
       }
       const p = shownPos(n.key);
@@ -2268,13 +2306,13 @@ const Graph = (() => {
     const tokRows = (edges, which) => edges.filter(e => e.cls === 'mout').map(e => {
       const down = g.edges.get(e.to + '>' + e.from);
       const other = which === 'model' ? nodeName(e.from) : g.nodes.get(e.to).label;
-      return [other, String(e.n), fmtTok(e.tin + e.cr + e.cw), fmtTok(down?.tout || 0), fmtCost(e.cost) || '$0'];
+      return [other, String(e.n), fmtTok(e.tin + e.cr + e.cw), fmtTok(down?.tout || 0), money(e.cost)];
     });
     if (n.kind === 'main' || n.kind === 'agent') {
       const facts = n.kind === 'main'
-        ? { session: G.sid, prompts: g.nodes.get(USER)?.list.length || 0, model_calls: n.calls, cost: fmtCost(n.cost) || '$0', 'session total cost (incl. subagents)': fmtCost(G.session.cost) || '$0' }
+        ? { session: G.sid, prompts: g.nodes.get(USER)?.list.length || 0, model_calls: n.calls, cost: money(n.cost), 'session total cost (incl. subagents)': money(G.session.cost) }
         : { type: n.type, description: n.desc, agent_id: n.id, started_by: nodeName(n.parentKey), status: n.status, started: fmtDate(n.first),
-          duration: n.duration != null ? fmtDur(n.duration) : '', model_calls: n.calls, cost: fmtCost(n.cost) || '$0', tool_calls: n.toolCalls,
+          duration: n.duration != null ? fmtDur(n.duration) : '', model_calls: n.calls, cost: money(n.cost), tool_calls: n.toolCalls,
           'tool uses (subagent_completed)': n.rec?.completed?.attrs?.total_tool_uses, 'model switched': n.swap || null };
       body.push(kvGrid(facts));
       if (n.prompt) body.push(el('h4', { text: 'Prompt (from the Agent tool call)' }), el('pre', { class: 'code', text: n.prompt }));
@@ -2289,7 +2327,7 @@ const Graph = (() => {
       if (subs.length) body.push(el('h4', { text: 'Subagents started' }), table(['subagent', 'status'], subs));
     } else if (n.kind === 'model') {
       body.push(kvGrid({ model: n.model, calls: n.calls, errors: n.fails, refused: n.refusals || null,
-        'refused, then answered by another model': n.fallbacks || null, 'discarded by Claude Code': n.discards || null, cost: fmtCost(n.cost) || '$0' }));
+        'refused, then answered by another model': n.fallbacks || null, 'discarded by Claude Code': n.discards || null, cost: money(n.cost) }));
       body.push(el('h4', { text: 'Callers' }), table(['agent', 'calls', 'sent', 'received', 'cost'], tokRows(inEdges, 'model')));
       body.push(...modelCallList(n, G.session?.rows));
     } else if (n.kind === 'tool') {
@@ -2380,7 +2418,7 @@ const Graph = (() => {
     const nTools = [...g.nodes.values()].filter(n => n.kind === 'tool').length;
     $('gTitle').textContent = s.title ? oneLine(s.title, 120) : 'Session ' + s.id.slice(0, 8);
     $('gLive').textContent = s.exited == null && Date.now() - s.last < 120000 ? '● active' : '';
-    $('gTotals').textContent = `${plural(nAgents, 'subagent')} · ${plural(nModels, 'model')} · ${plural(nTools, 'tool group')} · ${plural(s.apis, 'API call')} · ${fmtCost(s.cost) || '$0'}`;
+    $('gTotals').textContent = `${plural(nAgents, 'subagent')} · ${plural(nModels, 'model')} · ${plural(nTools, 'tool group')} · ${plural(s.apis, 'API call')} · ${money(s.cost)}`;
     if (G.autoFit && g.nodes.size !== G.nodeCount) fit();
     else applyView();
     G.nodeCount = g.nodes.size;
@@ -2391,5 +2429,5 @@ const Graph = (() => {
   // graphEvents, canonAgent, shellEffects, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
   // supersededCalls, dismissedSuggestions, discardedCalls, discardedBodies, finishedTools, sentAt and exitedAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
-  return { ARR, render, buildGraph, taskNotice, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, buildGraph, taskNotice, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

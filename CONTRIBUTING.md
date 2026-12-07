@@ -2,7 +2,7 @@
 
 Anyone can open an issue or submit a pull request from a fork. Ion Ionascu reviews changes to the upstream project. Contributions are distributed under the project's MIT license.
 
-For a bug report, include the inspector version (`coding-agent-inspector --version`), Claude Code version (`claude --version`), OS, CPU architecture, browser, steps to reproduce, and expected and actual results. Use a synthetic session. Captures, terminal logs and screenshots may contain prompts, credentials, file paths or proprietary code. Report vulnerabilities through the [security policy](SECURITY.md).
+For a bug report, include the inspector version (`coding-agent-inspector --version`), Claude Code version (`claude --version`) or Codex version (`codex --version`), OS, CPU architecture, browser, steps to reproduce, and expected and actual results. Use a synthetic session. Captures, terminal logs and screenshots may contain prompts, credentials, file paths or proprietary code. Report vulnerabilities through the [security policy](SECURITY.md).
 
 For a change, create a branch in your fork, add a test that exercises the affected behavior, and open a PR against `main`. Explain what changed and how you verified it. The project uses stable Rust, Node 22 or later, and Chrome for the browser test. Run these checks from the repository root.
 

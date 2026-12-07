@@ -32,9 +32,12 @@ function rec(session, name, ts, attrs = {}) {
   return { timeUnixNano: String(BigInt(ts) * 1_000_000n), attributes: [attr('event.name', name), attr('session.id', session),
     attr('event.sequence', seq), attr('event.timestamp', new Date(ts).toISOString()), ...Object.entries(attrs).map(([k, v]) => attr(k, v))] };
 }
-async function post(...records) {
+async function post(...records) { await postFrom(null, ...records); }
+// Records as the exporter of `service` sends them (service.name on the resource); none when null.
+async function postFrom(service, ...records) {
+  const resource = service == null ? undefined : { attributes: [attr('service.name', service)] };
   const r = await fetch(`http://127.0.0.1:${otlp}/v1/logs`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: records }] }] }) });
+    body: JSON.stringify({ resourceLogs: [{ resource, scopeLogs: [{ logRecords: records }] }] }) });
   assert.equal(r.status, 200);
 }
 
@@ -196,6 +199,10 @@ test('live list, row toggles and graph in a real browser', { skip: !CHROME && 'C
   await waitFor(`!document.getElementById('graphView').hidden && document.querySelectorAll('#gNodes > *').length >= 4`, 'the graph');
   assert.deepEqual(await page.evaluate(navLook('#graphView .g-bar a.btn')), tinted, 'the Sessions link');
   assert.match(await page.evaluate(`document.getElementById('gTotals').textContent`), /2 API calls · \$0\.500/);
+  // Claude Code's icon keeps the accent colour, its spark included.
+  assert.deepEqual(await page.evaluate(`(() => { const m = document.querySelector('#gNodes > g[data-key="main"]'), d = document.createElement('div');
+    d.style.color = 'var(--accent)'; document.body.append(d); const accent = getComputedStyle(d).color; d.remove();
+    return [getComputedStyle(m.querySelector('.body')).stroke === accent, getComputedStyle(m.querySelector('path.spark')).stroke === accent, m.querySelector('path.spark').classList.contains('prompt')]; })()`), [true, true, false]);
   assert.equal(await page.evaluate(`window.__sameDocument`), true);
   await page.evaluate(`location.hash = '#/'`);
   await waitFor(`document.getElementById('graphView').hidden`, 'back to the list');
@@ -763,5 +770,132 @@ test('the list shows the 20 most recent sessions, and Show more / Show all list 
   assert.equal(await page.evaluate(more), 'Showing 20 of 46 sessions | Show 20 more | Show all 46');
   await filter('');
   await waitFor(`${visible}.length === 20`, 'the first page again');
+  assert.deepEqual(page.errors, []);
+});
+
+test('each session in the list shows a badge for the coding agent it comes from, live', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await waitFor(`document.getElementById('conn')?.textContent === 'live'`, 'the websocket');
+  // Later than any session the earlier tests sent, so these are the newest and shown.
+  const t = Date.now() + 120000;
+  await postFrom('claude-code', rec('agent-claude', 'user_prompt', t, { prompt: 'from claude code' }));
+  await postFrom('codex_cli_rs', rec('agent-codex', 'user_prompt', t + 100, { prompt: 'from codex' }));
+  await postFrom(null, rec('agent-none', 'user_prompt', t + 200, { prompt: 'from nobody' }));
+  const look = sid => `(() => { const s = ${rows(sid)}; const b = s?.querySelector('.s-head > .agent'); if (!b) return null;
+    const h = s.querySelector('.s-head'), r = b.getBoundingClientRect(), title = s.querySelector('.s-title').getBoundingClientRect(), caret = s.querySelector('.caret').getBoundingClientRect();
+    return { agent: b.dataset.agent, glyph: b.textContent, tip: b.title, index: [...h.children].indexOf(b), size: [Math.round(r.width), Math.round(r.height)],
+      between: caret.right <= r.left && r.right <= title.left, color: getComputedStyle(b).color }; })()`;
+  await waitFor(`!!${look('agent-none')}`, 'the three sessions');
+  const claude = await page.evaluate(look('agent-claude')), codex = await page.evaluate(look('agent-codex')), none = await page.evaluate(look('agent-none'));
+  assert.deepEqual([claude.agent, claude.glyph, claude.tip], ['claude', '✻', 'Claude Code (service.name: claude-code)']);
+  assert.deepEqual([codex.agent, codex.glyph, codex.tip], ['codex', '>_', 'Codex (service.name: codex_cli_rs)']);
+  assert.deepEqual([none.agent, none.glyph, none.tip], ['unknown', '?', 'Unknown agent (no service.name in its telemetry)']);
+  for (const b of [claude, codex, none]) {
+    // At the left of the session line: right after the caret, before the title, and the same size in every row.
+    assert.equal(b.index, 1);
+    assert.equal(b.between, true);
+    assert.deepEqual(b.size, [22, 22]);
+  }
+  // Each agent has its own colour, so they tell apart at a glance.
+  assert.equal(new Set([claude.color, codex.color, none.color]).size, 3);
+  // Clicking the badge opens and closes its session, as the rest of the line does.
+  const open = `${rows('agent-codex')}.classList.contains('open')`;
+  const was = await page.evaluate(open);
+  await page.evaluate(`${rows('agent-codex')}.querySelector('.s-head > .agent').click()`);
+  await waitFor(`${open} === ${!was}`, 'the session toggled');
+  assert.deepEqual(page.errors, []);
+});
+
+// Records as Codex sends them: no session.id or event.sequence, the thread in conversation.id.
+let codexNs = 0n;
+function crec(thread, name, ts, attrs = {}) {
+  const extra = thread ? [attr('conversation.id', thread)] : [];
+  return { timeUnixNano: String(BigInt(ts) * 1_000_000n + (codexNs++ % 1000n)), attributes: [attr('event.name', name), ...extra,
+    attr('event.timestamp', new Date(ts).toISOString()), attr('model', 'gpt-6.2-astra'), ...Object.entries(attrs).map(([k, v]) => attr(k, v))] };
+}
+async function postCodex(...records) {
+  const r = await fetch(`http://127.0.0.1:${otlp}/v1/logs`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ resourceLogs: [{ resource: { attributes: [attr('service.name', 'codex_exec'), attr('service.version', '0.174.0')] },
+      scopeLogs: [{ scope: { name: 'codex_otel.log_only' }, logRecords: records }] }] }) });
+  assert.equal(r.status, 200);
+}
+
+test('a Codex session shows like a Claude Code one: rows, details and diagram, with its subagent inside', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await waitFor(`document.getElementById('conn')?.textContent === 'live'`, 'the websocket');
+  // Later than every other session the tests sent, so it is the newest and open.
+  const t = Date.now() + 240000, R = 'cx-root', K = 'cx-kid';
+  const done = (thread, ts, out) => crec(thread, 'codex.sse_event', ts, { 'event.kind': 'response.completed', input_token_count: 1000, cached_token_count: 400,
+    cache_write_token_count: 0, output_token_count: out, ttft_ms: 900 });
+  await postCodex(
+    crec(null, 'codex.api_request', t - 10, { endpoint: '/models', success: 'true' }),
+    crec(R, 'codex.user_prompt', t, { prompt: 'count the words', prompt_length: 15 }),
+    crec(R, 'codex.websocket_request', t + 100, { success: 'true' }),
+    crec(R, 'codex.tool_decision', t + 200, { call_id: 'e1', tool_name: 'exec_command', decision: 'approved', source: 'Config' }),
+    done(R, t + 300, 20),
+    crec(R, 'codex.tool_result', t + 400, { call_id: 'e1', tool_name: 'exec_command', arguments: '{"cmd":"wc -w a.txt"}', output: 'Process exited with code 0\n', success: 'true', duration_ms: 40 }),
+    crec(R, 'codex.tool_result', t + 600, { call_id: 's1', tool_name: 'spawn_agent', arguments: '{"task_name":"counter","message":"gAAAA"}', output: '{}', success: 'true', duration_ms: 20 }),
+    crec(R, 'codex.websocket_request', t + 700, { success: 'true' }),
+  );
+  // The subagent's first event arrives before the message that links it: it joins the session later, live.
+  await postCodex(crec(K, 'codex.conversation_starts', t + 800, { approval_policy: 'never' }));
+  await postCodex(
+    crec(null, 'codex.agent_communication', t + 500, { kind: 'spawn', state: 'send', sender_thread_id: R, receiver_thread_id: K, communication_id: 'm1' }),
+    crec(null, 'codex.agent_communication', t + 500, { state: 'receive', communication_id: 'm1' }),
+    crec(K, 'codex.websocket_request', t + 900, { success: 'true' }),
+    done(K, t + 1000, 5),
+    crec(null, 'codex.agent_communication', t + 1100, { kind: 'result', state: 'send', sender_thread_id: K, receiver_thread_id: R, communication_id: 'm2' }),
+    done(R, t + 1200, 7),
+    crec(R, 'codex.agent_response', t + 1300, { response: 'It has 2 words.', 'agent.type': 'main' }),
+  );
+  const want = ['prompt', 'api', 'tool', 'tool', 'api', 'conversation_starts', 'api', 'subagent_completed'];
+  await waitFor(`${rows(R)} && ${rowInfo(R)}.join() === ${JSON.stringify(want.join())}`, 'the Codex rows');
+  // One session: the subagent's thread is inside it, and the events outside any conversation are not listed.
+  assert.equal(await page.evaluate(`!!${rows(K)}`), false);
+  assert.equal(await page.evaluate(`[...document.querySelectorAll('section.session .s-title .t')].some(t => t.textContent.startsWith('(no session id)'))`), false);
+  const head = await page.evaluate(`(() => { const s = ${rows(R)}; return { agent: s.querySelector('.s-head > .agent').dataset.agent,
+    title: s.querySelector('.s-title .t').firstChild.textContent, totals: s.querySelector('.s-totals').textContent }; })()`);
+  assert.equal(head.agent, 'codex');
+  assert.equal(head.title, 'count the words');
+  assert.match(head.totals, /3 calls/);
+  assert.match(head.totals, /no cost/);
+  const sums = await page.evaluate(`[...${rows(R)}.querySelectorAll('.row .sum')].map(s => s.textContent)`);
+  // The spawn_agent call follows the first call's end: that response asked for it too.
+  assert.equal(sums[1], '→ exec_command, spawn_agent');
+  assert.match(sums[2], /^exec_command wc -w a\.txtapproved \(Config\) · ✓ success/);
+  assert.equal(sums[4], 'It has 2 words.');
+
+  // A model call opens on its own, with no Request or Response tab (Codex logs no bodies).
+  await click(R, 1);
+  await waitFor(`${rowInfo(R)}[1] === 'api:open'`, 'the call open');
+  await waitFor(`[...${rows(R)}.querySelectorAll('.row.open .tab')].map(t => t.textContent).join() === 'Overview,Raw JSON'`, 'its tabs');
+  assert.match(await page.evaluate(`${rows(R)}.querySelector('.row.open .r-detail').textContent`), /Codex logs no request or response bodies/);
+  assert.deepEqual(await page.evaluate(rowInfo(R)), ['prompt', 'api:open', 'tool', 'tool', 'api', 'conversation_starts', 'api', 'subagent_completed']);
+
+  // The diagram: Codex in the middle, the subagent under it, no cost; the subagent's own route shows the same.
+  for (const sid of [R, K]) {
+    await page.evaluate(`location.hash = '#/graph/${sid}'`);
+    await waitFor(`!document.getElementById('graphView').hidden && !!document.querySelector('#gNodes > g[data-key="agent:${K}"]')`, `the graph of ${sid}`);
+    const g = await page.evaluate(`({ main: document.querySelector('#gNodes > g[data-key="main"]').textContent,
+      kid: document.querySelector('#gNodes > g[data-key="agent:${K}"]').textContent, totals: document.getElementById('gTotals').textContent,
+      terminal: !!document.querySelector('#gNodes > g[data-key="tool:terminal"]'),
+      modelIcon: document.querySelector('#gNodes > g[data-key="model:gpt-6.2-astra"] .model-ini')?.textContent,
+      // The main icon's colours, against the page's text and accent colours.
+      colours: (() => { const cs = el => getComputedStyle(el), m = document.querySelector('#gNodes > g[data-key="main"]');
+        const probe = v => { const d = document.createElement('div'); d.style.color = 'var(' + v + ')'; document.body.append(d); const c = cs(d).color; d.remove(); return c; };
+        return { body: cs(m.querySelector('.body')).stroke, mark: cs(m.querySelector('path.spark')).stroke, text: probe('--text'), accent: probe('--accent') }; })(),
+      marks: ['main', 'agent:${K}'].map(k => document.querySelector('#gNodes > g[data-key="' + k + '"] path.spark')?.classList.contains('prompt')) })`);
+    assert.match(g.main, /^Codex/);
+    assert.match(g.kid, /counter/);
+    assert.match(g.totals, /1 subagent · 1 model · .* · 3 API calls · no cost logged/);
+    assert.equal(g.terminal, true);
+    assert.equal(g.modelIcon, 'gpt');
+    assert.equal(g.colours.body, g.colours.text, 'Codex\'s icon in its own colour, as its badge in the list');
+    assert.equal(g.colours.mark, g.colours.text);
+    assert.notEqual(g.colours.body, g.colours.accent);
+    assert.deepEqual(g.marks, [true, true], 'Codex and its subagent carry Codex\'s >_ mark');
+  }
+  await page.evaluate(`location.hash = '#/'`);
+  await waitFor(`document.getElementById('graphView').hidden`, 'back to the list');
   assert.deepEqual(page.errors, []);
 });
