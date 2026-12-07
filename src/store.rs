@@ -40,6 +40,11 @@ pub struct Store {
     /// follow the order batches are written in.
     writer: Mutex<Option<mpsc::Sender<WriteJob>>>,
     next_ingest: AtomicU64,
+    /// Held by `add` from numbering a batch to publishing it, so batches are written, added to
+    /// `events` and pushed to the browser in the order of their `ingest_seq`. The writer works
+    /// through one batch at a time anyway; this keeps a request whose write finished first from
+    /// publishing ahead of an earlier one.
+    in_order: tokio::sync::Mutex<()>,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     /// Pre-serialized websocket messages for newly added events.
     pub tx: broadcast::Sender<Arc<String>>,
@@ -155,6 +160,7 @@ impl Store {
             shown: Mutex::new(seen),
             writer: Mutex::new(Some(wtx)),
             next_ingest: AtomicU64::new(last_ingest + 1),
+            in_order: tokio::sync::Mutex::new(()),
             writer_thread: Mutex::new(Some(handle)),
             tx,
         }))
@@ -179,6 +185,7 @@ impl Store {
         if new.is_empty() {
             return Ok(());
         }
+        let _in_order = self.in_order.lock().await;
         let (done_tx, done_rx) = oneshot::channel();
         {
             let writer = self.writer.lock().unwrap();
@@ -689,6 +696,38 @@ mod tests {
         assert_eq!(fs::read(&p).unwrap(), b"abc\n");
         end_with_newline(&mut open(&p)).unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"abc\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn batches_in_flight_together_reach_the_browser_in_the_order_they_were_stored() {
+        let tmp = TempDir::new();
+        let store = Store::open(tmp.path().join("events")).unwrap();
+        let mut rx = store.tx.subscribe();
+        let tasks: Vec<_> = (0..300)
+            .map(|i| {
+                let st = store.clone();
+                tokio::spawn(async move { st.add(vec![log("s", "e", i, Some(i))]).await })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        // What the browser gets, message by message, follows ingest_seq; so does the list in memory
+        // (event ids), which a new page's snapshot is taken from.
+        let mut sent = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&msg).unwrap();
+            for e in v["events"].as_array().unwrap() {
+                sent.push(e["ingest_seq"].as_u64().unwrap());
+            }
+        }
+        assert_eq!(sent.len(), 300);
+        assert!(
+            sent.windows(2).all(|w| w[0] < w[1]),
+            "out of order: {sent:?}"
+        );
+        let evs = store.events.read().unwrap();
+        assert!(evs.windows(2).all(|w| w[0].ingest_seq < w[1].ingest_seq));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

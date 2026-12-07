@@ -10,6 +10,7 @@ Prioritize the model, request data and prompt on requests, and content, tool cal
 
 - Write each OTLP batch to disk before acknowledging it or showing its events in the UI. Return HTTP 503 on storage failure. Drain queued writes on shutdown.
 - Deduplicate exporter retries on disk and in live totals.
+- Number events in the order they are stored (`ingest_seq`, kept on disk), and publish batches to the WebSocket in that order, also when several OTLP requests are in flight.
 - Support manual deletion of `data/` even while running. On startup, load what remains. Recover all valid records from damaged session files, including files with invalid UTF-8 or a truncated last line.
 - Store body references relative to the raw-bodies folder. Resolve symlinks before checking that a file to be read is inside that folder.
 - Validate `Host` on both ports and `Origin` on the WebSocket. Reject OTLP requests with any `Origin` header or an unexpected content type. Enforce the 512 MiB OTLP limit on both the transmitted and decompressed body.
