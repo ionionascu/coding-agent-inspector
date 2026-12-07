@@ -6,13 +6,13 @@ By **Ion Ionascu** · [GitHub](https://github.com/ionionascu) · [LinkedIn](http
 
 Watch a coding agent session live in your browser. Open a model call to inspect its prompt, response, token usage, and cost, or follow the session graph to see which agent called each tool. The inspector runs locally and reads OpenTelemetry events. **It supports Claude Code and Codex.** Codex logs less than Claude Code (no request or response bodies, no cost; see [Codex](#codex)), but its sessions are shown the same way.
 
-![Session list: three sessions, newest first. The third is expanded and lists its prompt, the model calls to Haiku 5.5 and Opus 5.5 with their tokens, cost and duration, and the Bash tool calls between them.](docs/images/session-list.png)
+![Session list: Claude Code and Codex sessions on a small Python project, newest first, each marked with its agent. The Codex session that added retry_after() is expanded and lists its prompt, its model calls to gpt-6.2-astra with their tokens and duration, the subagent it spawned and the shell commands it ran, one of which failed.](docs/images/session-list.png)
 
-*The list right after the page loads, with one session expanded. Each model call shows the agent that made it, the tools it asked for, the messages it sent, its tokens (cache in brackets), cost and duration. The Bash rows are the tool calls it asked for.*
+*Claude Code (✻) and Codex (`>_`) sessions in one list, newest first, with the Codex session expanded. Each model call shows the model, the tools it asked for, its tokens (cache in brackets) and duration. Tool rows show the command, whether it was approved, and its result: the `cat` of a file that didn't exist yet failed with exit code 1. Codex logs no cost, so its sessions say **no cost**.*
 
-![Session graph, auto-arranged: Claude Code in the middle with its model calls to Opus 5.5 and Haiku 5.5, your prompts and its replies, and its calls to the Terminal, Read files, Write / edit files, Search files and Web tools.](docs/images/session-graph.png)
+![Session graph, auto-arranged: Claude Code with your prompts and its replies, its calls to Opus 5.5, its Terminal, Read files, Search files and Write / edit files tools, and a general-purpose subagent that wrote the tests.](docs/images/session-graph.png)
 
-*A session with Auto-arrange on. Claude Code sends most of its calls to Opus 5.5 and one to Haiku 5.5, and mostly works in the terminal. Grey arrows lead from the Terminal to the files and URLs its commands name.*
+*A Claude Code session with Auto-arrange on. Claude Code wrote the code while a general-purpose subagent, below, wrote its tests. Both called Opus 5.5 and the same tools. Grey arrows lead from the Terminal to the files its commands name.*
 
 **Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.335**, **Codex CLI 0.174.0** and **Firefox**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
 
@@ -289,7 +289,13 @@ log_sse_deltas = false
 max_bytes = 65536
 ```
 
-Codex sessions are shown the same way as Claude Code's: the same rows, details and diagram, with Codex's `>_` mark in the list and on its icons, its icon in the diagram in Codex's colour rather than Claude Code's orange, and **gpt** on the icons of GPT models. Codex logs different things, so some parts differ:
+Codex sessions are shown the same way as Claude Code's: the same rows, details and diagram, with Codex's `>_` mark in the list and on its icons, its icon in the diagram in Codex's colour rather than Claude Code's orange, and **gpt** on the icons of GPT models.
+
+![Session graph of a Codex session, auto-arranged: Codex with your prompt and its reply, its calls to the gpt-6.2-astra model, the Terminal, Code mode scripts, Write / edit files and send_message tools, and a boundary_review subagent it spawned, marked done.](docs/images/session-graph-codex.png)
+
+*A Codex session that spawned a `boundary_review` subagent to review its change while it worked. Both agents call the same GPT model. Code mode scripts run several tool calls at once, and the red counts are commands that exited non-zero.*
+
+Codex logs different things, so some parts differ:
 
 - **No request or response bodies, so no Request or Response tabs.** A model call shows its model, tokens, duration, the tools it asked for and the agent's answer (`log_agent_responses`). Calls whose response Codex discarded can't be detected.
 - **No cost.** Codex logs tokens but no price, so its sessions show **no cost** rather than a guess or `$0`, and the total at the top counts them apart (for example *$0.500 + 1 session with no cost logged*). A cost is shown only if Codex logs one (`usage.estimated_usd`).
