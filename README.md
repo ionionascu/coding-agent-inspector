@@ -320,6 +320,16 @@ Captured events and raw bodies can contain source code, file paths, shell comman
 
 To clear the data, stop the app and delete the contents of `data/`. Deleting while it runs also works, but the UI still shows the old data until you restart.
 
+### Export a session
+
+`scripts/export-session.mjs` writes one captured session as a JSON timeline of its model calls, for example to have another model review how the agent behaved. Each call lists its request, then its responses or why it has none, with the tool calls it asked for. It reads `data/` directly, so the inspector need not run, and judges calls with the page's own code in `assets/`. It therefore runs from a source checkout ([Build from source](#build-from-source)) with Node 22 or later, and is not included in the release archives.
+
+```sh
+node scripts/export-session.mjs <session id or a unique prefix> --out session.json
+```
+
+`--data-dir` and `--raw-bodies-dir` point at other folders. `--tool-names-only`, `--max-chars <n>` and `--compact` make the export smaller, and `--full-messages` sends every request's whole conversation instead of only what is new in it. The export holds whatever the capture holds, including prompts, code, file paths and any credentials in them.
+
 ## What is and isn't captured
 
 The inspector shows the events that Claude Code sends to it over OTLP, and nothing else. In particular:

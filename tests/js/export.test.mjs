@@ -8,21 +8,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { exportSession, readEvents, readBody, fromSse, cleanBlock, parseArgs, main, FORMAT } from '../../scripts/export-session.mjs';
+import { exportSession, readEvents, readBody, fromSse, cleanBlock, parseArgs, main, loadPage, FORMAT } from '../../scripts/export-session.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../../scripts/export-session.mjs', import.meta.url));
 const T = s => 1_800_000_000_000 + s * 1000;
 const scratch = [];
 after(() => { for (const d of scratch) fs.rmSync(d, { recursive: true, force: true }); });
 
-// A data folder holding `sessions` ({ id: [event | raw line] }) and raw bodies ({ file: body }).
+// A data folder holding `sessions` ({ id: [event | raw line, as text or bytes] }) and raw bodies ({ file: body }).
 function dataDir(sessions, bodies = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cai-export-'));
   scratch.push(dir);
   fs.mkdirSync(path.join(dir, 'events'));
   fs.mkdirSync(path.join(dir, 'raw-bodies'));
   for (const [sid, lines] of Object.entries(sessions))
-    fs.writeFileSync(path.join(dir, 'events', sid + '.jsonl'), lines.map(l => (typeof l === 'string' || Buffer.isBuffer(l) ? l : JSON.stringify(l))).join('\n') + '\n');
+    fs.writeFileSync(path.join(dir, 'events', sid + '.jsonl'), Buffer.concat(lines.map(l => Buffer.concat([Buffer.isBuffer(l) ? l : Buffer.from(typeof l === 'string' ? l : JSON.stringify(l)), Buffer.from('\n')]))));
   for (const [f, b] of Object.entries(bodies)) fs.writeFileSync(path.join(dir, 'raw-bodies', f), typeof b === 'string' ? b : JSON.stringify(b));
   return dir;
 }
@@ -169,6 +169,22 @@ test('requests: shared system prompts and tools, thinking and cache markers left
     status: 'succeeded', duration_ms: 12, result_size_bytes: 3 }]);
   assert.ok(!JSON.stringify(out).includes(SIG));
   assert.ok(!JSON.stringify(out).includes('cache_control'));
+});
+
+test('bodies logged inside the events (OTEL_LOG_RAW_API_BODIES=1) export as bodies saved to files do', () => {
+  const { events, bodies } = claudeSession();
+  const files = exportSession({ dataDir: dataDir({ 'cc-1': events }, bodies), sessionId: 'cc-1' });
+  // As the server stores an inline body: in `payload`, parsed when it is JSON, else the text.
+  const inline = events.map(e => {
+    if (!e.payload_ref) return e;
+    const { payload_ref, ...rest } = e;
+    return { ...rest, payload: bodies[payload_ref] };
+  });
+  const out = exportSession({ dataDir: dataDir({ 'cc-1': inline }), sessionId: 'cc-1' });
+  assert.ok(callOf(out, 1).request.body_available);
+  assert.equal(callOf(out, 3).responses[0].content[0].text, 'One hidden file.');   // an event stream, kept as text
+  assert.deepEqual(out.items, files.items);
+  assert.deepEqual(out.shared, files.shared);
 });
 
 test('requests send only what is new: a continue request as is, a full one without the conversation before it', () => {
@@ -365,6 +381,29 @@ test('stored events load as the store loads them: bad lines skipped, retried cop
   assert.ok(out.notes.includes('4 unreadable stored line(s) were skipped.'));
 });
 
+test('a line with invalid UTF-8 is skipped, as the store skips it, even when it parses once repaired', () => {
+  seq = 0;
+  const good = cc('user_prompt', { prompt: 'kept' }, T(1));
+  // Valid JSON around a byte that is not UTF-8: decoding it leniently would make it a prompt "bad\uFFFD".
+  const text = JSON.stringify(cc('user_prompt', { prompt: 'bad' }, T(2))), at = text.indexOf('"bad"') + 4;
+  const line = Buffer.concat([Buffer.from(text.slice(0, at)), Buffer.from([0xff]), Buffer.from(text.slice(at))]);
+  // A byte-order mark is not JSON to the store either.
+  const bom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify(cc('user_prompt', { prompt: 'bom' }, T(3))))]);
+  const dir = dataDir({ 'cc-1': [good, line, bom] });
+  const { events, bad } = readEvents(path.join(dir, 'events'));
+  assert.deepEqual(events.map(e => e.attrs.prompt), ['kept']);
+  assert.equal(bad, 2);
+});
+
+test('a last line without a newline still loads, and blank lines are not unreadable ones', () => {
+  seq = 0;
+  const dir = dataDir({ 'cc-1': [cc('user_prompt', { prompt: 'one' }, T(1)), ' \t\r', ''] });
+  fs.writeFileSync(path.join(dir, 'events', 'cc-2.jsonl'), JSON.stringify(cc('user_prompt', { prompt: 'two' }, T(2), { session: 'cc-2' })));
+  const { events, bad } = readEvents(path.join(dir, 'events'));
+  assert.deepEqual(events.map(e => e.attrs.prompt), ['one', 'two']);
+  assert.equal(bad, 0);
+});
+
 test('bodies are read only from inside the raw-bodies folder', () => {
   const dir = dataDir({}, { 'in.json': { a: 1 }, 'text.json': 'data: x' });
   const raw = path.join(dir, 'raw-bodies');
@@ -397,6 +436,40 @@ test('a response stream is rebuilt into one message', () => {
   const cut = fromSse('data: {"type":"message_start","message":{"id":"m"}}\ndata: {"type":"content_block_start","content_block":{"type":"tool_use","input":{}}}\ndata: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\\"a"}}');
   assert.deepEqual(cut.content, [{ type: 'tool_use', input: {} }]);
   assert.equal(fromSse('data: {"type":"ping"}'), null);
+});
+
+test('a response stream with parts missing keeps what it has', () => {
+  const msg = fromSse([
+    'data: {"type":"message_start"}',
+    'data: {"type":"message_start","message":{"id":"m"}}',
+    'data: {"type":"content_block_start","index":0}',
+    'data: {"type":"content_block_start","index":1,"content_block":{"type":"text"}}',
+    'data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta"}}',
+    'data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi"}}',
+    'data: {"type":"content_block_start","index":2,"content_block":{"type":"thinking"}}',
+    'data: {"type":"content_block_delta","index":2,"delta":{"type":"thinking_delta"}}',
+    'data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","input":{}}}',
+    'data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta"}}',
+    'data: {"type":"content_block_delta","index":3}',
+    'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}',
+  ].join('\r\n'));
+  assert.deepEqual(msg, { id: 'm', stop_reason: 'end_turn', usage: { output_tokens: 7 },
+    content: [null, { type: 'text', text: 'hi' }, { type: 'thinking', thinking: '' }, { type: 'tool_use', input: {} }] });
+  // A delta before any message start changes nothing.
+  assert.equal(fromSse('data: {"type":"message_delta","delta":{"stop_reason":"x"}}'), null);
+  assert.deepEqual(cleanBlock({ type: 'image', source: { type: 'base64', media_type: 'image/png' } }),
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: '[0 base64 characters left out]' } });
+});
+
+test('the page\'s logic is loaded from the assets, and a page it cannot read is an error', () => {
+  const app = loadPage();
+  assert.equal(typeof app.Graph.buildGraph, 'function');
+  assert.equal(String(app.S.sessions.size), '0');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cai-assets-'));
+  scratch.push(dir);
+  fs.writeFileSync(path.join(dir, 'index.html'), '<p>no script</p>');
+  assert.throws(() => loadPage(dir), /expected one inline script in index.html, found 0/);
+  assert.throws(() => exportSession({ dataDir: dataDir({ 'cc-1': [prompt(T(1), 'hi')] }), sessionId: 'cc-1', assetsDir: dir }), /expected one inline script/);
 });
 
 test('content blocks lose what only the API needs', () => {
@@ -468,6 +541,42 @@ test('a call the API answered on a fallback model names both models', () => {
   assert.equal(c.outcome, 'answered_by_fallback_model');
   assert.deepEqual(c.model, { requested: 'claude-opus-5-5', responded: 'claude-sonnet-5-5', fallbacks: [{ refused_by: 'claude-opus-5-5', answered_by: 'claude-sonnet-5-5' }] });
   assert.equal(out.session.totals.fallback, 1);
+});
+
+test('calls known only from spans, errors after retries, refusals retried elsewhere and bodies without messages', () => {
+  seq = 0;
+  const span = (name, attrs, from, to, id, parent = '') => ({ id: 0, kind: 'span', name, ts_ms: T(from), end_ts_ms: T(to), session_id: 'cc-1', received_ms: T(to), ingest_seq: 0,
+    attrs: { 'session.id': 'cc-1', ...attrs }, resource: CC, span: { trace_id: 't', span_id: id, parent_span_id: parent } });
+  const events = [
+    prompt(T(0), 'go'),
+    // Traces only: a call, a tool and a failed call.
+    span('claude_code.llm_request', { request_id: 'rq1', model: 'claude-opus-5-5', input_tokens: '10', output_tokens: '3', duration_ms: '900', ttft_ms: '200', success: 'true',
+      stop_reason: 'tool_use', query_source: 'repl_main_thread' }, 1, 2, 'a1'),
+    span('claude_code.tool', { tool_use_id: 'tu1', tool_name: 'Bash', full_command: 'ls' }, 3, 4, 'b1'),
+    span('claude_code.tool.execution', { tool_use_id: 'tu1', success: 'true' }, 3, 4, 'b2', 'b1'),
+    span('claude_code.llm_request', { request_id: 'rq2', model: 'claude-opus-5-5', success: 'false', status_code: '500', error: 'boom', query_source: 'repl_main_thread' }, 5, 6, 'a2'),
+    // An inline body with a plain-text system prompt and no messages, that ran out of retries.
+    cc('api_request_body', { request_body_id: 'rb3', model: 'claude-opus-5-5', query_source: 'repl_main_thread' }, T(7),
+      { extra: { payload: { model: 'claude-opus-5-5', system: 'Plain system.' }, summary: { model: 'claude-opus-5-5', fingerprint: 'f3' } } }),
+    cc('api_retries_exhausted', { request_body_id: 'rb3', request_id: 'rq3', model: 'claude-opus-5-5', error: 'Overloaded', attempt: '10' }, T(8)),
+    // An inline body cut off (not JSON), refused and retried on another model.
+    cc('api_request_body', { request_body_id: 'rb4', model: 'claude-opus-5-5', query_source: 'repl_main_thread' }, T(9),
+      { extra: { payload: '{"model":"claude-op', summary: { model: 'claude-opus-5-5', fingerprint: 'f4' } } }),
+    cc('api_refusal', { request_body_id: 'rb4', request_id: 'rq4', model: 'claude-opus-5-5', category: 'cyber', server_fallback_hop: 'true' }, T(10)),
+  ];
+  const out = exportSession({ dataDir: dataDir({ 'cc-1': events }), sessionId: 'cc-1' });
+  const [c1, c2, c3, c4] = calls(out);
+  assert.deepEqual(c1.responses, [{ kind: 'response', time: new Date(T(1)).toISOString(), model: 'claude-opus-5-5', stop_reason: 'tool_use',
+    usage: { input_tokens: 10, output_tokens: 3 }, duration_ms: 900, time_to_first_token_ms: 200 }]);
+  assert.equal(c1.outcome, 'completed');
+  assert.deepEqual(c2.responses.map(r => [r.kind, r.status_code, r.error]), [['error', 500, 'boom']]);
+  assert.equal(c2.outcome, 'error');
+  assert.equal(out.items.find(i => i.type === 'tool_call').status, 'succeeded');
+  assert.deepEqual(c3.request, { body_available: true, system: 'system-1', messages_total: 0, messages: [] });
+  assert.equal(out.shared.system_prompts['system-1'], 'Plain system.');
+  assert.deepEqual(c3.responses.map(r => [r.kind, r.attempts]), [['retries_exhausted', 10]]);
+  assert.equal(c4.request.body_unavailable, 'the request body could not be parsed');
+  assert.deepEqual(c4.responses.map(r => [r.kind, r.category]), [['refusal_retried_on_another_model', 'cyber']]);
 });
 
 test('compactions, finished subagents, hidden prompts and tool calls whose model call is missing are items too', () => {

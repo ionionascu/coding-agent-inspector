@@ -13,9 +13,11 @@
 //   --max-chars <n>          cut every string longer than n characters (default: no limit)
 //   --compact                no indentation
 //
-// It reads the stored events (data/events/*.jsonl) and raw bodies directly, so the inspector need
-// not run. Calls are told apart and judged (errors, refusals, discarded responses, calls with no
-// end) by the page's own code (assets/*.js), so the export says what the session list shows.
+// It reads the stored events (data/events/*.jsonl) and raw bodies, saved to files or inside the
+// events, directly, so the inspector need not run. Calls are told apart and judged (errors,
+// refusals, discarded responses, calls with no end) by the page's own code (assets/*.js), so the
+// export says what the session list shows. It therefore runs from a source checkout (Node 22 or
+// later): the release archives hold the binary, with the page built in, not assets/.
 import vm from 'node:vm';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -61,15 +63,25 @@ function dedupeKey(e) {
   const codex = String(e.name).startsWith('codex.') || /codex/i.test(String(e.resource?.['service.name'] ?? ''));
   return codex && e.time_ns != null ? `n|${e.name}|${e.time_ns}|${JSON.stringify([e.attrs ?? null, e.body ?? null])}` : null;
 }
+// Each line is decoded on its own, strictly, as the store reads it (Store::open): invalid UTF-8 or
+// a line cut short by a failed write spoils that line only, and is skipped rather than repaired.
+// A byte-order mark stays, and fails to parse, as it does there.
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+function* lines(buf) {
+  for (let at = 0; at < buf.length;) {
+    const nl = buf.indexOf(0x0a, at), end = nl < 0 ? buf.length : nl;
+    yield buf.subarray(at, end);
+    at = end + 1;
+  }
+}
 export function readEvents(eventsDir) {
   const events = [], seen = new Set();
   let bad = 0;
   for (const f of fs.readdirSync(eventsDir).filter(f => f.endsWith('.jsonl')).sort()) {
-    // Invalid UTF-8 or a line cut short by a failed write spoils that line only.
-    for (const line of fs.readFileSync(path.join(eventsDir, f), 'utf8').split('\n')) {
-      if (!line.trim()) continue;
+    for (const bytes of lines(fs.readFileSync(path.join(eventsDir, f)))) {
+      if (bytes.every(b => b === 0x20 || (b >= 0x09 && b <= 0x0d))) continue;
       let e;
-      try { e = JSON.parse(line); } catch { bad++; continue; }
+      try { e = JSON.parse(UTF8.decode(bytes)); } catch { bad++; continue; }
       if (!e || typeof e !== 'object' || typeof e.name !== 'string') { bad++; continue; }
       const k = dedupeKey(e);
       if (k != null) { if (seen.has(k)) continue; seen.add(k); }
@@ -82,6 +94,15 @@ export function readEvents(eventsDir) {
 }
 
 // ------------------------------------------------------------------ raw bodies
+// The body an event carries: inside the event (OTEL_LOG_RAW_API_BODIES=1, stored as `payload`:
+// parsed when it is JSON, else its text), or in the file it names (=file:<dir>, `payload_ref`).
+// null when it logged none.
+const hasBody = e => e?.payload != null || !!e?.payload_ref;
+function bodyOf(e, rawDir) {
+  if (!hasBody(e)) return null;
+  return e.payload != null ? { body: e.payload } : readBody(rawDir, e.payload_ref);
+}
+
 // A body file named by an event, read only from inside the raw-bodies folder (symlinks resolved).
 export function readBody(rawDir, ref) {
   if (!ref) return { error: 'no body was logged for this event' };
@@ -332,7 +353,7 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
 
     const request = { body_available: false };
     let msgs = null, fingerprint = qs.fingerprint ?? null;
-    const reqBody = req?.payload_ref ? readBody(rawDir, req.payload_ref) : null;
+    const reqBody = bodyOf(req, rawDir);
     if (reqBody?.body && typeof reqBody.body === 'object') {
       const b = reqBody.body;
       request.body_available = true;
@@ -361,9 +382,9 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
       else if (e.name === 'api_retries_exhausted') responses.push(drop({ kind: 'retries_exhausted', time: iso(e.ts_ms), model: a.model, error: a.error, attempts: num(a.attempt ?? a.attempts) }));
       else if (e.name === 'api_refusal') responses.push(drop({ kind: truthy(a.server_fallback_hop) ? 'refusal_retried_on_another_model' : 'refusal', time: iso(e.ts_ms), model: a.model, category: a.category }));
     }
-    if (respEv || done || span || (asr && !req?.payload_ref)) {
+    if (respEv || done || span || (asr && !hasBody(req))) {
       const resp = { kind: 'response', time: iso((done || respEv || asr || span).ts_ms) };
-      const body = respEv?.payload_ref ? readBody(rawDir, respEv.payload_ref) : null;
+      const body = bodyOf(respEv, rawDir);
       let msg = body?.body;
       if (typeof msg === 'string') msg = fromSse(msg);
       if (msg && typeof msg === 'object') {
