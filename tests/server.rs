@@ -430,7 +430,12 @@ async fn serves_the_page_and_setup_info() {
     assert_eq!(r.status, 200);
     assert!(String::from_utf8_lossy(&r.body).contains("<script src=\"/graph.js\"></script>"));
     assert!(String::from_utf8_lossy(&r.body).contains("<script src=\"/codex.js\"></script>"));
-    for (path, marker) in [("/graph.js", "const Graph"), ("/codex.js", "const Codex")] {
+    assert!(String::from_utf8_lossy(&r.body).contains("<script src=\"/flow.js\"></script>"));
+    for (path, marker) in [
+        ("/graph.js", "const Graph"),
+        ("/flow.js", "const Flow"),
+        ("/codex.js", "const Codex"),
+    ] {
         let r = http(srv.ui, "GET", path, &[], b"");
         assert_eq!(r.status, 200);
         assert!(

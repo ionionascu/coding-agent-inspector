@@ -899,3 +899,146 @@ test('a Codex session shows like a Claude Code one: rows, details and diagram, w
   await waitFor(`document.getElementById('graphView').hidden`, 'back to the list');
   assert.deepEqual(page.errors, []);
 });
+
+test('the flow view draws the session top to bottom, updates live without scrolling, and switches with the graph', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now(), sid = 'sess-flow', X = 'a5555555555555555';
+  const opus = { model: 'claude-opus-5-5', query_source: 'repl_main_thread' };
+  const tool = (ts, id, name, params, extra = {}) => [
+    rec(sid, 'tool_decision', ts, { tool_use_id: id, tool_name: name, decision: 'accept', source: 'config', tool_parameters: JSON.stringify(params), ...extra }),
+    rec(sid, 'tool_result', ts + 400, { tool_use_id: id, tool_name: name, success: 'true', duration_ms: 400, ...extra }),
+  ];
+  await post(
+    rec(sid, 'user_prompt', now - 60000, { prompt: 'Fix the flaky test' }),
+    rec(sid, 'api_request', now - 58000, { request_id: 'f1', duration_ms: 1500, ...opus }),
+    // Two reads at the same time: side by side, joined at a circle.
+    rec(sid, 'tool_decision', now - 57000, { tool_use_id: 'r1', request_id: 'f1', tool_name: 'Read', decision: 'accept', source: 'config', tool_parameters: '{"file_path":"/src/a.rs"}' }),
+    rec(sid, 'tool_decision', now - 57000, { tool_use_id: 'r2', request_id: 'f1', tool_name: 'Read', decision: 'accept', source: 'config', tool_parameters: '{"file_path":"/src/b.rs"}' }),
+    rec(sid, 'tool_result', now - 56000, { tool_use_id: 'r1', request_id: 'f1', tool_name: 'Read', success: 'true' }),
+    rec(sid, 'tool_result', now - 56000, { tool_use_id: 'r2', request_id: 'f1', tool_name: 'Read', success: 'true' }),
+    rec(sid, 'api_request', now - 54000, { request_id: 'f2', duration_ms: 1000, ...opus }),
+    // A subagent, in a lane of its own.
+    ...tool(now - 53000, 'ag1', 'Agent', {}, { request_id: 'f2', tool_input: '{"subagent_type":"Explore","description":"look around","prompt":"Investigate the flaky test"}' }).slice(0, 1),
+    rec(sid, 'api_request', now - 50000, { request_id: 'x1', agent_id: X, duration_ms: 1000, model: 'claude-haiku-5-5', query_source: 'agent:builtin:Explore' }),
+    rec(sid, 'subagent_completed', now - 48000, { agent_id: X, agent_type: 'Explore', duration_ms: 5000 }),
+    rec(sid, 'tool_result', now - 47000, { tool_use_id: 'ag1', request_id: 'f2', tool_name: 'Agent', success: 'true', duration_ms: 6000 }),
+  );
+  // Enough steps to run past the bottom of the window: six turns in the terminal, then six edits.
+  const later = [];
+  for (let i = 0; i < 12; i++) {
+    const t = now - 45000 + i * 2000;
+    later.push(rec(sid, 'api_request', t, { request_id: 'g' + i, duration_ms: 500, ...opus }),
+      ...tool(t + 100, 'w' + i, i < 6 ? 'Bash' : 'Edit', i < 6 ? { full_command: 'cargo test ' + i } : { file_path: `/src/f${i}.rs` }, { request_id: 'g' + i }));
+  }
+  await post(...later);
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/flow/${sid}` });
+  const blocks = `[...document.querySelectorAll('#fCanvas .fb')]`;
+  await waitFor(`!document.getElementById('graphView').hidden && ${blocks}.length >= 10`, 'the flow');
+  assert.equal(await page.evaluate(`document.body.classList.contains('route-flow') && getComputedStyle(document.getElementById('gStage')).display === 'none' && getComputedStyle(document.getElementById('gFit')).display === 'none'`), true, 'the graph is hidden');
+  // Top to bottom: your prompt first, then thinking, then the reads side by side.
+  const first = await page.evaluate(`${blocks}.slice(0, 4).map(b => [b.querySelector('.fb-chip').textContent, b.querySelector('.fb-t').textContent, b.offsetLeft, b.offsetTop])`);
+  assert.deepEqual(first.map(b => b.slice(0, 2)), [['prompt', 'You'], ['thinking', 'Claude Code · Opus 5.5'], ['action', 'Read files'], ['action', 'Read files']]);
+  const [p, m1, ra, rb] = first;
+  assert.ok(p[3] < m1[3] && m1[3] < ra[3], 'top to bottom');
+  assert.equal(ra[3], rb[3], 'parallel reads side by side');
+  assert.ok(rb[2] > ra[2], 'the second read to the right');
+  assert.ok(await page.evaluate(`document.querySelectorAll('#fCanvas .f-joint').length >= 2`), 'join circles');
+  // Lines are lines (none filled, the lines into a join included), each ending in an arrow.
+  assert.deepEqual(await page.evaluate(`(() => { const ls = [...document.querySelectorAll('#fCanvas path.f-edge')];
+    return [ls.length > 10, ls.every(l => getComputedStyle(l).fill === 'none'), ls.some(l => l.classList.contains('f-join')),
+      ls.every(l => /^url\\(#fArrow(Live)?\\)$/.test(l.getAttribute('marker-end'))), !!document.querySelector('#fArrow path')]; })()`), [true, true, true, true, true]);
+  // The diagram is centred in the view: the main lane runs down the middle.
+  assert.equal(await page.evaluate(`(() => { const s = document.getElementById('fStage').getBoundingClientRect(), b = document.querySelector('#fCanvas .fb.k-prompt').getBoundingClientRect();
+    return Math.abs((b.left + b.width / 2) - (s.left + document.getElementById('fStage').clientWidth / 2)) < 2; })()`), true, 'centred');
+  // The subagent runs in a lane to the right of the main lane, and comes back at a result block.
+  const lane = await page.evaluate(`(() => { const h = document.querySelector('#fCanvas .fb.k-agent'), r = document.querySelector('#fCanvas .fb.k-merge');
+    return [!!document.querySelector('#fCanvas .f-lane'), h.offsetLeft > ${p[2]}, h.querySelector('.fb-t').textContent, r.offsetLeft === ${p[2]}, r.querySelector('.fb-t').textContent]; })()`);
+  assert.deepEqual(lane, [true, true, 'Explore', true, 'Result of Explore']);
+  // Turns that do the same are merged.
+  assert.deepEqual(await page.evaluate(`${blocks}.filter(b => b.querySelector('.fb-n')).map(b => b.querySelector('.fb-t').textContent + ' ' + b.querySelector('.fb-n').textContent)`),
+    ['Claude Code · Opus 5.5 ×6', 'Terminal ×6', 'Claude Code · Opus 5.5 ×6', 'Write / edit files ×6']);
+
+  // Taller than the window; it opens at the top and stays where it is scrolled to as steps arrive.
+  assert.equal(await page.evaluate(`(() => { const s = document.getElementById('fStage'); return s.scrollHeight > s.clientHeight + 100 && s.scrollTop === 0; })()`), true, 'opens at the top');
+  await page.evaluate(`window.__sameDocument = true; document.getElementById('fStage').scrollTop = 120`);
+  const scrolled = await page.evaluate(`document.getElementById('fStage').scrollTop`);
+  assert.ok(scrolled > 0);
+  const n = await page.evaluate(`${blocks}.length`);
+  await post(rec(sid, 'user_prompt', Date.now(), { prompt: 'and one more thing' }));
+  await waitFor(`${blocks}.length === ${n + 1}`, 'the new prompt block');
+  assert.equal(await page.evaluate(`document.getElementById('fStage').scrollTop`), scrolled, 'the view did not scroll');
+  assert.equal(await page.evaluate(`${blocks}.at(-1).querySelector('.fb-x').textContent`), 'and one more thing');
+  // A step in flight shows as running, with a moving line into it; it stops once it ends.
+  await post(rec(sid, 'api_request_body', Date.now(), { request_body_id: 'live1', ...opus }));
+  await waitFor(`!!document.querySelector('#fCanvas .fb[data-id="m:live1"].st-running') && !!document.querySelector('#fCanvas .f-edge.live')`, 'the running block');
+  assert.equal(await page.evaluate(`document.querySelector('#fCanvas .f-edge.live').getAttribute('marker-end')`), 'url(#fArrowLive)');
+  await post(rec(sid, 'api_response_body', Date.now(), { request_body_id: 'live1', request_id: 'lq1', ...opus }), rec(sid, 'api_request', Date.now(), { request_id: 'lq1', duration_ms: 300, ...opus }));
+  await waitFor(`!!document.querySelector('#fCanvas .fb[data-id="m:live1"].st-done') && !document.querySelector('#fCanvas .f-edge.live')`, 'the ended block');
+  assert.equal(await page.evaluate(`document.getElementById('fStage').scrollTop`), scrolled, 'the view still did not scroll');
+
+  // A block opens on click and lists its calls; it stays open as the diagram is redrawn.
+  await page.evaluate(`document.querySelector('#fCanvas .fb[data-id="m:f1"]').click()`);
+  await waitFor(`document.querySelector('#fCanvas .fb[data-id="m:f1"]').classList.contains('open') && !!document.querySelector('#fCanvas .fb[data-id="m:f1"] .fb-d')`, 'the open block');
+  await post(rec(sid, 'user_prompt', Date.now(), { prompt: 'thanks' }));
+  await waitFor(`${blocks}.length === ${n + 3}`, 'another block');
+  assert.equal(await page.evaluate(`document.querySelector('#fCanvas .fb[data-id="m:f1"]').getAttribute('aria-expanded')`), 'true');
+
+  // Switch to the graph and back: the same session, no reload; the list's Visual link opens the view used last.
+  await page.evaluate(`document.getElementById('vGraph').click()`);
+  await waitFor(`location.hash === '#/graph/${sid}' && getComputedStyle(document.getElementById('gStage')).display !== 'none' && document.querySelectorAll('#gNodes > *').length >= 4`, 'the graph');
+  assert.equal(await page.evaluate(`getComputedStyle(document.getElementById('fStage')).display`), 'none');
+  assert.equal(await page.evaluate(`document.getElementById('vGraph').getAttribute('aria-pressed') + document.getElementById('vFlow').getAttribute('aria-pressed')`), 'truefalse');
+  await page.evaluate(`document.getElementById('vFlow').click()`);
+  await waitFor(`location.hash === '#/flow/${sid}' && document.body.classList.contains('route-flow') && document.getElementById('vFlow').getAttribute('aria-pressed') === 'true' && ${blocks}.length > 0`, 'the flow again');
+  await page.evaluate(`location.hash = '#/'`);
+  // Earlier tests leave newer sessions, which may push this one past the first 20: find it by its id.
+  const filter = q => page.evaluate(`(() => { const q = document.getElementById('q'); q.value = ${JSON.stringify(q)}; q.dispatchEvent(new Event('input')); })()`);
+  await filter(sid);
+  await waitFor(`!!${rows(sid)} && !${rows(sid)}.hidden`, 'the list');
+  assert.equal(await page.evaluate(`${rows(sid)}.querySelector('.s-totals a.btn').getAttribute('href')`), `#/flow/${sid}`);
+  await filter('');
+  assert.equal(await page.evaluate(`window.__sameDocument`), true, 'the page reloaded');
+  await page.evaluate(`localStorage.removeItem('ccv.visual')`);
+  assert.deepEqual(page.errors, []);
+});
+
+test('a subagent\'s hand-back shows as its result, not as your prompt or an action, in the flow and the graph', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now(), sid = 'sess-handback', X = 'a6666666666666666';
+  const opus = { model: 'claude-opus-5-5', query_source: 'repl_main_thread' };
+  const sub = { agent_id: X, model: 'claude-haiku-5-5', query_source: 'agent:builtin:general-purpose' };
+  await post(
+    rec(sid, 'user_prompt', now - 30000, { prompt: 'Count the primes' }),
+    rec(sid, 'api_request', now - 28000, { request_id: 'h1', duration_ms: 1500, ...opus }),
+    rec(sid, 'tool_decision', now - 27500, { tool_use_id: 'ag1', request_id: 'h1', tool_name: 'Agent', decision: 'accept', source: 'config',
+      tool_input: '{"subagent_type":"general-purpose","description":"List primes","prompt":"List the first ten primes"}' }),
+    rec(sid, 'tool_result', now - 27400, { tool_use_id: 'ag1', request_id: 'h1', tool_name: 'Agent', success: 'true', duration_ms: 100 }),
+    rec(sid, 'api_request', now - 25000, { request_id: 'x1', duration_ms: 1000, ...sub }),
+  );
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/flow/${sid}` });
+  const blocks = `[...document.querySelectorAll('#fCanvas .fb')]`;
+  const titles = `${blocks}.map(b => b.querySelector('.fb-chip').textContent + ':' + b.querySelector('.fb-t').textContent)`;
+  await waitFor(`!!document.querySelector('#fCanvas .fb.k-merge.st-running')`, 'the running subagent');
+  await page.evaluate(`document.querySelector('#fCanvas .fb.k-merge').click()`);
+
+  // The subagent hands back its report (the call, then the message to its parent), live.
+  const report = 'The first ten primes are 2, 3, 5, 7, 11, 13, 17, 19, 23 and 29.';
+  await post(
+    rec(sid, 'tool_decision', now - 24000, { tool_use_id: 'hb1', request_id: 'x1', tool_name: 'SubagentHandback', decision: 'accept', source: 'config', agent_id: X }),
+    rec(sid, 'tool_result', now - 23990, { tool_use_id: 'hb1', request_id: 'x1', tool_name: 'SubagentHandback', success: 'true', agent_id: X, tool_input: JSON.stringify({ message: report }) }),
+    rec(sid, 'subagent_completed', now - 23900, { agent_id: X, agent_type: 'general-purpose', duration_ms: 3500 }),
+    rec(sid, 'user_prompt', now - 23000, { prompt: `<agent-message from="${X}">\n[Subagent hand-back] The text below is the subagent's final report. The report follows:\n  ${report}\n</agent-message>` }),
+    rec(sid, 'api_request', now - 21000, { request_id: 'h2', duration_ms: 1000, ...opus }),
+  );
+  await waitFor(`!!document.querySelector('#fCanvas .fb.k-merge.st-done.open .fb-d')`, 'the result block, done and open');
+  assert.equal(await page.evaluate(`document.querySelector('#fCanvas .fb.k-merge .fb-d').textContent`), `✓ general-purpose · List primes: ${report}`);
+  assert.deepEqual(await page.evaluate(titles), ['prompt:You', 'thinking:Claude Code · Opus 5.5', 'subagent:general-purpose',
+    'thinking:general-purpose · Haiku 5.5', 'result:Result of general-purpose', 'thinking:Claude Code · Opus 5.5']);
+
+  // The graph: the subagent's result arrow, and no tool icon for the hand-back.
+  await page.evaluate(`document.getElementById('vGraph').click()`);
+  await waitFor(`location.hash === '#/graph/${sid}' && !!document.querySelector('#gNodes > g[data-key="agent:${X}"]')`, 'the graph');
+  assert.equal(await page.evaluate(`!!document.querySelector('#gNodes > g[data-key="tool:name:SubagentHandback"]')`), false);
+  assert.equal(await page.evaluate(`[...document.querySelectorAll('#gNodes > g')].filter(g => /^tool:/.test(g.dataset.key)).length`), 0);
+  await page.evaluate(`localStorage.removeItem('ccv.visual')`);
+  assert.deepEqual(page.errors, []);
+});

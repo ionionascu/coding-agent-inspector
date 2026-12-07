@@ -211,6 +211,51 @@ test('taskNotice reads a task notification, also one cut off, and nothing else',
   for (const p of ['fix the bug', 'see <task-notification> below', '', null, undefined, '<REDACTED>']) assert.equal(Graph.taskNotice(p), null, String(p));
 });
 
+// ------------------------------------------------------------------ messages from agents
+// A subagent's hand-back, as Claude Code 2.1.337 logs it in the parent's user_prompt.
+const handback = (from, report, frame = '[Subagent hand-back] The text below is a subagent\'s final report, not a message from the user. The report follows:') =>
+  `<agent-message from="${from}">\n${frame}\n${report.split('\n').map(l => '  ' + l).join('\n')}\n</agent-message>`;
+
+test('agentMessage reads a message from another agent, also one cut off, and nothing else', () => {
+  same(Graph.agentMessage(handback(X, 'Done.\n  Indented.')), { from: X, text: 'Done.\n  Indented.' });
+  // A labeled id is reduced to the agent's own; single quotes and surrounding blank lines are read too.
+  same(Graph.agentMessage(handback('aexplore-1111111111111111', 'ok')), { from: X, text: 'ok' });
+  same(Graph.agentMessage(`\n <agent-message from='${Y}'>hello</agent-message>`), { from: Y, text: 'hello' });
+  // Without the hand-back frame, the whole message is the text; without a sender, from is null.
+  same(Graph.agentMessage('<agent-message from="a1">\nStill digging.\n</agent-message>'), { from: 'a1', text: 'Still digging.' });
+  same(Graph.agentMessage('<agent-message>\nwho?\n</agent-message>'), { from: null, text: 'who?' });
+  // Only the start of a long prompt reaches the browser: what arrived is kept; a cut sender is not read.
+  const full = handback(X, 'A long report');
+  same(Graph.agentMessage(full.slice(0, full.indexOf('report\n')) + '…'), { from: X, text: 'A long …' });
+  same(Graph.agentMessage(full.slice(0, 20) + '…'), { from: null, text: '' });
+  for (const p of ['fix the bug', 'why does <agent-message from="x"> show?', '<agent-messages>', '', null, undefined, '<REDACTED>'])
+    assert.equal(Graph.agentMessage(p), null, String(p));
+  assert.ok(Graph.HANDBACK_TOOLS.has('SubagentHandback'));
+});
+
+test('a subagent\'s hand-back is its result: not a tool icon, and its message is not your prompt', () => {
+  const run = [
+    log('user_prompt', { 'prompt.id': 'p1', prompt: 'find the flake' }, { ts: T(0) }),
+    log('tool_decision', { tool_use_id: 'ag1', tool_name: 'Agent', decision: 'accept', tool_input: '{"subagent_type":"Explore","description":"look around","prompt":"find the flake"}' }, { ts: T(1) }),
+    log('api_request', { agent_id: X, request_id: 'x1', model: 'm' }, { ts: T(2) }),
+  ];
+  const hb = (decision = 'accept') => [
+    log('tool_decision', { agent_id: X, tool_use_id: 'hb1', tool_name: 'SubagentHandback', request_id: 'x1', decision }, { ts: T(3) }),
+    ...(decision === 'accept' ? [log('tool_result', { agent_id: X, tool_use_id: 'hb1', tool_name: 'SubagentHandback', request_id: 'x1', success: 'true', tool_input: '{"message":"found it"}' }, { ts: T(3.1) })] : []),
+  ];
+  const done = [log('subagent_completed', { agent_id: X, agent_type: 'Explore' }, { ts: T(3.2) }),
+    log('user_prompt', { 'prompt.id': 'p2', prompt: handback(X, 'found it') }, { ts: T(4) }),
+    log('user_prompt', { 'prompt.id': 'p3', prompt: `<agent-message from="${Y}">\nunrelated\n</agent-message>` }, { ts: T(5) })];
+  const g = graph([...run, ...hb(), ...done]);
+  assert.equal(g.edges.get('user>main').n, 1);
+  same(g.nodes.get('user').list.map(e => e.attrs['prompt.id']), ['p1']);
+  assert.ok(![...g.nodes.keys()].some(k => k.includes('SubagentHandback')), 'no tool icon for the hand-back');
+  assert.equal(g.edges.get(`agent:${X}>main`).l1, 'result');
+  // Rejected, it handed nothing back: an ordinary tool call, shown as rejected.
+  const r = graph([...run, ...hb('reject')]);
+  assert.equal(r.edges.get(`agent:${X}>tool:name:SubagentHandback`).rejects, 1);
+});
+
 test('a Monitor runs in the background from its call until its notification ends it', () => {
   const started = [log('user_prompt', { 'prompt.id': 'p1', prompt: 'wait for CI' }, { ts: T(0) }), ...monitor('m1', T(1))];
   let g = graph(started);

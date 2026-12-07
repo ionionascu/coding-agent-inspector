@@ -1,4 +1,4 @@
-// Loads the page's own scripts (assets/graph.js and the inline script of assets/index.html) into a
+// Loads the page's own scripts (assets/codex.js, assets/graph.js, assets/flow.js and the inline script of assets/index.html) into a
 // Node vm context with stubbed browser globals, so their logic can be tested without a browser.
 // Rendering is never triggered: requestAnimationFrame does nothing.
 import vm from 'node:vm';
@@ -88,6 +88,7 @@ export function fakeDom() {
     Node: FakeNode,
     document: orStub({
       createElement: tag => new FakeElement(tag),
+      createElementNS: (ns, tag) => new FakeElement(tag),
       createTextNode: text => new FakeText(text),
       getElementById: id => { if (!ids.has(id)) ids.set(id, new FakeElement('div')); return ids.get(id); },
     }),
@@ -115,10 +116,11 @@ export function load({ now, fetch, hash = '', dom } = {}) {
   if (now != null) vm.runInContext(`Date.now = () => ${now};`, ctx);
   vm.runInContext(asset('codex.js'), ctx, { filename: assetPath('codex.js') });
   vm.runInContext(asset('graph.js'), ctx, { filename: assetPath('graph.js') });
+  vm.runInContext(asset('flow.js'), ctx, { filename: assetPath('flow.js') });
   vm.runInContext(inline[0], ctx, { filename: assetPath('index.html') });
   // Top-level const/let/function declarations of both scripts.
   return vm.runInContext(`({ S, PAGE_SIZE, parseRoute, addEvents, buildSession, listPage, showMore, renderRows, rowView, rowVisible, refusalInfo, toolParamsPreview, eventSummary,
-    fmtTok, fmtCost, fmtDur, oneLine, tryJson, stripReminders, baseModel, agentOf, renderSessionHead, fetchFull, overviewTab, rawTab, rootThread, renderStats, renderMore, Codex, Graph })`, ctx);
+    fmtTok, fmtCost, fmtDur, oneLine, tryJson, stripReminders, baseModel, agentOf, renderSessionHead, fetchFull, overviewTab, rawTab, rootThread, renderStats, renderMore, visualView, visualHref, render, Codex, Graph, Flow })`, ctx);
 }
 
 // ------------------------------------------------------------------ event builders

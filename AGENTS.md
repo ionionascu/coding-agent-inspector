@@ -4,6 +4,8 @@
 
 Target the latest Claude Code and Codex CLI releases. Their OpenTelemetry exports are the only data sources. Verify event names and fields in the [Claude Code monitoring docs](https://code.claude.com/docs/en/monitoring-usage) and [Codex's OTel settings](https://developers.openai.com/codex/config-advanced#observability-and-telemetry), and against a real `codex exec` capture, since Codex documents few of its event fields. Use the latest stable Rust and keep the toolchain current.
 
+Also keep reading what a few earlier Claude Code and Codex releases log. When a release changes or adds an event format, read the new form beside the old one, never instead of it, and note in a code comment the release it was seen in. Avoid features that need a newer release. When one cannot be avoided, list it with its minimum release under **Supported versions** in the [README](README.md), and say so in the change's description.
+
 Prioritize the model, request data and prompt on requests, and content, tool calls, tokens and cost on responses. Unlogged data is out of scope, including redacted extended thinking and calls made while the inspector was stopped. See the [README](README.md) for capture gaps.
 
 ## Storage and ingestion
@@ -24,6 +26,15 @@ Prioritize the model, request data and prompt on requests, and content, tool cal
 - Set a subagent’s parent from its **earliest own event**. An absent `parent_agent_id` means the main session. A later event can name the agent that resumed it. Draw that agent’s message arrow and keep the original icon and parent.
 - Place the **You** icon in Claude Code’s row, to its left, so the prompt arrow runs horizontally. This holds in the default layout, after **Reset layout**, and whenever auto-arrange runs, including when it is turned back on. Auto-arrange keeps You in the grid cell just left of Claude Code and moves the two together. Other icons may sit further left.
 - Give each auto-arrangement one work budget shared by all its searches, including the settling rounds, so opening a session, **Reset layout** or turning auto-arrange back on cannot freeze the page.
+
+## Flow view
+
+- The visual view has two diagrams, switched in its bar: the graph (`#/graph/<session id>`) and the flow (`#/flow/<session id>`). **◎ Visual** opens the one viewed last.
+- The flow is a vertical block diagram, centred, read top to bottom in time, with an arrow into each step: your prompts, model calls (thinking), tool calls (actions, only the files the agent's own tools read or wrote), questions to you, subagents and, once the session exited, its end. Build it from the graph's model (`Graph.buildGraph(s).facts`), not from events read anew.
+- Merge steps in a row that do the same, and repeated turns of the loop (thinking → action of one kind). Put steps whose run times overlap (model calls with model calls, tool calls with tool calls) side by side, joined at a circle: a tool's own run time counts, also when it ran while its response streamed. A tool goes after the model call that asked for it. A group of one kind wider than the branch limit still spreads over the branches.
+- Draw each subagent as a lane beside the agent that started it, from its Agent call to its end, joined back at a result block. Overlapping subagents share one group and one result block.
+- A message from another agent (a `user_prompt` that starts `<agent-message from="…">`) is not your prompt, in the flow or the graph. A subagent's `SubagentHandback` call is its result, not an action or a tool icon: show its report (the call's `message`, else the text of the last message it sent, not an update on the way) in the result block's details. A question with no answer logged does not read as answered. A rejected hand-back stays an action.
+- Never scroll the flow by itself: keep the scroll position across live updates, and open a session at the top, also when coming back to it from the list or the graph. Keep a block's id while its steps go on, also a Codex call's from its request to its end, so an open block stays open.
 
 ## Call correlation
 
@@ -49,7 +60,7 @@ Prioritize the model, request data and prompt on requests, and content, tool cal
 
 ## Development and tests
 
-Rebuild after editing the embedded UI in `assets/index.html` or `assets/graph.js` (graph route `#/graph/<session id>`). For manual checks, run a separate instance on unused ports with a scratch directory, e.g. `--ui-port 17171 --otlp-port 14419 --data-dir <tmp>`. Leave existing instances and captures alone.
+Rebuild after editing the embedded UI in `assets/index.html`, `assets/graph.js` (graph route `#/graph/<session id>`) or `assets/flow.js` (flow route `#/flow/<session id>`). For manual checks, run a separate instance on unused ports with a scratch directory, e.g. `--ui-port 17171 --otlp-port 14419 --data-dir <tmp>`. Leave existing instances and captures alone.
 
 Every change ships with tests. Cover each product requirement and invariant, including normal, edge and error paths for new behavior. Start bug fixes with a failing regression test. Verify each new test detects its intended breakage by reverting the fix or disabling the relevant check once. Preserve existing assertions unless the requirement changes.
 
@@ -61,6 +72,8 @@ Every change ships with tests. Cover each product requirement and invariant, inc
 | `tests/e2e/browser.test.mjs` | Verify UI changes in headless Chrome through the DevTools protocol. Automate checks for live updates, row order and toggles, routes, SVG rendering and DOM handlers. |
 
 Use synthetic data only, free ports and scratch directories. Clean up after tests. Poll for expected state with a deadline. Use a fixed clock in JS tests (`load({ now })`).
+
+Keep the versions the README says the app was tested with (macOS, Claude Code, Codex CLI, browser) current: with every change, check the installed versions (`claude --version`, `codex --version`, `sw_vers`, the browser's) and the latest releases, and update the README to the most recent ones the change was checked with.
 
 Run the full [contributor checks](CONTRIBUTING.md) and report results. Set `CHROME` if Chrome is installed but undiscovered. Report any browser skip explicitly.
 

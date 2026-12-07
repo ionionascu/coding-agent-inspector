@@ -6,7 +6,7 @@ authors = ["Ion Ionascu"]
 description = "A local, live inspector for coding agent sessions. This alpha preview supports Claude Code and Codex."
 repository = "https://github.com/ionionascu/coding-agent-inspector"
 license = "MIT"
-include = ["src/*.rs", "assets/index.html", "assets/graph.js", "assets/codex.js", "claude-with-inspector.sh", "claude-with-inspector.cmd", "codex-with-inspector.sh", "codex-with-inspector.cmd", "Cargo.lock", "README.md", "LICENSE"]
+include = ["src/*.rs", "assets/index.html", "assets/graph.js", "assets/flow.js", "assets/codex.js", "claude-with-inspector.sh", "claude-with-inspector.cmd", "codex-with-inspector.sh", "codex-with-inspector.cmd", "Cargo.lock", "README.md", "LICENSE"]
 
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"] }

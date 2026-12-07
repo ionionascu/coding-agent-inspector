@@ -14,13 +14,13 @@ Watch a coding agent session live in your browser. Open a model call to inspect 
 
 *A Claude Code session with Auto-arrange on. Claude Code wrote the code while a general-purpose subagent, below, wrote its tests. Both called Opus 5.5 and the same tools. Grey arrows lead from the Terminal to the files its commands name.*
 
-**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.335**, **Codex CLI 0.174.0** and **Firefox**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
+**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.337**, **Codex CLI 0.174.0** and **Firefox 161.0.1**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
 
 If you [report an issue](https://github.com/ionionascu/coding-agent-inspector/issues), include your OS, browser, Claude Code or Codex version, and inspector version. Use synthetic examples when sharing prompts, tool output, or screenshots.
 
 ## Run your first session
 
-You need the Claude Code CLI, a browser, and two terminals. Use the latest Claude Code release. For a native installation, run `claude update`, then `claude --version`. If you installed Claude Code through a package manager, update it there. If the command is missing or you use the stable channel, see [Claude Code installation and updates](https://code.claude.com/docs/en/setup).
+You need the Claude Code CLI, a browser, and two terminals. Use the latest Claude Code release (a few earlier releases also work: see [Supported versions](#supported-versions)). For a native installation, run `claude update`, then `claude --version`. If you installed Claude Code through a package manager, update it there. If the command is missing or you use the stable channel, see [Claude Code installation and updates](https://code.claude.com/docs/en/setup).
 
 **Download the inspector.** Open the [official GitHub Releases page](https://github.com/ionionascu/coding-agent-inspector/releases). Choose the newest published version, including a **Pre-release** if you want the latest alpha. Under **Assets**, download **SHA256SUMS** and the archive for your computer into a new folder named `inspector` in Downloads. The executable and launcher are inside the archive. If the release list is empty, use [Build from source](#build-from-source).
 
@@ -320,6 +320,16 @@ Captured events and raw bodies can contain source code, file paths, shell comman
 
 To clear the data, stop the app and delete the contents of `data/`. Deleting while it runs also works, but the UI still shows the old data until you restart.
 
+### Export a session
+
+`scripts/export-session.mjs` writes one captured session as a JSON timeline of its model calls, for example to have another model review how the agent behaved. Each call lists its request, then its responses or why it has none, with the tool calls it asked for. It reads `data/` directly, so the inspector need not run, and judges calls with the page's own code in `assets/`. It therefore runs from a source checkout ([Build from source](#build-from-source)) with Node 22 or later, and is not included in the release archives.
+
+```sh
+node scripts/export-session.mjs <session id or a unique prefix> --out session.json
+```
+
+`--data-dir` and `--raw-bodies-dir` point at other folders. `--tool-names-only`, `--max-chars <n>` and `--compact` make the export smaller, and `--full-messages` sends every request's whole conversation instead of only what is new in it. The export holds whatever the capture holds, including prompts, code, file paths and any credentials in them.
+
 ## What is and isn't captured
 
 The inspector shows the events that Claude Code sends to it over OTLP, and nothing else. In particular:
@@ -334,6 +344,17 @@ The inspector shows the events that Claude Code sends to it over OTLP, and nothi
 - **Metrics are accepted but not shown.**
 
 See [Claude Code monitoring](https://code.claude.com/docs/en/monitoring-usage) for the full list of events. For Codex, see [Codex](#codex).
+
+## Supported versions
+
+The inspector follows the latest Claude Code and Codex CLI releases, and keeps reading what a few earlier releases log. When a release changes how it logs something, the inspector reads the new form as well as the old one, so updating the inspector never requires updating Claude Code or Codex. The features below depend on the agent's release. An older release still works, without that one detail:
+
+| Agent | Feature | Release |
+| --- | --- | --- |
+| Claude Code | Subagent ids (`agent_id`, `parent_agent_id`), which tell subagents of the same type apart | v2.1.310 or later. Earlier releases group subagents by type. |
+| Claude Code | Subagent hand-backs: a subagent's report, shown in the flow's result block | Seen in v2.1.337, where a subagent ends with a `SubagentHandback` call whose report reaches its parent as an `<agent-message>`. Earlier releases return the report as the Agent call's result, which the result block doesn't show. |
+
+No Codex feature is known to need a particular release.
 
 ## UI
 
@@ -354,17 +375,35 @@ See [Claude Code monitoring](https://code.claude.com/docs/en/monitoring-usage) f
 
 ### Visual view
 
-Each session header has a **◎ Visual** link (Cmd/Ctrl-click opens it in a new tab). It draws the session as a diagram and updates live while the session runs:
+Each session header has a **◎ Visual** link (Cmd/Ctrl-click opens it in a new tab). It draws the session as a diagram and updates live while the session runs. **Graph | Flow** in the view's bar switches between two diagrams of the same session, and the link opens the one you viewed last.
+
+The **Graph** (`#/graph/<session id>`) shows who talks to whom:
 
 - **Claude Code** (or **Codex**) in the middle, **You** on its left in the same row, so your prompts run straight across (prompts in, replies out). You is the only solid icon: a blue disc with a faint ring.
 - One icon per **model**. Each agent has a pair of arrows to it: tokens sent (uncached input + cache read + cache write) and tokens received (output), summed over all its calls. Hover an arrow for the breakdown and cost. Refusals are counted apart from errors: *🚫 N refused* (the call ended in a refusal) and *↪ N to fallback* (another model answered), on the model that refused. So are responses Claude Code discarded: *⚠ N discarded*, on the model and on the arrow of the agent that made the call (see **discarded** under [UI](#ui)). A subagent served by more than one model shows *↪ switched model*. Click a model icon to list its calls, newest first (the latest 40, with **Show more** for the rest). Each shows the agent that made it, its query source, tokens, cost, duration, stop reason and a preview of the response and of the last user message. Errors, refusals, discarded responses and calls still waiting for a response are listed too. Click a call, or press Enter or Space on it, to open the same Overview, Request, Response and Raw JSON tabs that its row has in the list. What you expand or scroll in an open call stays as it is while new events arrive. Only scroll positions are lost when newer calls push the call behind **Show more**.
 - One icon per **subagent**, placed under the agent that started it, with a *spawn* arrow and a *result* arrow (dashed while it still runs). Finished subagents stay, marked ✓. A subagent is finished when its `subagent_completed` event is newer than its latest activity, so a subagent resumed under the same id (for example by `SendMessage`) runs again. It stays under the agent that started it, even when another agent resumes it (Claude Code's `parent_agent_id` then names the resumer). The resume shows as that agent's message arrow. A background launch returns its Agent call at once, so that result doesn't count as the subagent finishing.
+- A subagent's hand-back (`SubagentHandback`) is its result arrow, not a tool icon, and the message that brings its report to its parent isn't counted as your prompt.
 - `SendMessage` to a subagent, addressed by its id or by the `name` its Agent call gave it, or to the main session (`to: "main"`), adds a message to the arrow between the two agents. A message to the agent that started the sender is counted on the sender's result arrow.
 - **Tools** grouped: Terminal (Bash and similar), Read files, Write / edit files, Search files, Web, Tasks / todos, Skills, Plan / questions, and one icon per **MCP server**. Claude Code doesn't log what kind of tool a call is, only its name, so the grouping comes from a list of tool names built into the inspector (for example `WebFetch` → Web, `Read` → Read files). A tool missing from the list gets its own icon under its name, and a tool that Claude Code renames or changes may land in the wrong group until the list is updated. All the calls between one agent and one tool icon share one arrow to the icon, labelled with the number of calls, and one arrow back with the number of results (tinted red when some failed). Hover an arrow to see its latest calls; click the icon for all of them. A call listed there with no result says why it no longer runs: its agent has already sent its next request, the session exited (or was cleared), or no result came within 10 minutes.
 - **Terminal commands that name files** add grey arrows from the Terminal icon to Read files, Write / edit files, Search files and Web, labelled *read target*, *write target*, *search target* or *URL target* with the number of commands and the files they name. Claude Code logs only the command text (`full_command`, needs `OTEL_LOG_TOOL_DETAILS=1`), not the files a command opened. So the view reads the text: redirections (`> out.log`, `< in.txt`, here-documents), the operands and file options of well-known programs (`cat`, `head`, `sed`/`sed -i`, `awk`, `jq`, `sort -o`, `tee`, `cp`, `mv`, `rm`, `touch`, `grep`/`rg`, `find`/`ls`, `curl -o` …), commands inside `$( … )` and backticks (quoted or not), URLs, and for PowerShell the usual cmdlets and aliases (`Get-Content`, `Set-Content`, `Out-File`, `Copy-Item`, `Remove-Item`, `Select-String`, `Get-ChildItem`, `Invoke-WebRequest -OutFile` …). These are guesses from built-in lists of programs and their options, not facts. A program the lists don't know is skipped, and an unusual option or syntax can make the view call a file a read when it was written, mistake an argument for a file, or miss one. A command may also not have reached a target (`true || touch x`, an earlier failure). A command still waiting for its result is drawn as a separate dashed arrow. Commands longer than the websocket preview are read from the stored event. Files opened by a program or script itself (`python x.py`, `cargo build`, `git`) are not seen, and variables and globs stay as written. Click the Terminal icon for a table of every file named and how.
 - Between two icons there are at most two arrows in each direction: a solid one for finished calls and, while some are still in flight, a dashed moving one beside it with their count. In flight means a model request whose response hasn't arrived, or a tool call with no result yet. After `/exit` or `/clear`, nothing is in flight (see [What is and isn't captured](#what-is-and-isnt-captured)). An arrow flashes when its numbers change.
 - Drag icons to move them (positions are kept per session in the browser), drag the background to pan, scroll to zoom, click an icon for details. **Reset layout** forgets the positions.
 - **Auto-arrange** (next to **Fit**) is a switch. While it is on, the view places the icons on a grid so that arrows cross as little as possible and don't run through icons or their labels, and the labels on the arrows don't cover icons or each other, keeping the drawing compact. It arranges again whenever a new icon or link appears, moving only the icons it has to. **You** always stays in the grid cell just left of Claude Code, including after **Reset layout** or when you turn the switch back on. Dense sessions, where many agents use the same tools, can't always reach zero crossings. Arranging runs in the page, so each arrangement stops after a fixed amount of work (about a second and a half on a recent laptop): a very large session may stay more tangled, and arranging it again may still move some icons. Dragging an icon turns the switch off, so your layout stays. The browser remembers the switch for all sessions.
+
+The **Flow** (`#/flow/<session id>`) shows what happened when, as a vertical block diagram centred in the view, with an arrow from each step to the next:
+
+![Session flow, top to bottom: your prompt, Claude Code's first model call asking for three Agent calls and two reads, then four lanes side by side. Claude Code's own lane reads README.md and pyproject.toml and runs the tests, and three general-purpose subagents each read and review one file of the package. The lanes meet at a join circle above a block with the three subagents' results, followed by Claude Code's summary.](docs/images/session-flow.png)
+
+*A Claude Code session that started three general-purpose subagents at once, each reviewing one file of the package for thread safety, while it read two files and ran the tests itself. Each subagent runs in its own dashed lane beside Claude Code's, and all four meet at one join circle before the result block. Two reads in a row merge into one block, marked ×2.*
+
+- Your first prompt is on top. Under it, in the order they happened: **thinking** blocks (model calls, labelled with the agent and model), **action** blocks (tool calls, in the same groups as the graph's tool icons), **questions to you** (`AskUserQuestion`, a plan for approval), **subagents** and, after `/exit`, `/quit` or `/clear`, the **end** of the session. Files show only when the agent read or wrote them with its own tools, not when the view guesses them from a terminal command.
+- Steps in a row that do the same merge into one block, marked ×N: three terminal commands one after another, or turns of the agent's loop that repeat (thinking → terminal → thinking → terminal reads as thinking ×2 → terminal ×2).
+- Steps that ran at the same time (tool calls whose run times overlap, or model calls) stand side by side and meet again at a join circle. More than four merge by kind, one branch per kind; more than four of one kind spread over four branches. Tools that ran while their model's response was still streaming go below it, side by side if they ran at the same time.
+- A subagent runs in a lane of its own (dashed outline) beside the agent that started it, which shows what it did meanwhile, or a dotted line while it waits. The lane joins back at a **result** block. Subagents running at the same time share one result block. A background subagent joins when its task notification arrives. Click the result block for a line per subagent: its task and, when it handed one back, its report.
+- Messages from other agents aren't your prompts. A subagent's hand-back (its `SubagentHandback` call and the `<agent-message>` that brings its report to its parent) is shown only as its result, and a `SendMessage` as an action of its sender.
+- Steps still running glow, and the line into them moves. Click a block, or press Enter or Space on it, to list its calls.
+- **Side calls** shows the model calls Claude Code makes on its own (session titles, prompt suggestions, web page summaries). Compactions always show.
+- The view never scrolls by itself: new steps appear below without moving what you are looking at. Opening a session, also again after the list, starts at the top.
 
 Claude Code's events don't say which Agent tool call started which subagent, so the view pairs them. The call must come from the same calling agent and come first, and its prompt and `subagent_type` must not contradict the subagent's first prompt (needs raw API bodies) or its type (known once one of its model calls ends). The view pairs a call whose prompt matches. Otherwise, once the type is known, it pairs the oldest call of that type. Otherwise it pairs a call only if just one fits. Until then, the subagent and the call's placeholder are shown apart, so a subagent never takes another call's description. Subagent ids (`agent_id`, `parent_agent_id`) need Claude Code v2.1.310 or later; older versions are grouped by subagent type. MCP server names need `OTEL_LOG_TOOL_DETAILS=1`. When only a trace span records a model call, tool call or prompt, the view uses the span (spans carry tokens but no cost). The same goes for the session totals and the list, where such a call gets its own API or tool row.
 

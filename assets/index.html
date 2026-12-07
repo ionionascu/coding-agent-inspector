@@ -230,6 +230,49 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
 .elbl.l-tout .l1 { fill: var(--purple); } .elbl.l-tin .l1 { fill: var(--cyan); }
 .elbl.l-spawn .l1, .elbl.l-join .l1 { fill: var(--yellow); } .elbl.l-user .l1, .elbl.l-reply .l1 { fill: var(--you); }
 .elbl.l-shell .l1 { fill: var(--muted); }
+
+/* ---------------- the two visual views share the bar: Graph (#/graph/<session>) and Flow (#/flow/<session>) */
+.vswitch { display: inline-flex; }
+.vswitch button { border-radius: 0; }
+.vswitch button:first-child { border-radius: 6px 0 0 6px; }
+.vswitch button:last-child { border-radius: 0 6px 6px 0; margin-left: -1px; }
+body.route-flow #gStage, body.route-flow .graph-only, body:not(.route-flow) #fStage, body:not(.route-flow) .flow-only { display: none !important; }
+
+/* ---------------- flow view (#/flow/<session>): a vertical block diagram that scrolls on its own, never by itself */
+#fStage { position: relative; flex: 1; min-height: 0; overflow: auto; background: var(--bg); }
+.f-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 14px; padding: 8px 24px 0; color: var(--muted); font-size: 11.5px; }
+.f-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; background: var(--k); }
+.f-legend .jl { border-radius: 50%; background: var(--panel); border: 2px solid var(--muted); width: 11px; height: 11px; }
+#fCanvas { position: relative; margin: 0 auto; }   /* centred in the view; scrolls from its left edge when wider */
+.f-arrow { fill: var(--muted); } .f-arrow.live { fill: var(--accent); }
+.f-lines { position: absolute; left: 0; top: 0; overflow: visible; }
+.f-lane { fill: color-mix(in srgb, var(--yellow) 6%, transparent); stroke: color-mix(in srgb, var(--yellow) 35%, transparent); stroke-dasharray: 4 4; }
+.f-edge { fill: none; stroke: var(--muted); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.f-edge.f-wait { stroke-dasharray: 2 5; }
+.f-edge.live { stroke: var(--accent); stroke-dasharray: 7 6; animation: gdash .7s linear infinite; }
+.f-joint { fill: var(--panel); stroke: var(--muted); stroke-width: 2; }
+.f-joint.live { stroke: var(--accent); stroke-dasharray: 4 3; }
+.fb { --k: var(--muted); position: absolute; overflow: hidden; padding: 8px 10px; background: var(--panel); border: 1px solid var(--border);
+  border-left: 4px solid var(--k); border-radius: 8px; cursor: pointer; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+.fb:hover, .fb.open { border-color: color-mix(in srgb, var(--k) 60%, var(--border)); border-left-color: var(--k); }
+.fb:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.fb.k-prompt { --k: var(--you); } .fb.k-model { --k: var(--accent); } .fb.k-compact { --k: var(--muted); }
+.fb.k-tool { --k: var(--purple); } .fb.k-ask { --k: var(--cyan); } .fb.k-agent, .fb.k-merge { --k: var(--yellow); }
+.fb.k-end { --k: var(--red); }
+.fb.k-prompt { background: color-mix(in srgb, var(--you) 9%, var(--panel)); }
+.fb.k-agent { background: color-mix(in srgb, var(--yellow) 8%, var(--panel)); }
+.fb.st-running { box-shadow: 0 0 0 1px var(--accent), 0 0 10px color-mix(in srgb, var(--accent) 35%, transparent); }
+.fb.st-failed { border-color: var(--red); }
+.fb.st-warn .fb-f, .fb.st-failed .fb-f { color: var(--red); }
+.fb-h { display: flex; align-items: center; gap: 6px; height: 20px; white-space: nowrap; }
+.fb-chip { flex: none; font-size: 9.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--k); }
+.fb-t { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.fb-n { flex: none; font: 11px var(--mono); color: var(--muted); }
+.fb-x { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; line-height: 17px; font-size: 12px; word-break: break-word; }
+.fb.k-tool .fb-x, .fb.k-model .fb-x { font-family: var(--mono); font-size: 11.5px; }
+.fb-f, .fb-d > div { height: 17px; line-height: 17px; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fb-d { margin-top: 4px; font-family: var(--mono); }
+.fb-d > div { font-family: var(--mono); font-size: 10.5px; }
 </style>
 </head>
 <body>
@@ -255,13 +298,17 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
 <section id="graphView" hidden>
   <div class="g-bar">
     <a class="btn" href="#/" title="Back to the list of sessions">← Sessions</a>
+    <span class="vswitch" role="group" aria-label="View">
+      <button id="vGraph" title="Graph: the agents, models and tools as icons, with arrows for what flows between them">Graph</button><button id="vFlow" title="Flow: the session top to bottom in time, as blocks, with subagents and parallel steps side by side">Flow</button>
+    </span>
     <select id="gSession" title="Switch session"></select>
     <span id="gTitle"></span><span id="gLive" class="live"></span>
     <span id="gTotals"></span>
-    <button id="gZoomOut" title="Zoom out">−</button><button id="gZoomIn" title="Zoom in">+</button>
-    <button id="gFit" title="Fit everything in view">Fit</button>
-    <button id="gArrange" aria-pressed="false" title="Auto-arrange: place the icons so that arrows cross as little as possible and run around icons, and keep doing it as new icons appear (dragging an icon turns it off)">Auto-arrange</button>
-    <button id="gReset" title="Forget the positions you dragged icons to">Reset layout</button>
+    <button id="fSide" class="flow-only" aria-pressed="false" title="Also show the model calls Claude Code makes on its own (session titles, prompt suggestions, web page summaries)">Side calls</button>
+    <button id="gZoomOut" class="graph-only" title="Zoom out">−</button><button id="gZoomIn" class="graph-only" title="Zoom in">+</button>
+    <button id="gFit" class="graph-only" title="Fit everything in view">Fit</button>
+    <button id="gArrange" class="graph-only" aria-pressed="false" title="Auto-arrange: place the icons so that arrows cross as little as possible and run around icons, and keep doing it as new icons appear (dragging an icon turns it off)">Auto-arrange</button>
+    <button id="gReset" class="graph-only" title="Forget the positions you dragged icons to">Reset layout</button>
   </div>
   <div id="gStage">
     <svg id="gSvg" xmlns="http://www.w3.org/2000/svg">
@@ -288,10 +335,21 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
     </div>
     <div id="gPanel" hidden></div>
   </div>
+  <div id="fStage">
+    <div class="f-legend">
+      <span><i style="--k:var(--you)"></i>your prompt</span><span><i style="--k:var(--accent)"></i>thinking (model calls)</span>
+      <span><i style="--k:var(--purple)"></i>action (tool calls)</span><span><i style="--k:var(--cyan)"></i>question to you</span>
+      <span><i style="--k:var(--yellow)"></i>subagent and its result</span><span><i class="jl"></i>parallel steps join</span>
+      <span>· click a block for its calls · steps in a row that do the same are merged · new steps never scroll the view</span>
+    </div>
+    <div id="fCanvas"></div>
+    <div id="fEmpty" class="empty" hidden></div>
+  </div>
 </section>
 
 <script src="/codex.js"></script>
 <script src="/graph.js"></script>
+<script src="/flow.js"></script>
 <script>
 'use strict';
 // ------------------------------------------------------------------ state
@@ -778,13 +836,20 @@ function showMore(all) { S.limit = all ? Infinity : S.limit + PAGE_SIZE; schedul
 function isSessionOpen(sid, idx) { return S.openSessions.has(sid) ? S.openSessions.get(sid) : idx === 0; }
 
 // ------------------------------------------------------------------ routes
-// #/ is the list of sessions; #/graph/<session id> is the visual view of one session.
+// #/ is the list of sessions; #/graph/<session id> and #/flow/<session id> are the two visual views
+// of one session (`graph` is true for both; `flow` tells the flow view).
 // An id that is not valid percent-encoding (typed or pasted by hand) is kept as written.
 function parseRoute(hash = location.hash) {
-  const m = hash.match(/^#\/graph\/(.+)$/);
+  const m = hash.match(/^#\/(graph|flow)\/(.+)$/);
   if (!m) return { graph: false };
-  try { return { graph: true, sid: decodeURIComponent(m[1]) }; } catch { return { graph: true, sid: m[1] }; }
+  const flow = m[1] === 'flow' ? { flow: true } : {};
+  try { return { graph: true, ...flow, sid: decodeURIComponent(m[2]) }; } catch { return { graph: true, ...flow, sid: m[2] }; }
 }
+// The visual view last shown (graph or flow): the ◎ Visual link of each session opens it.
+const VIEW_KEY = 'ccv.visual';
+function visualView() { try { return localStorage.getItem(VIEW_KEY) === 'flow' ? 'flow' : 'graph'; } catch { return 'graph'; } }
+function rememberView(view) { try { if (visualView() !== view) localStorage.setItem(VIEW_KEY, view); } catch { /* the choice just isn't kept */ } }
+const visualHref = (sid, view = visualView()) => `#/${view}/` + encodeURIComponent(sid);
 let route = parseRoute();
 let listScroll = 0, restoreScroll = false;
 window.addEventListener('hashchange', () => {
@@ -804,11 +869,21 @@ function render() {
   if (S.loaded && !list.length && !setupAutoDone) { setupAutoDone = true; if (!setupShown) toggleSetup(true, true); }
   if (list.length && setupAuto) toggleSetup(false);
   document.body.classList.toggle('route-graph', route.graph);
+  document.body.classList.toggle('route-flow', !!route.flow);
+  if (!route.flow) Flow.leave();
+
   document.getElementById('graphView').hidden = !route.graph;
   if (route.graph) {
     renderStats(list);
-    document.title = 'Visual · Coding Agent Inspector';
-    Graph.render(list, rootThread(route.sid));   // a Codex subagent's thread shows with its root
+    const view = route.flow ? 'flow' : 'graph';
+    rememberView(view);
+    for (const [id, v] of [['vGraph', 'graph'], ['vFlow', 'flow']]) {
+      const b = document.getElementById(id);
+      b.classList.toggle('on', v === view); b.setAttribute('aria-pressed', String(v === view));
+    }
+    document.title = (route.flow ? 'Flow' : 'Visual') + ' · Coding Agent Inspector';
+    // A Codex subagent's thread shows with its root.
+    (route.flow ? Flow : Graph).render(list, rootThread(route.sid));
     return;
   }
   document.title = 'Coding Agent Inspector';
@@ -910,7 +985,7 @@ function renderSessionHead(s, head) {
       s.refused ? el('span', { class: 'refused', title: 'Model calls that ended in a refusal (stop_reason "refusal"). Type "refused" in the filter to list them.' }, el('b', { text: s.refused }), ' refused') : null,
       s.discarded ? el('span', { class: 'discarded', title: 'Model calls whose response Claude Code discarded: the next request of the same agent went on without it (likely a stream cut off mid-response, for example by sleep). Type "discarded" in the filter to list them.' }, el('b', { text: s.discarded }), ' discarded') : null,
       s.fellBack ? el('span', { class: 'fellback', title: 'Model calls that a model refused and another model then answered (server-side fallback). Type "fallback" in the filter to list them.' }, el('b', { text: s.fellBack }), ' fallback') : null,
-      el('a', { class: 'btn', href: '#/graph/' + encodeURIComponent(s.id), title: 'Show this session as a diagram of agents, models and tools (Cmd/Ctrl-click: new tab)',
+      el('a', { class: 'btn', href: visualHref(s.id), title: 'Show this session as a diagram: a graph of its agents, models and tools, or a flow of its steps in time, whichever you viewed last (Cmd/Ctrl-click: new tab)',
         onclick: ev => ev.stopPropagation() }, '◎ Visual')));
 }
 
@@ -1291,6 +1366,10 @@ document.getElementById('collapseAll').addEventListener('click', () => { for (co
 document.getElementById('setupBtn').addEventListener('click', () => toggleSetup());
 document.getElementById('moreNext').addEventListener('click', () => showMore(false));
 document.getElementById('moreAll').addEventListener('click', () => showMore(true));
+// The visual views: switch between them, or to another session, staying in the same view.
+document.getElementById('gSession').addEventListener('change', ev => { location.hash = visualHref(ev.target.value, route.flow ? 'flow' : 'graph'); });
+document.getElementById('vGraph').addEventListener('click', () => { if (route.graph) location.hash = visualHref(route.sid, 'graph'); });
+document.getElementById('vFlow').addEventListener('click', () => { if (route.graph) location.hash = visualHref(route.sid, 'flow'); });
 setInterval(() => {
   if (route.graph) { scheduleRender(); return; }   // running/stopped states depend on the clock
   for (const s of S.sessions.values()) { const se = sessEls.get(s.id); if (se && !se.el.hidden && !s.dirty) renderSessionHead(s, se.head); }
