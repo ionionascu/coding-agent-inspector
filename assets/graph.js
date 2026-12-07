@@ -668,6 +668,33 @@ const Graph = (() => {
     return { toolUseId: tag('tool-use-id'), taskId: tag('task-id'), status, summary: tag('summary', true),
       end: !!status && !/^(running|pending|queued|started|in[_ ]progress)$/i.test(status) };
   }
+
+  // ------------------------------------------------------------ messages from agents
+  // A message another agent sent this one reaches it as a user_prompt that is not yours:
+  // <agent-message from="<agent id>">…</agent-message>. Seen in Claude Code 2.1.337, where a subagent
+  // ends by calling SubagentHandback with its report, which reaches the parent this way (framed by a
+  // "[Subagent hand-back] … The report follows:" note, the report indented). Older versions return
+  // the report as the Agent call's result and log neither, so nothing here is needed to read them.
+  const HANDBACK_TOOLS = new Set(['SubagentHandback']);
+  const HANDBACK_FRAME = /^\[Subagent hand-back\][\s\S]*?report follows:[^\n]*\n/i;
+  // The message a prompt carries: { from, text } (from: the sender's agent id, or null), or null
+  // for an ordinary prompt. Only the start of a long prompt reaches the browser: text keeps what arrived.
+  function agentMessage(prompt) {
+    const s = String(prompt ?? '').trimStart();
+    const open = s.match(/^<agent-message(?=[\s>])([^>]*)(>|$)/);
+    if (!open) return null;
+    const from = open[2] ? open[1].match(/\bfrom\s*=\s*(["'])([^"']*)\1/)?.[2] || null : null;
+    let text = open[2] ? s.slice(open[0].length) : '';
+    text = text.replace(/\s*<\/agent-message>\s*$/, '').replace(/^\n/, '');
+    if (HANDBACK_FRAME.test(text)) {
+      const lines = text.replace(HANDBACK_FRAME, '').split('\n');
+      // The report's lines are indented by the frame (two spaces): take that indent off again.
+      const ind = Math.min(...lines.filter(l => l.trim()).map(l => l.match(/^ */)[0].length));
+      text = lines.map(l => l.slice(Number.isFinite(ind) ? ind : 0)).join('\n');
+    }
+    return { from: from && canonAgent(from), text: text.trim() };
+  }
+
   // One field of a call's input, which sits on its tool_result. When the browser got the input cut
   // off before the field's value ended, the full event is read (fetched once): undefined until it
   // arrives, null if the fetch failed or the field is absent.
@@ -973,6 +1000,9 @@ const Graph = (() => {
           // that started the task (Agent calls keep theirs: their subagent tells how they end).
           const tn = taskNotice(a.prompt ?? a.prompt_text), tc = tn?.toolUseId && calls.get(tn.toolUseId);
           if (tc && !AGENT_TOOLS.has(tc.name)) { (tc.notices ||= []).push({ ...tn, e }); break; }
+          // Nor is a message from another agent: a subagent's hand-back rides on its result arrow,
+          // a SendMessage on its sender's message arrow.
+          if (agentMessage(a.prompt ?? a.prompt_text)) break;
           const u = node(USER, () => ({ kind: 'user' }));
           u.first = Math.min(u.first, e.ts_ms);
           u.list.push(e);
@@ -1069,12 +1099,13 @@ const Graph = (() => {
       const f = b.e.summary?.fingerprint;
       return f ? [b.who, b.e.attrs.query_source || '', f].join('|') : null;
     };
-    const lastAttempt = new Map();
+    const lastAttempt = new Map(), inflight = [];
     for (const b of bodies) { const k = sameReq(b); if (k) lastAttempt.set(k, b); }
     for (const b of bodies) {
       if (closed.has(b.id) || exited || now - b.e.ts_ms >= RUNNING_WINDOW) continue;
       const k = sameReq(b);
       if (k && lastAttempt.get(k) !== b) continue;
+      inflight.push(b);
       edge(b.who, modelNode(b.e.attrs.model || b.e.summary?.model, b.e.ts_ms).key, 'mout').inflight++;
       if (b.aid) agents.get(b.aid).inflight++;
     }
@@ -1109,6 +1140,9 @@ const Graph = (() => {
       if (c.bg && c.end) c.ok = c.ok !== false && /^completed$/i.test(c.end.status);
       else if (c.bg && c.ok !== false) c.bgRunning = sessionActive || (!exited && c.name === 'Monitor' && monitorLasts(c));
       if (c.name === 'SendMessage') { sendCalls.push(c); continue; }
+      // A subagent's hand-back is its result, which the result arrow shows: not a tool of its own,
+      // unless it was rejected and handed nothing back.
+      if (HANDBACK_TOOLS.has(c.name) && !c.rejected) continue;
       addToolCall(c);
     }
     // Whether a Monitor's own timeout has not passed yet (or is still being read).
@@ -1400,6 +1434,11 @@ const Graph = (() => {
           break;
       }
     }
+    // What the icons and arrows were built from, call by call, for the flow view (flow.js), which
+    // lays the same session out in time: its events (spans standing in for missing logs), who made
+    // each, the tool calls (merged decision and result, with their status), the model calls that
+    // ended (api_request / api_error) and those still in flight, and the calls Claude Code discarded.
+    g.facts = { evs, agentId, keyOf, agentName, now, calls: [...calls.values()], ends, inflight, discarded, rb2rq };
     return g;
   }
 
@@ -2101,10 +2140,9 @@ const Graph = (() => {
       if (G.arrange && G.model) { G.autoFit = true; G.arrSig = arrangeSig(G.model); arrangeTo(arrange(G.model, G.pos, true)); }
     });
     setArrange(G.arrange);
-    $('gSession').addEventListener('change', ev => { location.hash = '#/graph/' + encodeURIComponent(ev.target.value); });
     $('gPanel').addEventListener('pointerdown', ev => ev.stopPropagation());
     // Refit when the drawing area changes size: window resizes, and the Setup panel opening or closing.
-    new ResizeObserver(() => { if (G.autoFit && route.graph && G.model) fit(); }).observe(svg);
+    new ResizeObserver(() => { if (G.autoFit && route.graph && !route.flow && G.model) fit(); }).observe(svg);
   }
   function setArrange(on) {
     G.arrange = on;
@@ -2386,6 +2424,12 @@ const Graph = (() => {
     sel.value = sid;
   }
 
+  // The session's title and whether it is active, in the bar both visual views share.
+  function headline(s) {
+    $('gTitle').textContent = s ? (s.title ? oneLine(s.title, 120) : 'Session ' + s.id.slice(0, 8)) : '';
+    $('gLive').textContent = s && s.exited == null && Date.now() - s.last < 120000 ? '● active' : '';
+  }
+
   function render(list, sid) {
     bindOnce();
     if (sid !== G.sid) load(sid);
@@ -2396,7 +2440,7 @@ const Graph = (() => {
     if (!s) {
       G.model = null;
       drawNodes({ nodes: new Map() }); $('gEdges').replaceChildren(); $('gLabels').replaceChildren();
-      $('gTitle').textContent = ''; $('gLive').textContent = '';
+      headline(null);
       empty.hidden = false;
       empty.textContent = S.loaded ? 'No session with this id. It may have been deleted from data/.' : 'Loading…';
       return;
@@ -2416,8 +2460,7 @@ const Graph = (() => {
     const nAgents = [...g.nodes.values()].filter(n => n.kind === 'agent').length;
     const nModels = [...g.nodes.values()].filter(n => n.kind === 'model').length;
     const nTools = [...g.nodes.values()].filter(n => n.kind === 'tool').length;
-    $('gTitle').textContent = s.title ? oneLine(s.title, 120) : 'Session ' + s.id.slice(0, 8);
-    $('gLive').textContent = s.exited == null && Date.now() - s.last < 120000 ? '● active' : '';
+    headline(s);
     $('gTotals').textContent = `${plural(nAgents, 'subagent')} · ${plural(nModels, 'model')} · ${plural(nTools, 'tool group')} · ${plural(s.apis, 'API call')} · ${money(s.cost)}`;
     if (G.autoFit && g.nodes.size !== G.nodeCount) fit();
     else applyView();
@@ -2429,5 +2472,7 @@ const Graph = (() => {
   // graphEvents, canonAgent, shellEffects, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
   // supersededCalls, dismissedSuggestions, discardedCalls, discardedBodies, finishedTools, sentAt and exitedAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
-  return { ARR, render, buildGraph, taskNotice, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  // toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice and agentMessage are shared with the
+  // flow view (flow.js).
+  return { ARR, render, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

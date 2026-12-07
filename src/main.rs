@@ -36,6 +36,7 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 const MAX_BODY: usize = 512 * 1024 * 1024;
 const GRAPH_JS: &str = include_str!("../assets/graph.js");
 const CODEX_JS: &str = include_str!("../assets/codex.js");
+const FLOW_JS: &str = include_str!("../assets/flow.js");
 
 #[derive(Parser, Debug)]
 #[command(version, about)]
@@ -111,6 +112,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (
                     [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
                     GRAPH_JS,
+                )
+            }),
+        )
+        .route(
+            "/flow.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    FLOW_JS,
                 )
             }),
         )
