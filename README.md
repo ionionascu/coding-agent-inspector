@@ -4,15 +4,23 @@ By **Ion Ionascu** · [GitHub](https://github.com/ionionascu) · [LinkedIn](http
 
 *An independent project, not affiliated with or endorsed by Anthropic or OpenAI. Claude and Claude Code are trademarks of Anthropic. OpenAI and Codex are trademarks of OpenAI.*
 
-Watch a coding agent session live in your browser. Open a model call to inspect its prompt, response, token usage, and cost, or follow the session graph to see which agent called each tool. The inspector runs locally and reads OpenTelemetry events. **It supports Claude Code and Codex.** Codex logs less than Claude Code (no request or response bodies, no cost; see [Codex](#codex)), but its sessions are shown the same way.
-
-![Session list: Claude Code and Codex sessions on a small Python project, newest first, each marked with its agent. The Codex session that added retry_after() is expanded and lists its prompt, its model calls to gpt-6.2-astra with their tokens and duration, the subagent it spawned and the shell commands it ran, one of which failed.](docs/images/session-list.png)
-
-*Claude Code (✻) and Codex (`>_`) sessions in one list, newest first, with the Codex session expanded. Each model call shows the model, the tools it asked for, its tokens (cache in brackets) and duration. Tool rows show the command, whether it was approved, and its result: the `cat` of a file that didn't exist yet failed with exit code 1. Codex logs no cost, so its sessions say **no cost**.*
+See what your coding agent is doing, live in your browser: every prompt you type, every call it makes to a model, every tool it runs and every subagent it starts, with their tokens and cost. **It supports Claude Code and Codex.** The inspector runs on your own computer and reads the OpenTelemetry events the agent sends it. Codex logs less than Claude Code (no request or response bodies, no cost; see [Codex](#codex)), but its sessions are shown the same way.
 
 ![Session graph, auto-arranged: Claude Code with your prompts and its replies, its calls to Opus 5.5, its Terminal, Read files, Search files and Write / edit files tools, and a general-purpose subagent that wrote the tests.](docs/images/session-graph.png)
 
-*A Claude Code session with Auto-arrange on. Claude Code wrote the code while a general-purpose subagent, below, wrote its tests. Both called Opus 5.5 and the same tools. Grey arrows lead from the Terminal to the files its commands name.*
+*The **graph** shows who talks to whom. In this Claude Code session, Claude Code wrote the code while a general-purpose subagent, below, wrote its tests. Both called Opus 5.5 and the same tools, and each arrow counts the tokens or calls that went along it. Grey arrows lead from the Terminal to the files its commands name.*
+
+![Session flow, top to bottom: your prompt, Claude Code's first model call asking for three Agent calls and two reads, then four lanes side by side. Claude Code's own lane reads README.md and pyproject.toml and runs the tests, and three general-purpose subagents each read and review one file of the package. The lanes meet at a join circle above a block with the three subagents' results, followed by Claude Code's summary.](docs/images/session-flow.png)
+
+*The **flow** shows what happened when, top to bottom. This Claude Code session started three general-purpose subagents at once, each reviewing one file of the package for thread safety, while it read two files and ran the tests itself. Each subagent runs in its own dashed lane beside Claude Code's, and all four meet at one join circle before the result block. Two reads in a row merge into one block, marked ×2.*
+
+![Session list: Claude Code and Codex sessions on a small Python project, newest first, each marked with its agent. The Codex session that added retry_after() is expanded and lists its prompt, its model calls to gpt-6.2-astra with their tokens and duration, the subagent it spawned and the shell commands it ran, one of which failed.](docs/images/session-list.png)
+
+*The **session list** shows every session, newest first, marked with its agent: Claude Code (✻) or Codex (`>_`). Here the Codex session is expanded. Each model call shows the model, the tools it asked for, its tokens (cache in brackets) and duration. Tool rows show the command, whether it was approved, and its result: the `cat` of a file that didn't exist yet failed with exit code 1. Click a row to open its details, such as a model call's full request and response. Codex logs no cost, so its sessions say **no cost**.*
+
+![Session graph of a Codex session, auto-arranged: Codex with your prompt and its reply, its calls to the gpt-6.2-astra model, the Terminal, Code mode scripts, Write / edit files and send_message tools, and a boundary_review subagent it spawned, marked done.](docs/images/session-graph-codex.png)
+
+*A **Codex** session in the graph. Codex spawned a `boundary_review` subagent to review its change while it worked, and both agents called the same GPT model. Code mode scripts run several tool calls at once, and the red counts are commands that exited non-zero.*
 
 **Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.337**, **Codex CLI 0.174.0** and **Firefox 161.0.1**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
 
@@ -289,11 +297,7 @@ log_sse_deltas = false
 max_bytes = 65536
 ```
 
-Codex sessions are shown the same way as Claude Code's: the same rows, details and diagram, with Codex's `>_` mark in the list and on its icons, its icon in the diagram in Codex's colour rather than Claude Code's orange, and **gpt** on the icons of GPT models.
-
-![Session graph of a Codex session, auto-arranged: Codex with your prompt and its reply, its calls to the gpt-6.2-astra model, the Terminal, Code mode scripts, Write / edit files and send_message tools, and a boundary_review subagent it spawned, marked done.](docs/images/session-graph-codex.png)
-
-*A Codex session that spawned a `boundary_review` subagent to review its change while it worked. Both agents call the same GPT model. Code mode scripts run several tool calls at once, and the red counts are commands that exited non-zero.*
+Codex sessions are shown the same way as Claude Code's: the same rows, details and diagram, with Codex's `>_` mark in the list and on its icons, its icon in the diagram in Codex's colour rather than Claude Code's orange, and **gpt** on the icons of GPT models (see the last screenshot at the top).
 
 Codex logs different things, so some parts differ:
 
@@ -390,11 +394,7 @@ The **Graph** (`#/graph/<session id>`) shows who talks to whom:
 - Drag icons to move them (positions are kept per session in the browser), drag the background to pan, scroll to zoom, click an icon for details. **Reset layout** forgets the positions.
 - **Auto-arrange** (next to **Fit**) is a switch. While it is on, the view places the icons on a grid so that arrows cross as little as possible and don't run through icons or their labels, and the labels on the arrows don't cover icons or each other, keeping the drawing compact. It arranges again whenever a new icon or link appears, moving only the icons it has to. **You** always stays in the grid cell just left of Claude Code, including after **Reset layout** or when you turn the switch back on. Dense sessions, where many agents use the same tools, can't always reach zero crossings. Arranging runs in the page, so each arrangement stops after a fixed amount of work (about a second and a half on a recent laptop): a very large session may stay more tangled, and arranging it again may still move some icons. Dragging an icon turns the switch off, so your layout stays. The browser remembers the switch for all sessions.
 
-The **Flow** (`#/flow/<session id>`) shows what happened when, as a vertical block diagram centred in the view, with an arrow from each step to the next:
-
-![Session flow, top to bottom: your prompt, Claude Code's first model call asking for three Agent calls and two reads, then four lanes side by side. Claude Code's own lane reads README.md and pyproject.toml and runs the tests, and three general-purpose subagents each read and review one file of the package. The lanes meet at a join circle above a block with the three subagents' results, followed by Claude Code's summary.](docs/images/session-flow.png)
-
-*A Claude Code session that started three general-purpose subagents at once, each reviewing one file of the package for thread safety, while it read two files and ran the tests itself. Each subagent runs in its own dashed lane beside Claude Code's, and all four meet at one join circle before the result block. Two reads in a row merge into one block, marked ×2.*
+The **Flow** (`#/flow/<session id>`) shows what happened when, as a vertical block diagram centred in the view, with an arrow from each step to the next (see the second screenshot at the top).
 
 - Your first prompt is on top. Under it, in the order they happened: **thinking** blocks (model calls, labelled with the agent and model), **action** blocks (tool calls, in the same groups as the graph's tool icons), **questions to you** (`AskUserQuestion`, a plan for approval), **subagents** and, after `/exit`, `/quit` or `/clear`, the **end** of the session. Files show only when the agent read or wrote them with its own tools, not when the view guesses them from a terminal command.
 - Steps in a row that do the same merge into one block, marked ×N: three terminal commands one after another, or turns of the agent's loop that repeat (thinking → terminal → thinking → terminal reads as thinking ×2 → terminal ×2).
