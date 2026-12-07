@@ -1,3 +1,4 @@
+mod codex;
 mod model;
 mod otlp;
 mod store;
@@ -34,6 +35,7 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 /// compressed body cannot expand without bound in memory.
 const MAX_BODY: usize = 512 * 1024 * 1024;
 const GRAPH_JS: &str = include_str!("../assets/graph.js");
+const CODEX_JS: &str = include_str!("../assets/codex.js");
 
 #[derive(Parser, Debug)]
 #[command(version, about)]
@@ -44,7 +46,8 @@ struct Args {
     /// Port of the web UI.
     #[arg(long, default_value_t = 7070)]
     ui_port: u16,
-    /// Port of the OTLP/HTTP receiver (point Claude Code's OTEL_EXPORTER_OTLP_ENDPOINT here).
+    /// Port of the OTLP/HTTP receiver (point Claude Code's OTEL_EXPORTER_OTLP_ENDPOINT, or
+    /// Codex's otel.exporter, here).
     #[arg(long, default_value_t = 4318)]
     otlp_port: u16,
     /// Folder where received events are stored (and loaded from on start).
@@ -67,6 +70,8 @@ struct AppState {
     otlp_endpoint: String,
     /// Origins allowed to open the websocket (the UI's own addresses).
     ui_origins: HashSet<String>,
+    /// Sessions of Codex agent-to-agent messages (see codex.rs).
+    messages: codex::Messages,
 }
 
 type St = State<Arc<AppState>>;
@@ -95,6 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         data_dir: data_dir.clone(),
         otlp_endpoint: otlp_endpoint.clone(),
         ui_origins,
+        messages: store.with_events(|evs| codex::Messages::new(evs.iter().map(|e| &**e))),
     });
 
     let ui = Router::new()
@@ -105,6 +111,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (
                     [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
                     GRAPH_JS,
+                )
+            }),
+        )
+        .route(
+            "/codex.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    CODEX_JS,
                 )
             }),
         )
@@ -146,6 +161,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!();
     for (k, v) in env_vars(&otlp_endpoint, &raw_dir) {
         println!("  export {k}={v}");
+    }
+    println!();
+    println!(
+        "Run Codex with these settings (in the [otel] table of ~/.codex/config.toml, or each as -c key=value):"
+    );
+    println!();
+    for (k, v) in codex_settings(&otlp_endpoint) {
+        println!("  -c '{k}={v}'");
     }
     println!();
 
@@ -257,10 +280,60 @@ fn env_vars(endpoint: &str, raw_dir: &Path) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Codex settings that send its logs here, as `otel.<key>` and a TOML value: `-c key=value` on
+/// the command line, or the same keys in the `[otel]` table of ~/.codex/config.toml. Codex's
+/// OTLP/HTTP exporter posts to the endpoint as given, so it names the logs path. Codex has no
+/// raw API bodies to log. Tool results are cut at `max_bytes` (2 KiB by default), and SSE
+/// deltas are not needed. Traces stay off: Codex's spans trace its internals, mostly without a
+/// conversation id (see the README).
+fn codex_settings(endpoint: &str) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "otel.exporter",
+            format!(
+                "{{otlp-http={{endpoint=\"{}/v1/logs\",protocol=\"binary\"}}}}",
+                endpoint.trim_end_matches('/')
+            ),
+        ),
+        ("otel.log_user_prompt", "true".into()),
+        ("otel.log_agent_responses", "true".into()),
+        ("otel.log_sse_deltas", "false".into()),
+        ("otel.tool_result.max_bytes", "65536".into()),
+    ]
+}
+
+/// The same settings as a `[otel]` table for ~/.codex/config.toml.
+fn codex_toml(endpoint: &str) -> String {
+    let mut out = String::from("[otel]\n");
+    let mut tool = Vec::new();
+    for (k, v) in codex_settings(endpoint) {
+        let k = k.trim_start_matches("otel.");
+        if let Some(sub) = k.strip_prefix("tool_result.") {
+            tool.push(format!("{sub} = {v}"));
+        } else if k == "exporter" {
+            // An inline table, written with spaces as the Codex docs do.
+            out += &format!(
+                "exporter = {{ otlp-http = {{ endpoint = \"{}/v1/logs\", protocol = \"binary\" }} }}\n",
+                endpoint.trim_end_matches('/')
+            );
+        } else {
+            out += &format!("{k} = {v}\n");
+        }
+    }
+    if !tool.is_empty() {
+        out += &format!("\n[otel.tool_result]\n{}\n", tool.join("\n"));
+    }
+    out
+}
+
 // ---------------- UI server ----------------
 
 async fn info(State(st): St) -> Json<Value> {
     let env: serde_json::Map<String, Value> = env_vars(&st.otlp_endpoint, &st.raw_dir)
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), Value::String(v)))
+        .collect();
+    let codex: serde_json::Map<String, Value> = codex_settings(&st.otlp_endpoint)
         .into_iter()
         .map(|(k, v)| (k.to_string(), Value::String(v)))
         .collect();
@@ -269,6 +342,8 @@ async fn info(State(st): St) -> Json<Value> {
         "data_dir": st.data_dir,
         "raw_dir": st.raw_dir,
         "env": env,
+        "codex": codex,
+        "codex_toml": codex_toml(&st.otlp_endpoint),
     }))
 }
 
@@ -460,11 +535,10 @@ async fn otlp_logs(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
         Err(e) => return otlp_err(e),
     };
     let now = now_ms();
-    let mut events = Vec::with_capacity(raws.len());
-    for r in raws {
-        let mut e = model::from_log(r, now);
-        attach_payload(&mut e, &st.raw_dir).await;
-        events.push(e);
+    let mut events: Vec<Event> = raws.into_iter().map(|r| model::from_log(r, now)).collect();
+    st.messages.resolve_batch(&mut events);
+    for e in &mut events {
+        attach_payload(e, &st.raw_dir).await;
     }
     log_batch("logs", &events);
     match st.store.add(events).await {
@@ -855,6 +929,37 @@ mod tests {
         assert_eq!(v["OTEL_EXPORTER_OTLP_ENDPOINT"], "http://h:1");
         assert_eq!(v["OTEL_LOG_RAW_API_BODIES"], "file:/r");
         assert_eq!(v["CLAUDE_CODE_ENABLE_TELEMETRY"], "1");
+    }
+
+    #[test]
+    fn codex_settings_send_its_logs_to_the_logs_path() {
+        let v: std::collections::HashMap<_, _> =
+            codex_settings("http://h:1/").into_iter().collect();
+        assert_eq!(
+            v["otel.exporter"],
+            r#"{otlp-http={endpoint="http://h:1/v1/logs",protocol="binary"}}"#
+        );
+        assert_eq!(v["otel.log_user_prompt"], "true");
+        assert_eq!(v["otel.log_agent_responses"], "true");
+        assert_eq!(v["otel.log_sse_deltas"], "false");
+        assert_eq!(v["otel.tool_result.max_bytes"], "65536");
+        // No trace exporter: Codex's spans are left out.
+        assert!(!v.keys().any(|k| k.contains("trace")));
+    }
+
+    #[test]
+    fn codex_toml_holds_the_same_settings() {
+        let t = codex_toml("http://h:1");
+        assert_eq!(
+            t,
+            "[otel]\n\
+             exporter = { otlp-http = { endpoint = \"http://h:1/v1/logs\", protocol = \"binary\" } }\n\
+             log_user_prompt = true\n\
+             log_agent_responses = true\n\
+             log_sse_deltas = false\n\
+             \n[otel.tool_result]\n\
+             max_bytes = 65536\n"
+        );
     }
 
     #[test]

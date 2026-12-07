@@ -2,9 +2,9 @@
 
 By **Ion Ionascu** · [GitHub](https://github.com/ionionascu) · [LinkedIn](https://www.linkedin.com/in/ionionascu/)
 
-*An independent project, not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic.*
+*An independent project, not affiliated with or endorsed by Anthropic or OpenAI. Claude and Claude Code are trademarks of Anthropic. OpenAI and Codex are trademarks of OpenAI.*
 
-Watch a coding agent session live in your browser. Open a model call to inspect its prompt, response, token usage, and cost, or follow the session graph to see which agent called each tool. The inspector runs locally and reads OpenTelemetry events. **Claude Code is the only supported agent in this alpha.**
+Watch a coding agent session live in your browser. Open a model call to inspect its prompt, response, token usage, and cost, or follow the session graph to see which agent called each tool. The inspector runs locally and reads OpenTelemetry events. **It supports Claude Code and Codex.** Codex logs less than Claude Code (no request or response bodies, no cost; see [Codex](#codex)), but its sessions are shown the same way.
 
 ![Session list: three sessions, newest first. The third is expanded and lists its prompt, the model calls to Haiku 5.5 and Opus 5.5 with their tokens, cost and duration, and the Bash tool calls between them.](docs/images/session-list.png)
 
@@ -14,9 +14,9 @@ Watch a coding agent session live in your browser. Open a model call to inspect 
 
 *A session with Auto-arrange on. Claude Code sends most of its calls to Opus 5.5 and one to Haiku 5.5, and mostly works in the terminal. Grey arrows lead from the Terminal to the files and URLs its commands name.*
 
-**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.335** and **Firefox**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
+**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.335**, **Codex CLI 0.174.0** and **Firefox**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
 
-If you [report an issue](https://github.com/ionionascu/coding-agent-inspector/issues), include your OS, browser, Claude Code version, and inspector version. Use synthetic examples when sharing prompts, tool output, or screenshots.
+If you [report an issue](https://github.com/ionionascu/coding-agent-inspector/issues), include your OS, browser, Claude Code or Codex version, and inspector version. Use synthetic examples when sharing prompts, tool output, or screenshots.
 
 ## Run your first session
 
@@ -181,7 +181,7 @@ Open <http://127.0.0.1:7070>. In a **second terminal**, change into the project 
 & "$HOME/coding-agent-inspector-src/claude-with-inspector.cmd"         # Windows PowerShell
 ```
 
-Then continue with [See your first call](#see-your-first-call). Captured data goes to `data/` in the source folder, which Git ignores. For server options, pass `--help` to the executable.
+For Codex, run `codex-with-inspector.sh` (or `.cmd`) from the same folder instead (see [Codex](#codex)). Then continue with [See your first call](#see-your-first-call). Captured data goes to `data/` in the source folder, which Git ignores. For server options, pass `--help` to the executable.
 
 ### Update a source build
 
@@ -264,6 +264,47 @@ The settings apply to Claude processes started after you save the file. Run plai
 - **Start the inspector first, every time.** While it isn't running, Claude Code can't deliver events and they are lost, but it still writes raw body files to the folder above (see [What is and isn't captured](#what-is-and-isnt-captured)).
 - **To turn it off**, remove these keys from the `env` block and restart Claude Code.
 
+## Codex
+
+The inspector also shows [Codex CLI](https://developers.openai.com/codex/cli) sessions, from the events Codex exports with its `otel` settings. Start the inspector as above, then in a second terminal, in your project, run the Codex launcher from the inspector folder (it passes your arguments on to `codex`):
+
+```sh
+"$HOME/coding-agent-inspector/codex-with-inspector.sh"            # macOS or Linux
+```
+
+```powershell
+& "$HOME/coding-agent-inspector/codex-with-inspector.cmd"         # Windows PowerShell
+```
+
+The launcher sets Codex's settings for that one process with `-c`. To set them yourself, pass the same `-c` options, which the server prints at startup and **Setup** shows. To capture every Codex session, put them in `~/.codex/config.toml` (`%USERPROFILE%\.codex\config.toml` on Windows). An existing `[otel]` table takes these keys rather than a second table:
+
+```toml
+[otel]
+exporter = { otlp-http = { endpoint = "http://127.0.0.1:4318/v1/logs", protocol = "binary" } }
+log_user_prompt = true
+log_agent_responses = true
+log_sse_deltas = false
+
+[otel.tool_result]
+max_bytes = 65536
+```
+
+Codex sessions are shown the same way as Claude Code's: the same rows, details and diagram, with Codex's `>_` mark in the list and on its icons, its icon in the diagram in Codex's colour rather than Claude Code's orange, and **gpt** on the icons of GPT models. Codex logs different things, so some parts differ:
+
+- **No request or response bodies, so no Request or Response tabs.** A model call shows its model, tokens, duration, the tools it asked for and the agent's answer (`log_agent_responses`). Calls whose response Codex discarded can't be detected.
+- **No cost.** Codex logs tokens but no price, so its sessions show **no cost** rather than a guess or `$0`, and the total at the top counts them apart (for example *$0.500 + 1 session with no cost logged*). A cost is shown only if Codex logs one (`usage.estimated_usd`).
+- **Tokens:** OpenAI counts cached tokens as part of the input. The inspector shows them as cache reads, apart from the uncached input, as for Claude Code.
+- **Logs only.** Codex's trace spans describe its internals, and many carry no conversation id, so the launcher leaves them off. Spans sent anyway are stored, and those with a conversation id are listed when you tick **spans**.
+- **Subagents** run in threads of their own. The page shows each one inside the conversation that started it, under the agent that spawned it, paired with its `spawn_agent` call. The messages between agents are encrypted, so the subagent is named by its task name.
+- **Code mode:** when the model runs a script (`exec`), the script is one call under **Code mode scripts**, and each tool it calls is a call of its own.
+- **Warm-up:** Codex sends a small request when a conversation starts. Its row is marked `warmup`.
+- **Interrupted calls:** a request with no logged end is shown as interrupted once its thread sends a new one, even if that one fails.
+- **Failed commands:** Codex logs a terminal command that exits non-zero as a success. The inspector counts it as failed, showing the exit code, including when `write_stdin` reports the exit of a command that was still running.
+- **Tool output** is cut to `otel.tool_result.max_bytes` (Codex's default is 2048 bytes; the launcher sets 64 KiB).
+- **No session end.** Codex logs no exit, so a session is active until 2 minutes after its last event.
+
+Codex's own start-up and connection events, and events that belong to no conversation, are minor events, hidden until you tick **minor events**. See [Codex's OpenTelemetry settings](https://developers.openai.com/codex/config-advanced#observability-and-telemetry) for what it can export.
+
 ## Data
 
 Captured events and raw bodies can contain source code, file paths, shell commands, or credentials from a session. Git ignores the default `data/` directory. If you set `--data-dir` or `--raw-bodies-dir`, keep those paths outside the checkout or add them to your local Git excludes.
@@ -286,7 +327,7 @@ The inspector shows the events that Claude Code sends to it over OTLP, and nothi
 - **Claude Code logs no session end.** The only signs are `/exit` (or `/quit`) and `/clear`, logged as prompts. After `/clear`, the conversation continues as a new session. After either, the session is no longer marked active, and calls and background tasks that never logged an end show as ended by the exit. A later event, such as a `/restart` or a resumed session, makes the session live again. A session that ends without either, for example when the terminal is closed, stays **● active** in its header for 2 minutes after its last event. In the [visual view](#visual-view), its open calls and background tasks show as running for 10 minutes after its last event. In the list, calls with no end keep waiting.
 - **Metrics are accepted but not shown.**
 
-See [Claude Code monitoring](https://code.claude.com/docs/en/monitoring-usage) for the full list of events.
+See [Claude Code monitoring](https://code.claude.com/docs/en/monitoring-usage) for the full list of events. For Codex, see [Codex](#codex).
 
 ## UI
 
@@ -309,7 +350,7 @@ See [Claude Code monitoring](https://code.claude.com/docs/en/monitoring-usage) f
 
 Each session header has a **◎ Visual** link (Cmd/Ctrl-click opens it in a new tab). It draws the session as a diagram and updates live while the session runs:
 
-- **Claude Code** in the middle, **You** on its left in the same row, so your prompts run straight across (prompts in, replies out). You is the only solid icon: a blue disc with a faint ring.
+- **Claude Code** (or **Codex**) in the middle, **You** on its left in the same row, so your prompts run straight across (prompts in, replies out). You is the only solid icon: a blue disc with a faint ring.
 - One icon per **model**. Each agent has a pair of arrows to it: tokens sent (uncached input + cache read + cache write) and tokens received (output), summed over all its calls. Hover an arrow for the breakdown and cost. Refusals are counted apart from errors: *🚫 N refused* (the call ended in a refusal) and *↪ N to fallback* (another model answered), on the model that refused. So are responses Claude Code discarded: *⚠ N discarded*, on the model and on the arrow of the agent that made the call (see **discarded** under [UI](#ui)). A subagent served by more than one model shows *↪ switched model*. Click a model icon to list its calls, newest first (the latest 40, with **Show more** for the rest). Each shows the agent that made it, its query source, tokens, cost, duration, stop reason and a preview of the response and of the last user message. Errors, refusals, discarded responses and calls still waiting for a response are listed too. Click a call, or press Enter or Space on it, to open the same Overview, Request, Response and Raw JSON tabs that its row has in the list. What you expand or scroll in an open call stays as it is while new events arrive. Only scroll positions are lost when newer calls push the call behind **Show more**.
 - One icon per **subagent**, placed under the agent that started it, with a *spawn* arrow and a *result* arrow (dashed while it still runs). Finished subagents stay, marked ✓. A subagent is finished when its `subagent_completed` event is newer than its latest activity, so a subagent resumed under the same id (for example by `SendMessage`) runs again. It stays under the agent that started it, even when another agent resumes it (Claude Code's `parent_agent_id` then names the resumer). The resume shows as that agent's message arrow. A background launch returns its Agent call at once, so that result doesn't count as the subagent finishing.
 - `SendMessage` to a subagent, addressed by its id or by the `name` its Agent call gave it, or to the main session (`to: "main"`), adds a message to the arrow between the two agents. A message to the agent that started the sender is counted on the sender's result arrow.

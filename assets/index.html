@@ -44,6 +44,11 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .caret { color: var(--muted); width: 12px; transition: transform .1s; }
 .session.open .caret { transform: rotate(90deg); }
 .s-title { flex: 1; min-width: 0; }
+.agent { flex: none; display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; font: 600 12px/1 var(--mono);
+  color: var(--ag); background: color-mix(in srgb, var(--ag) 14%, var(--panel)); border: 1px solid color-mix(in srgb, var(--ag) 55%, transparent); }
+.agent.a-claude { --ag: var(--accent); font-size: 15px; } .agent.a-codex { --ag: var(--text); font-size: 10px; letter-spacing: -1px; }
+.agent.a-gemini { --ag: var(--blue); font-size: 13px; } .agent.a-other { --ag: var(--purple); }
+.agent.a-unknown { --ag: var(--muted); border-style: dashed; }
 .s-title .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .s-title .m { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .live { color: var(--green); font-size: 11px; margin-left: 6px; }
@@ -177,7 +182,10 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
 .gn .halo { fill: transparent; stroke: none; }
 .gn:hover .halo, .gn.sel .halo { fill: color-mix(in srgb, var(--accent) 14%, transparent); stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 3 3; }
 .gn .body { fill: var(--panel); stroke: var(--border); stroke-width: 2; }
-.gn.k-main .body { stroke: var(--accent); stroke-width: 3; fill: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
+/* The main icon in its agent's colour, as the agent's badge in the session list: Claude Code's accent, Codex's text colour. */
+.gn.k-main { --ag: var(--accent); }
+.gn.k-main.m-codex { --ag: var(--text); }
+.gn.k-main .body { stroke: var(--ag); stroke-width: 3; fill: color-mix(in srgb, var(--ag) 10%, var(--panel)); }
 .gn.k-tool .body { stroke: var(--purple); fill: color-mix(in srgb, var(--purple) 8%, var(--panel)); }
 /* You: a solid disc with a faint ring, so it stands out among the outlined icons without moving. */
 .gn.k-user .body { fill: var(--you); stroke: var(--you); }
@@ -186,6 +194,7 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
 .gn .icon { fill: none; stroke: var(--text); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .gn.k-user .icon { stroke: var(--you-ink); stroke-width: 2.2; }
 .gn .model-ini { font: 700 24px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; }
+.gn .model-ini.wide { font-size: 20px; }
 .gn .lbl { fill: var(--text); font-size: 12.5px; font-weight: 600; text-anchor: middle; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; }
 .gn.k-user .lbl { fill: var(--you); }
 .gn .sub { fill: var(--muted); font-size: 11px; text-anchor: middle; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; }
@@ -234,7 +243,7 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
   <span class="spacer"></span>
   <input id="q" class="list-only" type="search" placeholder="Filter (text, tool, model, session id)…">
   <label class="chk list-only" title="Show trace spans that are not attached to an API call or tool row"><input type="checkbox" id="showSpans"> spans</label>
-  <label class="chk list-only" title="Also show low-level events (plugin/MCP/hook/settings)"><input type="checkbox" id="showAll"> minor events</label>
+  <label class="chk list-only" title="Also show low-level events (plugin/MCP/hook/settings, Codex start-up and transport)"><input type="checkbox" id="showAll"> minor events</label>
   <button id="expandAll" class="list-only">Expand all</button>
   <button id="collapseAll" class="list-only">Collapse all</button>
   <button id="setupBtn">Setup</button>
@@ -242,7 +251,7 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
 <div id="setup" hidden></div>
 <main id="sessions"></main>
 <div id="more" hidden><span id="moreText"></span><button id="moreNext"></button><button id="moreAll"></button></div>
-<div id="empty" class="empty" hidden>No data yet. Start Claude Code with the environment variables from <b>Setup</b>.</div>
+<div id="empty" class="empty" hidden>No data yet. Start Claude Code or Codex with the settings from <b>Setup</b>.</div>
 <section id="graphView" hidden>
   <div class="g-bar">
     <a class="btn" href="#/" title="Back to the list of sessions">← Sessions</a>
@@ -281,6 +290,7 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
   </div>
 </section>
 
+<script src="/codex.js"></script>
 <script src="/graph.js"></script>
 <script>
 'use strict';
@@ -294,6 +304,9 @@ const S = {
   full: new Map(),            // id -> full event (promise or value)
   q: '', showSpans: false, showAll: false, live: false,
   limit: 20,                  // the list shows at most this many sessions (newest first); "Show more" raises it
+  threadParent: new Map(),    // Codex subagent thread -> the thread that spawned it (see addEvents)
+  msgThread: new Map(),       // Codex message (communication_id) -> the session its send was filed under
+  strayReceives: new Map(),   // Codex message -> its receive, filed under no session before its send came
 };
 const PAGE_SIZE = 20;
 const sessEls = new Map();    // sid -> {el, head, body}
@@ -330,19 +343,85 @@ function stripReminders(s) { return String(s).replace(/<system-reminder>[\s\S]*?
 
 const STD_KEYS = new Set(['session.id', 'event.name', 'event.timestamp', 'event.sequence', 'prompt.id', 'terminal.type', 'organization.id',
   'user.id', 'user.email', 'user.account_uuid', 'user.account_id', 'app.version', 'app.entrypoint', 'otel.scope', 'otel.severity',
-  'workspace.host_paths', 'ccr.session.id', 'span.type']);
-const isStd = k => STD_KEYS.has(k) || k.startsWith('vcs.') || k.startsWith('user.') || k.startsWith('anthropic.');
+  'workspace.host_paths', 'ccr.session.id', 'span.type',
+  'conversation.id', 'auth_mode', 'originator', 'slug']);   // on every Codex event
+const isStd = k => STD_KEYS.has(k) || k.startsWith('vcs.') || k.startsWith('user.') || k.startsWith('anthropic.') || k.startsWith('auth.');
 
 // ------------------------------------------------------------------ model
+const UNKNOWN_SESSION = 'unknown';   // the server's session for events that name none (model::UNKNOWN_SESSION)
+function sessionFor(sid) {
+  let s = S.sessions.get(sid);
+  if (!s) { s = { id: sid, events: [], dirty: true }; S.sessions.set(sid, s); }
+  return s;
+}
 function addEvents(list) {
-  for (const e of list) {
-    if (S.events.has(e.id)) continue;
+  const fresh = list.filter(e => !S.events.has(e.id));
+  // Codex thread links are accepted in the order they arrived, the first for each thread winning
+  // (linkThread). A snapshot after a restart comes sorted by time, so arrival decides, live or
+  // not: received_ms, then the order the store accepted them in (ingest_seq, which tells apart
+  // batches of the same millisecond), so a subagent keeps its parent across restarts. (Events
+  // stored before ingest_seq was kept have none: the difference is NaN, and time decides.)
+  const arrived = (a, b) => a.received_ms - b.received_ms || a.ingest_seq - b.ingest_seq || a.ts_ms - b.ts_ms || a.id - b.id;
+  for (const e of fresh.filter(Codex.threadLink).sort(arrived)) {
+    const link = Codex.threadLink(e);
+    linkThread(link.child, link.parent);
+  }
+  for (const e of fresh) {
     S.events.set(e.id, e);
-    let s = S.sessions.get(e.session_id);
-    if (!s) { s = { id: e.session_id, events: [], dirty: true }; S.sessions.set(e.session_id, s); }
+    const s = sessionFor(rootThread(placeMessage(e)));
     s.events.push(e); s.dirty = true;
   }
   scheduleRender();
+}
+// The session a Codex message event goes in. The server files a message's receive (which names
+// only the message) with its send, but cannot when the receive arrives first: such a receive waits
+// under no session, and moves to its send's conversation once the send is here.
+function placeMessage(e) {
+  const id = e.name === 'codex.agent_communication' ? e.attrs?.communication_id : null;
+  if (!id) return e.session_id;
+  if (e.session_id !== UNKNOWN_SESSION) {
+    S.msgThread.set(id, e.session_id);
+    const stray = S.strayReceives.get(id);
+    if (stray) {
+      S.strayReceives.delete(id);
+      const from = S.sessions.get(rootThread(UNKNOWN_SESSION));
+      if (from) {
+        from.events = from.events.filter(x => x !== stray); from.dirty = true;
+        if (!from.events.length) dropSession(from.id);
+      }
+      const to = sessionFor(rootThread(e.session_id));
+      to.events.push(stray); to.dirty = true;
+    }
+    return e.session_id;
+  }
+  if (S.msgThread.has(id)) return S.msgThread.get(id);
+  S.strayReceives.set(id, e);
+  return e.session_id;
+}
+
+// A Codex subagent runs in a thread of its own, stored as a session of its own. Its events are
+// shown with the conversation that spawned it, as Claude Code's subagents are: a thread's session
+// is its root thread's. A link found after the subagent's first events moves them over.
+function rootThread(sid) {
+  const seen = new Set([sid]);
+  for (let p = S.threadParent.get(sid); p != null && !seen.has(p); p = S.threadParent.get(p)) { seen.add(p); sid = p; }
+  return sid;
+}
+function linkThread(child, parent) {
+  if (S.threadParent.has(child) || rootThread(parent) === child) return;   // the first link wins; no cycles
+  S.threadParent.set(child, parent);
+  const from = S.sessions.get(child);
+  if (!from) return;
+  const s = sessionFor(rootThread(child));
+  s.events.push(...from.events); s.dirty = true;
+  dropSession(child);
+}
+// Forgets a session whose events went to another, and takes its element out of the list.
+function dropSession(sid) {
+  S.sessions.delete(sid);
+  const se = sessEls.get(sid);
+  if (se) { se.el.remove(); sessEls.delete(sid); }
+  for (const k of [...rowEls.keys()]) if (k.startsWith(sid + '|')) rowEls.delete(k);
 }
 
 function evKey(e) { return [e.ts_ms, e.seq ?? 0, e.id]; }
@@ -353,14 +432,16 @@ const TOOL_EVENTS = new Set(['tool_decision', 'tool_result']);
 
 function buildSession(s) {
   s.events.sort(cmpEv);
+  // The events in the page's terms: Codex's are mapped onto Claude Code's (codex.js).
+  const evs = s.cevents = Codex.canonical(s.events, s.id, S.threadParent);
   const rq2rb = new Map();
   const logged = new Set();   // request ids of model calls recorded by a log event
-  for (const e of s.events) {
+  for (const e of evs) {
     if (e.name === 'api_response_body' && e.attrs.request_id && e.attrs.request_body_id) rq2rb.set(e.attrs.request_id, e.attrs.request_body_id);
     if (e.kind === 'log' && (e.name === 'api_request' || e.name === 'api_error')) for (const k of ['request_id', 'client_request_id']) if (e.attrs[k]) logged.add(e.attrs[k]);
   }
   const rows = [], byKey = new Map();
-  for (const e of s.events) {
+  for (const e of evs) {
     const a = e.attrs || {};
     let key = null, type = null;
     const isSpan = e.kind === 'span';
@@ -394,16 +475,17 @@ function buildSession(s) {
     const req = r.type === 'api' && r.events.find(e => e.name === 'api_request_body' && e.kind === 'log');
     if (!req) continue;
     // Any other event of the call ends it, except a refusal the API retried on another model.
-    const ended = r.events.some(e => e.name !== 'api_request_body' && !(e.name === 'api_refusal' && truthy(e.attrs.server_fallback_hop)));
+    // A Codex request that a later request of its thread interrupted is over too.
+    const ended = Codex.interrupted(req) || r.events.some(e => e.name !== 'api_request_body' && !(e.name === 'api_refusal' && truthy(e.attrs.server_fallback_hop)));
     calls.push({ id: r.key, ts: req.ts_ms, who: Graph.canonAgent(req.attrs.agent_id) || '', qsrc: req.attrs.query_source, pos: Graph.convPos(req.summary), ended });
   }
   const gone = Graph.supersededCalls(calls);
   // A prompt suggestion with no end is dropped once the user sends a prompt (log or span).
-  const promptTimes = s.events.filter(e => e.name === 'user_prompt' || (e.kind === 'span' && e.name === 'claude_code.interaction')).map(e => e.ts_ms);
+  const promptTimes = evs.filter(e => e.name === 'user_prompt' || (e.kind === 'span' && e.name === 'claude_code.interaction')).map(e => e.ts_ms);
   const dropped = Graph.dismissedSuggestions(calls, promptTimes);
   // A tool call with no result whose agent has since sent its next model request is over too.
   const rqSrc = new Map(), rqWho = new Map(), sends = [], tools = [];
-  for (const e of s.events) {
+  for (const e of evs) {
     const a = e.attrs || {};
     if (a.request_id && a.query_source) rqSrc.set(a.request_id, a.query_source);
     if (a.request_id && a.agent_id) rqWho.set(a.request_id, Graph.canonAgent(a.agent_id));
@@ -419,16 +501,17 @@ function buildSession(s) {
     const d = r.type === 'tool' && !logOf('tool_result') && logOf('tool_decision');
     if (!d) continue;
     const rq = d.attrs.request_id;
-    tools.push({ id: r.key, ts: d.ts_ms, who: Graph.canonAgent(d.attrs.agent_id) || rqWho.get(rq) || '', qsrc: rqSrc.get(rq) });
+    tools.push({ id: r.key, ts: d.ts_ms, who: Graph.canonAgent(d.attrs.agent_id) || rqWho.get(rq) || '', qsrc: Graph.toolQuery(d, rqSrc) });
   }
   const toolsOver = Graph.finishedTools(tools, sends);
   // Once the session exited (/exit or /clear), nothing it had started still waits.
-  const exited = Graph.exitedAt(s.events);
+  const exited = Graph.exitedAt(evs);
   // A call whose response the next request of its agent left out: Claude Code discarded it.
-  const discarded = Graph.discardedBodies(s.events);
+  const discarded = Graph.discardedBodies(evs);
   let refused = 0, fellBack = 0, nDiscarded = 0;
   for (const r of rows) {
-    r.superseded = gone.has(r.key) || toolsOver.has(r.key) || dropped.has(r.key);
+    r.superseded = gone.has(r.key) || toolsOver.has(r.key) || dropped.has(r.key) || (r.type === 'api' && r.events.some(Codex.interrupted));
+    r.interrupted = r.type === 'api' && r.events.some(Codex.interrupted);
     r.dropped = dropped.has(r.key);
     r.exited = exited != null;
     const rb = r.type === 'api' && r.key.startsWith('api:rb:') ? r.key.slice(7) : null;
@@ -440,9 +523,9 @@ function buildSession(s) {
   }
 
   // session stats
-  let cost = 0, tin = 0, tout = 0, tcr = 0, tcw = 0, prompts = 0, apis = 0, title = null, last = 0, first = Infinity;
+  let cost = 0, priced = false, codex = false, tin = 0, tout = 0, tcr = 0, tcw = 0, prompts = 0, apis = 0, title = null, last = 0, first = Infinity;
   const models = new Set(); let meta = {};
-  for (const e of s.events) {
+  for (const e of evs) {
     first = Math.min(first, e.ts_ms); last = Math.max(last, e.end_ts_ms || e.ts_ms, e.ts_ms);
     const a = e.attrs || {};
     // A model call recorded only by its claude_code.llm_request span counts too (spans have no cost).
@@ -453,6 +536,8 @@ function buildSession(s) {
       tcr += num(a.cache_read_tokens) || 0; tcw += num(a.cache_creation_tokens) || 0; apis++;
       if (a.model) models.add(a.model);
     }
+    if (num(a.cost_usd) != null) priced = true;
+    if (e.rawName) codex = true;
     if (e.name === 'user_prompt' && e.kind === 'log') {
       prompts++;
       const p = a.prompt ?? a.prompt_text;
@@ -461,9 +546,13 @@ function buildSession(s) {
     if (!meta.version && e.resource?.['service.version']) meta.version = e.resource['service.version'];
     if (!meta.service && e.resource?.['service.name']) meta.service = e.resource['service.name'];
     if (!meta.terminal && a['terminal.type']) meta.terminal = a['terminal.type'];
-    if (!meta.entry && a['app.entrypoint']) meta.entry = a['app.entrypoint'];
+    if (!meta.entry && (a['app.entrypoint'] || a.originator)) meta.entry = a['app.entrypoint'] || a.originator;
   }
-  Object.assign(s, { rows, cost, tin, tout, tcr, tcw, prompts, apis, title, last, first, exited, models: [...models], meta, refused, fellBack, discarded: nDiscarded, dirty: false });
+  // Codex logs no cost: a Codex session with none reported says so, not $0, also while no call has
+  // ended yet. Whether a cost was reported is kept apart from the sum, which is 0 either way. A
+  // session is Codex's by its events (codex.*) or by its service.name (its debug logs alone).
+  const noCost = (codex || agentOf(meta.service).cls === 'codex') && !priced;
+  Object.assign(s, { rows, cost, noCost, tin, tout, tcr, tcw, prompts, apis, title, last, first, exited, models: [...models], meta, refused, fellBack, discarded: nDiscarded, dirty: false });
 }
 
 function first(row, name, kind = 'log') { return row.events.find(e => e.name === name && e.kind === kind); }
@@ -522,7 +611,8 @@ function toolParamsPreview(a) {
   const o = (p && typeof p === 'object') ? p : {};
   const ii = (i && typeof i === 'object') ? i : {};
   const pick = o.full_command || o.bash_command || ii.command || ii.file_path || o.file_path || ii.pattern || ii.url || ii.query
-    || ii.description || ii.prompt || o.skill_name || o.mcp_tool_name || ii.path || ii.notebook_path || ii.skill;
+    || ii.description || ii.prompt || o.skill_name || o.mcp_tool_name || ii.path || ii.notebook_path || ii.skill
+    || o.description || o.code;   // Codex: a spawned subagent's task, a code-mode script
   if (pick) return String(pick);
   const src = Object.keys(ii).length ? ii : o;
   const parts = Object.entries(src).filter(([, v]) => v != null && v !== '').slice(0, 3).map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`);
@@ -546,7 +636,8 @@ function rowView(row) {
     const a = first(row, 'user_prompt').attrs;
     const p = a.prompt ?? a.prompt_text;
     v.badge = 'prompt';
-    v.l1 = (p && p !== '<REDACTED>') ? oneLine(p, 400) : `(prompt hidden, ${a.prompt_length ?? '?'} chars, set OTEL_LOG_USER_PROMPTS=1)`;
+    const hint = first(row, 'user_prompt').rawName ? 'set otel.log_user_prompt = true' : 'set OTEL_LOG_USER_PROMPTS=1';
+    v.l1 = (p && p !== '<REDACTED>') ? oneLine(p, 400) : `(prompt hidden, ${a.prompt_length ?? '?'} chars, ${hint})`;
     if (a.command_name) v.l2 = `/${a.command_name}` + (a.command_source ? ` (${a.command_source})` : '');
   } else if (row.type === 'api') {
     const req = first(row, 'api_request_body'), resp = first(row, 'api_response_body'), ar = first(row, 'api_request');
@@ -555,7 +646,7 @@ function rowView(row) {
     const rs = resp?.summary || {}, qs = req?.summary || {};
     const a = ar?.attrs || {};
     v.badge = 'api';
-    v.model = a.model || rs.model || qs.model || span?.attrs?.model || err?.attrs?.model || '';
+    v.model = a.model || rs.model || qs.model || req?.attrs?.model || span?.attrs?.model || err?.attrs?.model || '';
     const qsrc = a.query_source || req?.attrs?.query_source || resp?.attrs?.query_source || span?.attrs?.query_source;
     const u = rs.usage || {}, sa = span?.attrs || {};
     v.tokens = {
@@ -566,7 +657,8 @@ function rowView(row) {
     const stop = rs.stop_reason || sa.stop_reason;
     v.cost = num(a.cost_usd);
     v.dur = num(a.duration_ms) ?? num(span?.attrs?.duration_ms);
-    const tools = (rs.tool_uses || []).map(t => t.name);
+    // The tools the response asked for: from its body, or (Codex) the tool calls that followed it.
+    const tools = rs.tool_uses ? rs.tool_uses.map(t => t.name) : (ar?.ctx?.tools || []);
     const text = rs.text || (asr && asr.attrs.response && asr.attrs.response !== '<REDACTED>' ? asr.attrs.response : '');
     const l1 = [];
     const rf = refusalInfo(row, rs, qs, sa);
@@ -587,6 +679,7 @@ function rowView(row) {
     if (text) l1.push(oneLine(text, 300));
     if (!l1.length) l1.push(resp || ar || span ? (stop ? `(${stop})` : '(no text)')
       : row.dropped ? '∅ no response logged (the next prompt was sent, so the suggestion was dropped)'
+      : row.interrupted ? '∅ no response logged (interrupted: its thread sent a new request)'
       : row.superseded ? '∅ no response logged (a later call has already ended)' : row.exited ? '∅ no response logged (the session exited)' : '⏳ waiting for response…');
     v.l1 = l1.join('  ');
     v.stop = stop;
@@ -609,7 +702,8 @@ function rowView(row) {
     v.l1 = toolParamsPreview(a) || String(sa.full_command || sa.file_path || sa.skill_name || sa.subagent_type || '');
     v.dur = num(a.duration_ms) ?? num(sa.duration_ms);
     const l2 = [];
-    if (d) l2.push(`${d.attrs.decision ?? ''} (${d.attrs.source ?? d.attrs.decision_source ?? ''})`);
+    // Codex's own word for the decision (approved, denied …); the page reads accept or reject.
+    if (d) l2.push(`${d.raw?.attrs?.decision ?? d.attrs.decision ?? ''} (${d.attrs.source ?? d.attrs.decision_source ?? ''})`);
     if (r) l2.push(String(r.attrs.success) === 'true' ? '✓ success' : `✗ failed${r.attrs.error ? ': ' + oneLine(r.attrs.error, 160) : ''}`);
     else if (d?.attrs?.decision === 'reject') {}
     else if (ex?.attrs?.success != null) l2.push(String(ex.attrs.success) === 'true' ? '✓ success' : `✗ failed${ex.attrs.error ? ': ' + oneLine(ex.attrs.error, 160) : ''}`);
@@ -626,7 +720,7 @@ function rowView(row) {
     v.model = e.attrs?.model || '';
   } else {
     const e = row.events[0];
-    v.badge = e.name;
+    v.badge = e.name.replace(/^codex\./, '');
     if (/error|refusal|exhausted/.test(e.name)) v.cls = 'b-error';
     v.l1 = eventSummary(e);
     // A subagent served by more than one model (for example after a refusal fallback).
@@ -647,7 +741,10 @@ const MINOR = new Set(['hook_registered', 'hook_execution_start', 'hook_executio
 
 function rowVisible(r) {
   if (r.type === 'span' && !S.showSpans) return false;
-  if (!S.showAll && r.type === 'event' && MINOR.has(r.events[0].name)) return false;
+  // Minor until minor events are ticked: an event of a minor kind, or any row all of whose events
+  // are minor (Codex's own, such as a request outside any conversation).
+  const minor = r.type === 'event' ? MINOR.has(r.events[0].name) || r.events[0].minor : r.events.every(e => e.minor);
+  if (!S.showAll && minor) return false;
   if (S.q && !r.view.search.includes(S.q)) return false;
   return true;
 }
@@ -658,12 +755,16 @@ function scheduleRender() { if (!renderQueued) { renderQueued = true; requestAni
 
 // The list's page: which sessions (newest first) the filter matches, with the rows to draw for
 // each, and which of them are shown. Only the first S.limit matching sessions are shown.
+// Codex logs a few events outside any conversation (model list requests, debug logs): a session
+// of nothing else is quiet, listed and counted only with minor events ticked.
+const isQuiet = s => !S.showAll && s.events.length > 0 && (s.cevents || s.events).every(e => e.minor);
 function listPage(list) {
   let matching = 0;
   const items = list.map(s => {
     const rows = s.rows.filter(rowVisible);
     const sidMatch = !!S.q && (s.id.toLowerCase().includes(S.q) || (s.title || '').toLowerCase().includes(S.q));
-    const match = !S.q || rows.length > 0 || sidMatch;
+    // A session of nothing but minor events is left out before any search can find it.
+    const match = !isQuiet(s) && (!S.q || rows.length > 0 || sidMatch);
     const shown = match && matching < S.limit;
     if (match) matching++;
     // A session found by its id or title alone shows all its rows (spans only when ticked).
@@ -707,7 +808,7 @@ function render() {
   if (route.graph) {
     renderStats(list);
     document.title = 'Visual · Coding Agent Inspector';
-    Graph.render(list, route.sid);
+    Graph.render(list, rootThread(route.sid));   // a Codex subagent's thread shows with its root
     return;
   }
   document.title = 'Coding Agent Inspector';
@@ -744,10 +845,15 @@ function renderMore({ matching, shown }) {
   all.textContent = `Show all ${matching}`;
 }
 
-function renderStats(list) {
-  let tc = 0, ta = 0;
-  for (const s of list) { tc += s.cost; ta += s.apis; }
-  document.getElementById('stats').textContent = `${list.length} sessions · ${ta} API calls · ${fmtCost(tc) || '$0'} · ${S.events.size} events`;
+function renderStats(all) {
+  const list = all.filter(s => !isQuiet(s));
+  let tc = 0, ta = 0, unpriced = 0;
+  for (const s of list) { tc += s.cost; ta += s.apis; if (s.noCost) unpriced++; }
+  // Sessions of an agent that logs no cost (Codex) add nothing to the total: say so rather than $0.
+  const total = fmtCost(tc) || '$0';
+  const cost = !unpriced ? total : unpriced === list.length ? 'no cost logged'
+    : `${total} + ${unpriced} session${unpriced === 1 ? '' : 's'} with no cost logged`;
+  document.getElementById('stats').textContent = `${list.length} sessions · ${ta} API calls · ${cost} · ${S.events.size} events`;
 }
 
 function createSessionEl(sid) {
@@ -764,11 +870,32 @@ function createSessionEl(sid) {
   return se;
 }
 
+// The coding agent a session comes from, told by the service.name its exporter sets: a known agent
+// gets its own badge, any other service the first letter of its name, and none a question mark.
+const AGENTS = [
+  { re: /^claude[-_ ]?code/i, name: 'Claude Code', cls: 'claude', glyph: '✻' },
+  { re: /codex/i, name: 'Codex', cls: 'codex', glyph: '>_' },
+  { re: /gemini/i, name: 'Gemini CLI', cls: 'gemini', glyph: '✦' },
+];
+function agentOf(service) {
+  const sv = String(service ?? '').trim();
+  if (!sv) return { name: 'Unknown agent', cls: 'unknown', glyph: '?' };
+  const a = AGENTS.find(a => a.re.test(sv));
+  return a ? { name: a.name, cls: a.cls, glyph: a.glyph } : { name: sv, cls: 'other', glyph: [...sv][0].toUpperCase() };
+}
+function agentBadge(meta) {
+  const a = agentOf(meta.service);
+  const tip = [a.name, meta.version && 'v' + meta.version].filter(Boolean).join(' ')
+    + (meta.service ? ` (service.name: ${meta.service})` : ' (no service.name in its telemetry)');
+  return el('span', { class: 'agent a-' + a.cls, title: tip, 'aria-label': tip, role: 'img', 'data-agent': a.cls, text: a.glyph });
+}
+
 function renderSessionHead(s, head) {
   const recent = s.exited == null && Date.now() - s.last < 120000;
   const metaBits = [s.id, fmtDate(s.first) + ' → ' + fmtTime(s.last), s.meta.service, s.meta.version && 'v' + s.meta.version, s.meta.entry, s.meta.terminal, s.models.join(', ')].filter(Boolean);
   head.replaceChildren(
     el('span', { class: 'caret', text: '▶' }),
+    agentBadge(s.meta),
     el('div', { class: 's-title' },
       el('div', { class: 't' }, s.title ? oneLine(s.title, 160) : (s.id === 'unknown' ? '(no session id)' : 'Session ' + s.id.slice(0, 8)),
         recent ? el('span', { class: 'live', text: '● active' }) : null),
@@ -778,7 +905,8 @@ function renderSessionHead(s, head) {
       el('span', null, el('b', { text: s.apis }), ' calls'),
       el('span', { title: `input ${s.tin} · output ${s.tout} · cache read ${s.tcr} · cache write ${s.tcw}` },
         el('b', { text: fmtTok(s.tin + s.tcr + s.tcw) }), ' in / ', el('b', { text: fmtTok(s.tout) }), ' out'),
-      el('span', null, el('b', { text: fmtCost(s.cost) || '$0' })),
+      s.noCost ? el('span', { class: 'muted', title: `${agentOf(s.meta.service).name} logs no cost for its model calls` }, 'no cost')
+        : el('span', null, el('b', { text: fmtCost(s.cost) || '$0' })),
       s.refused ? el('span', { class: 'refused', title: 'Model calls that ended in a refusal (stop_reason "refusal"). Type "refused" in the filter to list them.' }, el('b', { text: s.refused }), ' refused') : null,
       s.discarded ? el('span', { class: 'discarded', title: 'Model calls whose response Claude Code discarded: the next request of the same agent went on without it (likely a stream cut off mid-response, for example by sleep). Type "discarded" in the filter to list them.' }, el('b', { text: s.discarded }), ' discarded') : null,
       s.fellBack ? el('span', { class: 'fellback', title: 'Model calls that a model refused and another model then answered (server-side fallback). Type "fallback" in the filter to list them.' }, el('b', { text: s.fellBack }), ' fallback') : null,
@@ -786,15 +914,20 @@ function renderSessionHead(s, head) {
         onclick: ev => ev.stopPropagation() }, '◎ Visual')));
 }
 
+// When a drawn row must be drawn again: its events (first, before the '|': new events make it
+// flash), whether it is open, and what it shows. Its text also depends on other rows' events:
+// whether its session has exited (an /exit or /clear, or a restart after it), whether a later
+// request left its response out, interrupted it or ended its tool, and the tools a call asked for.
+// So its view is part of it, not only its events.
+const rowSig = (r, open) => r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '') + (r.discardedBy ? 'd' : '') + '|' + JSON.stringify(r.view);
+
 function renderRows(s, body, rows) {
   if (!body.firstChild) body.append(el('div', { class: 'grid r-headrow' }, ...['time', 'type', 'summary', 'model', 'tokens in/out (cache)'].map(t => el('span', { text: t, title: t === 'tokens in/out (cache)' ? 'uncached input / output tokens (cache read / cache write)' : null })), el('span', { class: 'num', text: 'cost' }), el('span', { class: 'num', text: 'time' })));
   const wanted = [];
   for (const r of rows) {
     const id = s.id + '|' + r.key;
     const open = [...r.aliases].some(k => S.openRows.has(s.id + '|' + k));
-    // A row's text also depends on whether its session has exited (an /exit or /clear, or a restart
-    // after it), and on whether a later request left its response out.
-    const sig = r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '') + (r.discardedBy ? 'd' : '');
+    const sig = rowSig(r, open);
     let re = rowEls.get(id);
     if (!re || re.sig !== sig) {
       const fresh = !re && S.live;
@@ -859,7 +992,10 @@ function fetchFull(e) {
   if (!e.has_payload && !e.truncated) return Promise.resolve(e);
   let p = S.full.get(e.id);
   if (!p) {
-    p = fetch('/api/events/' + e.id).then(r => r.ok ? r.json() : Promise.reject(r.statusText)).catch(err => ({ ...e, attrs: { ...e.attrs, 'inspector.fetch_error': String(err) } }));
+    p = fetch('/api/events/' + e.id).then(r => r.ok ? r.json() : Promise.reject(r.statusText))
+      // A Codex event is mapped again, in full, the way the session mapped its preview.
+      .then(full => e.rawName ? Codex.mapOne(full, e.ctx) : full)
+      .catch(err => ({ ...e, attrs: { ...e.attrs, 'inspector.fetch_error': String(err) } }));
     S.full.set(e.id, p);
   }
   return p;
@@ -869,7 +1005,8 @@ async function buildDetail(r, det) {
   const evs = await Promise.all(r.events.map(fetchFull));
   const tabsDef = [['overview', 'Overview', () => overviewTab(r, evs)]];
   const req = evs.find(e => e.name === 'api_request_body'), resp = evs.find(e => e.name === 'api_response_body');
-  if (req) tabsDef.push(['request', 'Request', () => requestTab(req)]);
+  // A Codex request start carries no body: no Request tab for it.
+  if (req && !req.rawName) tabsDef.push(['request', 'Request', () => requestTab(req)]);
   if (resp) tabsDef.push(['response', 'Response', () => responseTab(resp)]);
   const spanOut = evs.filter(e => e.kind === 'span' && e.span?.events?.length);
   if (spanOut.length) tabsDef.push(['span', 'Span events', () => spanTab(spanOut)]);
@@ -925,17 +1062,21 @@ function overviewTab(r, evs) {
     }
     if (rs.text) box.append(el('h4', { text: 'Response text (preview)' }), el('pre', { class: 'code', text: rs.text }));
     if (qs.last_user_text) box.append(el('h4', { text: 'Last user message (preview)' }), el('pre', { class: 'code', text: qs.last_user_text }));
-    if (!req && !resp) box.append(el('p', { class: 'muted', text: 'No raw API bodies for this call. Set OTEL_LOG_RAW_API_BODIES (see Setup) to capture full requests and responses.' }));
+    const asr = evs.find(e => e.name === 'assistant_response'), codex = evs.some(e => e.rawName);
+    if (codex && asr?.attrs?.response) box.append(el('h4', { text: 'Agent response' }), el('pre', { class: 'code', text: asr.attrs.response }));
+    if (codex) box.append(el('p', { class: 'muted', text: 'Codex logs no request or response bodies. The call shows the tokens, timing and model of its codex.sse_event, the tools called after it, and the final answer (codex.agent_response, with otel.log_agent_responses = true).' }));
+    else if (!req && !resp) box.append(el('p', { class: 'muted', text: 'No raw API bodies for this call. Set OTEL_LOG_RAW_API_BODIES (see Setup) to capture full requests and responses.' }));
   }
   for (const e of evs) {
-    box.append(el('div', { class: 'evhead' }, el('span', { class: 'badge ' + (e.kind === 'span' ? 'b-span' : 'b-event'), text: e.name }), ' ',
+    // A Codex event under the name and attributes Codex logged it with.
+    box.append(el('div', { class: 'evhead' }, el('span', { class: 'badge ' + (e.kind === 'span' ? 'b-span' : 'b-event'), text: e.rawName ?? e.name }), ' ',
       el('span', { class: 'muted', text: new Date(e.ts_ms).toLocaleTimeString() + (e.end_ts_ms ? ` → ${fmtDur(e.end_ts_ms - e.ts_ms)}` : '') })));
-    const attrs = { ...e.attrs };
+    const attrs = { ...(e.raw?.attrs ?? e.attrs) };
     box.append(kvGrid(attrs, k => !isStd(k)));
     if (e.body != null) box.append(el('pre', { class: 'code', text: pretty(e.body) }));
   }
   const std = {};
-  for (const e of evs) for (const [k, v] of Object.entries(e.attrs || {})) if (isStd(k) && !(k in std)) std[k] = v;
+  for (const e of evs) for (const [k, v] of Object.entries(e.raw?.attrs ?? e.attrs ?? {})) if (isStd(k) && !(k in std)) std[k] = v;
   const resAttrs = evs[0]?.resource || {};
   box.append(el('details', { class: 'blk' }, el('summary', { text: 'Standard & resource attributes' }), el('div', { class: 'msg-body' }, kvGrid(std), kvGrid(resAttrs))));
   return box;
@@ -1080,7 +1221,7 @@ function spanTab(spans) {
 function rawTab(evs) {
   const box = el('div');
   for (const e of evs) {
-    const txt = JSON.stringify(e, null, 2);
+    const txt = JSON.stringify(e.raw ?? e, null, 2);   // as stored: a Codex event unmapped
     const btn = el('button', { text: 'Copy' });
     btn.addEventListener('click', ev => { ev.stopPropagation(); copy(txt, btn); });
     box.append(el('details', { class: 'blk' }, el('summary', { text: `${e.kind}: ${e.name} (#${e.id}) · ${txt.length.toLocaleString()} chars` }),
@@ -1102,14 +1243,20 @@ async function toggleSetup(force, auto = false) {
     const info = await (await fetch('/api/info')).json();
     const exports = Object.entries(info.env).map(([k, v]) => `export ${k}=${v}`).join('\n');
     const settings = JSON.stringify({ env: info.env }, null, 2);
-    const b1 = el('button', { text: 'Copy' }), b2 = el('button', { text: 'Copy' });
+    const codexArgs = 'codex ' + Object.entries(info.codex || {}).map(([k, v]) => `-c '${k}=${v}'`).join(' \\\n  ');
+    const b1 = el('button', { text: 'Copy' }), b2 = el('button', { text: 'Copy' }), b3 = el('button', { text: 'Copy' }), b4 = el('button', { text: 'Copy' });
     b1.onclick = () => copy(exports, b1); b2.onclick = () => copy(settings, b2);
+    b3.onclick = () => copy(codexArgs, b3); b4.onclick = () => copy(info.codex_toml || '', b4);
     box.replaceChildren(
       el('h2', { text: 'Connect Claude Code' }),
       el('p', null, 'OTLP endpoint: ', el('code', { text: info.otlp_endpoint }), ' · data folder: ', el('code', { text: info.data_dir }), ' (delete its contents to clear; it is reloaded on start).'),
       el('p', { text: 'Shell (then run claude in the same shell):' }), el('div', { class: 'toolbar' }, b1), el('pre', { class: 'code', text: exports }),
       el('p', { text: 'Or in ~/.claude/settings.json (user settings; OTEL_LOG_RAW_API_BODIES is ignored in project settings):' }), el('div', { class: 'toolbar' }, b2), el('pre', { class: 'code', text: settings }),
-      el('p', { text: 'Optional: CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 OTEL_TRACES_EXPORTER=otlp OTEL_LOG_TOOL_CONTENT=1 also sends trace spans with tool output (tick "spans" to see unattached spans).' }));
+      el('p', { text: 'Optional: CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 OTEL_TRACES_EXPORTER=otlp OTEL_LOG_TOOL_CONTENT=1 also sends trace spans with tool output (tick "spans" to see unattached spans).' }),
+      el('h2', { text: 'Connect Codex' }),
+      el('p', { text: 'Command line (or use codex-with-inspector.sh / .cmd, which passes these):' }), el('div', { class: 'toolbar' }, b3), el('pre', { class: 'code', text: codexArgs }),
+      el('p', { text: 'Or in ~/.codex/config.toml (user config; Codex ignores [otel] in a project\'s .codex/config.toml):' }), el('div', { class: 'toolbar' }, b4), el('pre', { class: 'code', text: info.codex_toml || '' }),
+      el('p', { text: 'Codex logs no request or response bodies and no cost. Leave its trace exporter off: its spans trace Codex\'s internals, mostly without a conversation id.' }));
     box.dataset.loaded = '1';
   } catch (e) { box.textContent = 'Could not load setup info: ' + e; }
 }
@@ -1124,7 +1271,7 @@ function connect() {
     const msg = JSON.parse(m.data);
     if (msg.type === 'snapshot') {
       S.live = false; S.loaded = true;
-      S.events.clear(); S.sessions.clear(); S.full.clear(); rowEls.clear();
+      S.events.clear(); S.sessions.clear(); S.full.clear(); S.threadParent.clear(); S.msgThread.clear(); S.strayReceives.clear(); rowEls.clear();
       for (const se of sessEls.values()) se.el.remove();
       sessEls.clear();
       addEvents(msg.events);

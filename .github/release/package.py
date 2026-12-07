@@ -28,8 +28,10 @@ def check_local_links(document):
 def smoke_test(folder, project, version, windows):
     name = "coding-agent-inspector"
     binary = folder / (name + ".exe" if windows else name)
-    launcher = folder / ("claude-with-inspector.cmd" if windows else "claude-with-inspector.sh")
-    expected = {binary.name, launcher.name, "LICENSE", "README.md", "CONTRIBUTING.md",
+    ext = ".cmd" if windows else ".sh"
+    launcher = folder / ("claude-with-inspector" + ext)
+    codex_launcher = folder / ("codex-with-inspector" + ext)
+    expected = {binary.name, launcher.name, codex_launcher.name, "LICENSE", "README.md", "CONTRIBUTING.md",
                 "SECURITY.md", "THIRD-PARTY.txt"}
     contents = {entry.name for entry in folder.iterdir()}
     assert contents == expected, f"missing: {expected - contents}, unexpected: {contents - expected}"
@@ -69,6 +71,38 @@ def smoke_test(folder, project, version, windows):
         values = subprocess.check_output(args, env=env, cwd=project, text=True).splitlines()
         assert values == [endpoint, endpoint.rstrip("/") + "/v1/logs", f"file:{raw}", "--resume", "two words"], values
     assert raw.is_dir()
+    smoke_test_codex(codex_launcher, project, env, windows)
+
+
+def smoke_test_codex(launcher, project, env, windows):
+    """The Codex launcher passes its settings as -c options, then the user's arguments."""
+    if windows:
+        stub = project.parent / "codex.cmd"
+        stub.write_text("@echo off\necho %*\n")
+    else:
+        stub = project.parent / "codex"
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        stub.chmod(0o755)
+    env = env.copy()
+    env["PATH"] = str(stub.parent) + os.pathsep + env["PATH"]
+    env.pop("INSPECTOR_OTLP", None)
+    args = [launcher, "resume", "two words"]
+    if windows:
+        args = ["cmd.exe", "/d", "/c", "call", *args]
+    for base in [None, "http://127.0.0.1:14419/collector", "http://127.0.0.1:14419/collector/"]:
+        if base is not None:
+            env["INSPECTOR_OTLP"] = base
+        logs = (base or "http://127.0.0.1:4318").rstrip("/") + "/v1/logs"
+        out = subprocess.check_output(args, env=env, cwd=project, text=True)
+        if windows:
+            # cmd.exe echoes the command line as written, quotes and all.
+            assert f'endpoint=\\"{logs}\\"' in out and out.rstrip().endswith('resume "two words"'), out
+            continue
+        assert out.splitlines() == [
+            "-c", f'otel.exporter={{otlp-http={{endpoint="{logs}",protocol="binary"}}}}',
+            "-c", "otel.log_user_prompt=true", "-c", "otel.log_agent_responses=true",
+            "-c", "otel.log_sse_deltas=false", "-c", "otel.tool_result.max_bytes=65536",
+            "resume", "two words"], out
 
 
 def main(target):
@@ -79,14 +113,15 @@ def main(target):
     repository = package["repository"]
     windows = os.name == "nt"
     binary = name + (".exe" if windows else "")
-    launcher = "claude-with-inspector.cmd" if windows else "claude-with-inspector.sh"
+    ext = ".cmd" if windows else ".sh"
+    launchers = ["claude-with-inspector" + ext, "codex-with-inspector" + ext]
     dist = Path("target/dist").resolve()
     dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="inspector download ") as tmp:
         root = Path(tmp).resolve()
         folder = root / "stage" / name
         folder.mkdir(parents=True)
-        for source in [Path("target") / target / "release" / binary, Path(launcher),
+        for source in [Path("target") / target / "release" / binary, *map(Path, launchers),
                        Path("LICENSE"), Path("SECURITY.md"), Path("target/notices/THIRD-PARTY.txt")]:
             shutil.copy2(source, folder)
         readme = Path("README.md").read_text(encoding="utf-8")

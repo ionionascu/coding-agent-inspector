@@ -318,6 +318,20 @@ fn logs(records: Vec<Value>) -> Value {
     }]})
 }
 
+/// One OTLP/JSON log record as Codex sends it: no event.sequence, its time in nanoseconds.
+fn codex_record(name: &str, ns: u64, extra: &[(&str, &str)]) -> Value {
+    let mut attrs = vec![str_attr("event.name", name)];
+    attrs.extend(extra.iter().map(|(k, v)| str_attr(k, v)));
+    json!({"timeUnixNano": ns.to_string(), "attributes": attrs})
+}
+
+fn codex_logs(records: Vec<Value>) -> Value {
+    json!({"resourceLogs": [{
+        "resource": {"attributes": [str_attr("service.name", "codex_exec"), str_attr("service.version", "0.174.0")]},
+        "scopeLogs": [{"scope": {"name": "codex_otel.log_only"}, "logRecords": records}],
+    }]})
+}
+
 fn protobuf_logs(session: &str, name: &str, seq: i64) -> Vec<u8> {
     let kv = |k: &str, v: any_value::Value| KeyValue {
         key: k.into(),
@@ -415,13 +429,17 @@ async fn serves_the_page_and_setup_info() {
     let r = http(srv.ui, "GET", "/", &[], b"");
     assert_eq!(r.status, 200);
     assert!(String::from_utf8_lossy(&r.body).contains("<script src=\"/graph.js\"></script>"));
-    let r = http(srv.ui, "GET", "/graph.js", &[], b"");
-    assert_eq!(r.status, 200);
-    assert!(
-        r.header("content-type")
-            .unwrap()
-            .starts_with("text/javascript")
-    );
+    assert!(String::from_utf8_lossy(&r.body).contains("<script src=\"/codex.js\"></script>"));
+    for (path, marker) in [("/graph.js", "const Graph"), ("/codex.js", "const Codex")] {
+        let r = http(srv.ui, "GET", path, &[], b"");
+        assert_eq!(r.status, 200);
+        assert!(
+            r.header("content-type")
+                .unwrap()
+                .starts_with("text/javascript")
+        );
+        assert!(String::from_utf8_lossy(&r.body).contains(marker), "{path}");
+    }
     let info = http(srv.ui, "GET", "/api/info", &[], b"").json();
     assert_eq!(
         info["otlp_endpoint"],
@@ -432,6 +450,230 @@ async fn serves_the_page_and_setup_info() {
         format!("file:{}", srv.raw_dir().display())
     );
     assert_eq!(http(srv.ui, "GET", "/api/events/1", &[], b"").status, 404);
+    // How to point Codex here: -c settings and the same as a config.toml table.
+    assert_eq!(
+        info["codex"]["otel.exporter"],
+        format!(
+            "{{otlp-http={{endpoint=\"http://127.0.0.1:{}/v1/logs\",protocol=\"binary\"}}}}",
+            srv.otlp
+        )
+    );
+    assert!(
+        info["codex_toml"]
+            .as_str()
+            .unwrap()
+            .starts_with("[otel]\nexporter = { otlp-http = { endpoint = \"http://127.0.0.1:")
+    );
+    // The startup banner says it too.
+    srv.wait_for_output("-c 'otel.log_user_prompt=true'");
+}
+
+#[tokio::test]
+async fn codex_logs_are_filed_by_conversation_and_retries_are_dropped() {
+    let srv = Server::start();
+    let mut ws = ws_connect(srv.ui, None).await.unwrap();
+    let _ = ws_next(&mut ws).await;
+    let t = 1_796_592_795_000_000_000u64;
+    let batch = codex_logs(vec![
+        // Before the conversation exists: no thread at all.
+        codex_record("codex.api_request", t, &[("endpoint", "/models")]),
+        codex_record(
+            "codex.user_prompt",
+            t + 1,
+            &[("conversation.id", "conv-a"), ("prompt", "hi")],
+        ),
+        // Two results in the same millisecond, told apart by their content.
+        codex_record(
+            "codex.tool_result",
+            t + 2,
+            &[("conversation.id", "conv-a"), ("call_id", "c1")],
+        ),
+        codex_record(
+            "codex.tool_result",
+            t + 3,
+            &[("conversation.id", "conv-a"), ("call_id", "c2")],
+        ),
+        // Code mode's session.id names a sandbox, not the conversation.
+        codex_record(
+            "codex.tool_result",
+            t + 4,
+            &[
+                ("conversation.id", "conv-b"),
+                ("session.id", "sandbox"),
+                ("call_id", "c3"),
+            ],
+        ),
+    ]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &batch).status, 200);
+    let got = ws_next(&mut ws).await;
+    let sessions: Vec<&str> = got["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        sessions,
+        ["unknown", "conv-a", "conv-a", "conv-a", "conv-b"]
+    );
+    assert_eq!(got["events"][1]["name"], "codex.user_prompt");
+    // The exporter resends the batch (its acknowledgement was lost): nothing new.
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &batch).status, 200);
+    assert!(
+        ws_quiet(&mut ws, Duration::from_millis(300)).await,
+        "a retried Codex batch reached the browser again"
+    );
+    assert_eq!(file_lines(&srv.events_file("conv-a")).len(), 3);
+    assert_eq!(file_lines(&srv.events_file("conv-b")).len(), 1);
+    assert_eq!(file_lines(&srv.events_file("unknown")).len(), 1);
+    assert!(!srv.events_file("sandbox").exists());
+}
+
+#[tokio::test]
+async fn a_codex_message_receive_joins_its_send_even_after_a_restart() {
+    let dir = scratch_dir();
+    let t = 1_796_592_931_881_000_000u64;
+    let msg = |id: &str, ns: u64, state: &str, sender: Option<&str>| {
+        let mut a = vec![
+            ("communication_id", id),
+            ("state", state),
+            ("kind", "spawn"),
+        ];
+        if let Some(s) = sender {
+            a.push(("sender_thread_id", s));
+            a.push(("receiver_thread_id", "child"));
+        }
+        codex_record("codex.agent_communication", ns, &a)
+    };
+    {
+        let srv = Server::start_in(dir.clone());
+        // Send and receive in one batch, and a receive whose send was never seen.
+        let b = codex_logs(vec![
+            msg("m1", t, "send", Some("parent")),
+            msg("m1", t + 1, "receive", None),
+            msg("m0", t + 2, "receive", None),
+        ]);
+        assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+        let b = codex_logs(vec![msg("m2", t + 3, "send", Some("parent"))]);
+        assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+        assert_eq!(file_lines(&srv.events_file("parent")).len(), 3);
+        assert_eq!(file_lines(&srv.events_file("unknown")).len(), 1);
+    }
+    // The receive of m2 arrives after a restart: the stored send still names its session.
+    let srv = Server::start_in(dir.clone());
+    let b = codex_logs(vec![msg("m2", t + 4, "receive", None)]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+    let parent = file_lines(&srv.events_file("parent"));
+    assert_eq!(parent.len(), 4);
+    assert_eq!(parent[3]["attrs"]["state"], "receive");
+    assert_eq!(file_lines(&srv.events_file("unknown")).len(), 1);
+    drop(srv);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_codex_receive_before_its_send_is_filed_with_it_and_stored_once() {
+    let dir = scratch_dir();
+    let srv = Server::start_in(dir.clone());
+    let t = 1_796_592_931_881_000_000u64;
+    let msg = |id: &str, ns: u64, state: &str, sender: Option<&str>| {
+        let mut a = vec![
+            ("communication_id", id),
+            ("state", state),
+            ("kind", "result"),
+        ];
+        if let Some(s) = sender {
+            a.push(("sender_thread_id", s));
+        }
+        codex_record("codex.agent_communication", ns, &a)
+    };
+    // In one batch, a receive ahead of its send still joins it.
+    let b = codex_logs(vec![
+        msg("m1", t + 1, "receive", None),
+        msg("m1", t, "send", Some("kid")),
+    ]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+    assert_eq!(file_lines(&srv.events_file("kid")).len(), 2);
+    assert!(!srv.events_file("unknown").exists());
+    // A receive whose send comes in a later batch is kept without a session on disk (the files
+    // are append-only; the page moves it to its send's conversation, see placeMessage). When the
+    // exporter resends it after the send has arrived, it is the same event, not a second one.
+    let receive = codex_logs(vec![msg("m2", t + 3, "receive", None)]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &receive).status, 200);
+    let send = codex_logs(vec![msg("m2", t + 2, "send", Some("kid"))]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &send).status, 200);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &receive).status, 200);
+    assert_eq!(file_lines(&srv.events_file("unknown")).len(), 1);
+    assert_eq!(file_lines(&srv.events_file("kid")).len(), 3);
+    // And after a restart, from the stored events.
+    drop(srv);
+    let srv = Server::start_in(dir.clone());
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &receive).status, 200);
+    assert_eq!(file_lines(&srv.events_file("unknown")).len(), 1);
+    assert_eq!(file_lines(&srv.events_file("kid")).len(), 3);
+    drop(srv);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn events_keep_the_order_they_were_stored_in_across_restarts() {
+    let dir = scratch_dir();
+    let t = 1_796_592_931_881_000_000u64;
+    let rec = |ns: u64, id: &str| {
+        codex_record(
+            "codex.user_prompt",
+            ns,
+            &[("conversation.id", "c1"), ("prompt", id)],
+        )
+    };
+    let order = |srv: &Server| -> Vec<(String, u64)> {
+        file_lines(&srv.events_file("c1"))
+            .iter()
+            .map(|l| {
+                (
+                    l["attrs"]["prompt"].as_str().unwrap().to_string(),
+                    l["ingest_seq"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    {
+        let srv = Server::start_in(dir.clone());
+        // Two batches; the second holds an older record. Each event is numbered as stored.
+        let b = codex_logs(vec![rec(t + 10, "a"), rec(t + 11, "b")]);
+        assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+        let b = codex_logs(vec![rec(t, "c")]);
+        assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+        // A resent batch is not stored again.
+        assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+        let o = order(&srv);
+        let seqs: Vec<u64> = o.iter().map(|x| x.1).collect();
+        assert_eq!(
+            o.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+    }
+    // After a restart, numbering goes on after the stored events, and the page gets the numbers.
+    let srv = Server::start_in(dir.clone());
+    let before = order(&srv).iter().map(|x| x.1).max().unwrap();
+    let b = codex_logs(vec![rec(t + 1, "d")]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+    let o = order(&srv);
+    assert_eq!(o.last().unwrap().0, "d");
+    assert!(o.last().unwrap().1 > before);
+    let origin = format!("http://127.0.0.1:{}", srv.ui);
+    let mut ws = ws_connect(srv.ui, Some(&origin)).await.unwrap();
+    let snap = ws_next(&mut ws).await;
+    let sent: Vec<u64> = snap["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["ingest_seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sent.len(), 4);
+    drop(srv);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]

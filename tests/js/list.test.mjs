@@ -2,7 +2,7 @@
 // first, and "Show more" / "Show all" raise the limit. The filter applies before the limit.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { load, log, span, session, reset } from './harness.mjs';
+import { load, log, span, session, reset, fakeDom } from './harness.mjs';
 
 const plain = v => JSON.parse(JSON.stringify(v));
 let app;
@@ -95,4 +95,19 @@ test('rows to draw: the filter\'s rows, or all of them when only the session id 
   app.S.q = 'nothing like it';
   [it] = app.listPage([s]).items;
   assert.equal(it.shown, false);
+});
+
+test('below the list, Show more says how many are left, and Show all only when more than a page is', () => {
+  const dom = fakeDom(), dapp = load({ dom });
+  const id = k => dom.document.getElementById(k);
+  const more = (matching, shown) => {
+    dapp.renderMore({ matching, shown });
+    return id('more').hidden ? null : [id('moreText').textContent, id('moreNext').textContent, id('moreAll').hidden ? null : id('moreAll').textContent];
+  };
+  assert.equal(more(20, 20), null, 'nothing more to show');
+  assert.equal(more(0, 0), null);
+  assert.deepEqual(more(25, 20), ['Showing 20 of 25 sessions', 'Show 5 more', null]);
+  assert.deepEqual(more(40, 20), ['Showing 20 of 40 sessions', 'Show 20 more', null]);
+  assert.deepEqual(more(41, 20), ['Showing 20 of 41 sessions', 'Show 20 more', 'Show all 41']);
+  assert.deepEqual(more(100, 60), ['Showing 60 of 100 sessions', 'Show 20 more', 'Show all 100']);
 });
