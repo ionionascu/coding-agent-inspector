@@ -58,7 +58,7 @@ On a Mac, **Apple menu → About This Mac** shows the chip or processor. Keep th
 
    The executable has no Windows publisher signature. SmartScreen may warn about the download, and Smart App Control or your organization’s policy may block it. If blocked, use a locally permitted [build from source](#build-from-source) or ask your administrator for an approved build. [Microsoft’s Smart App Control guide](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions).
 
-3. Open <http://127.0.0.1:7070> in your browser. Open a **second PowerShell window** in the project you want to work on and run the included launcher (`codex-with-inspector.cmd` for Codex).
+3. Open <http://127.0.0.1:7070> in your browser. Open a **second PowerShell window** in the project you want to work on and run the included launcher by its full path. For Codex, run `& "$HOME/coding-agent-inspector/codex-with-inspector.cmd"` instead.
 
    ```powershell
    & "$HOME/coding-agent-inspector/claude-with-inspector.cmd"

@@ -19,7 +19,7 @@ cd ~/coding-agent-inspector && ./coding-agent-inspector               # start it
 ~/coding-agent-inspector/claude-with-inspector.sh                     # in a second terminal, in your project
 ```
 
-Give Claude a prompt and its session appears in the page. For Codex, run `codex-with-inspector.sh` instead. Which archive to pick, checksum verification, Windows and building from source are in [Install](docs/install.md).
+Give Claude a prompt and its session appears in the page. For Codex, run `~/coding-agent-inspector/codex-with-inspector.sh` instead. Which archive to pick, checksum verification, Windows and building from source are in [Install](docs/install.md).
 
 ## Screenshots
 
