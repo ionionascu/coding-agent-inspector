@@ -4,9 +4,9 @@
 
 Target the latest Claude Code and Codex CLI releases. Their OpenTelemetry exports are the only data sources. Verify event names and fields in the [Claude Code monitoring docs](https://code.claude.com/docs/en/monitoring-usage) and [Codex's OTel settings](https://developers.openai.com/codex/config-advanced#observability-and-telemetry), and against a real `codex exec` capture, since Codex documents few of its event fields. Use the latest stable Rust and keep the toolchain current.
 
-Also keep reading what a few earlier Claude Code and Codex releases log. When a release changes or adds an event format, read the new form beside the old one, never instead of it, and note in a code comment the release it was seen in. Avoid features that need a newer release. When one cannot be avoided, list it with its minimum release under **Supported versions** in the [README](README.md), and say so in the change's description.
+Also keep reading what a few earlier Claude Code and Codex releases log. When a release changes or adds an event format, read the new form beside the old one, never instead of it, and note in a code comment the release it was seen in. Avoid features that need a newer release. When one cannot be avoided, list it with its minimum release under **Supported versions** in [docs/limitations.md](docs/limitations.md#supported-versions), and say so in the change's description.
 
-Prioritize the model, request data and prompt on requests, and content, tool calls, tokens and cost on responses. Unlogged data is out of scope, including redacted extended thinking and calls made while the inspector was stopped. See the [README](README.md) for capture gaps.
+Prioritize the model, request data and prompt on requests, and content, tool calls, tokens and cost on responses. Unlogged data is out of scope, including redacted extended thinking and calls made while the inspector was stopped. See [docs/limitations.md](docs/limitations.md) for capture gaps.
 
 ## Storage and ingestion
 
