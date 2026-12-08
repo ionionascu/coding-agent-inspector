@@ -28,8 +28,8 @@ The catch-all in `.github/CODEOWNERS` includes the workflows and CODEOWNERS itse
    git fetch origin main
    git show --no-patch origin/main
    git show origin/main:Cargo.toml
-   git tag -a v0.1.0-alpha.3 origin/main -m "Coding Agent Inspector 0.1.0-alpha.3"
-   git push origin refs/tags/v0.1.0-alpha.3
+   git tag -a v0.1.0-alpha.4 origin/main -m "Coding Agent Inspector 0.1.0-alpha.4"
+   git push origin refs/tags/v0.1.0-alpha.4
    ```
 
 3. Open **Actions → Release**. The workflow checks that you created a protected tag, that the tagged commit is on `main`, and that the tag equals `v` plus the Cargo version. It reruns CI at that commit. Review the run, the three native build results and their downloadable archives, then approve **Review deployments → release**. Only the publish job receives a token with repository write permission.
