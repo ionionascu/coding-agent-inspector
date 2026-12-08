@@ -9,3 +9,5 @@
 *.password
 *.certSigningRequest
 /developerID_application.cer
+/scripts/demo
+__pycache__/
