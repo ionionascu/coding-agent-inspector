@@ -16,13 +16,26 @@ def check_local_links(document):
     """Relative links and images in shipped Markdown must resolve inside the archive."""
     markdown = document.read_text(encoding="utf-8")
     missing = []
-    for target in re.findall(r"\]\(([^)\s]+)\)", markdown):
+    targets = re.findall(r"\]\(([^)\s]+)\)", markdown) + re.findall(r'(?:src|href)="([^"]+)"', markdown)
+    for target in targets:
         if target.startswith("#") or re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I):
             continue
         path = target.split("#", 1)[0]
         if not (document.parent / path).exists():
             missing.append(path)
     assert not missing, f"{document.name} links missing from the archive: {missing}"
+
+
+def ship_markdown(name, folder, repository, version):
+    """Copy a Markdown file into the archive, pointing links to files it doesn't ship at the tagged repository."""
+    text = Path(name).read_text(encoding="utf-8")
+    raw = f"{repository}/raw/refs/tags/v{version}/"
+    blob = f"{repository}/blob/v{version}/"
+    for prefix in ["](", 'src="', 'href="']:
+        text = text.replace(prefix + "docs/images/", prefix + raw + "docs/images/")
+        text = text.replace(prefix + "docs/", prefix + blob + "docs/")
+    text = text.replace("](AGENTS.md)", f"]({blob}AGENTS.md)")
+    (folder / name).write_text(text, encoding="utf-8")
 
 
 def smoke_test(folder, project, version, windows):
@@ -122,18 +135,10 @@ def main(target):
         folder = root / "stage" / name
         folder.mkdir(parents=True)
         for source in [Path("target") / target / "release" / binary, *map(Path, launchers),
-                       Path("LICENSE"), Path("SECURITY.md"), Path("target/notices/THIRD-PARTY.txt")]:
+                       Path("LICENSE"), Path("target/notices/THIRD-PARTY.txt")]:
             shutil.copy2(source, folder)
-        readme = Path("README.md").read_text(encoding="utf-8")
-        (folder / "README.md").write_text(
-            readme.replace("](docs/images/", f"]({repository}/raw/refs/tags/v{version}/docs/images/"),
-            encoding="utf-8",
-        )
-        contributing = Path("CONTRIBUTING.md").read_text(encoding="utf-8")
-        (folder / "CONTRIBUTING.md").write_text(
-            contributing.replace("](AGENTS.md)", f"]({repository}/blob/v{version}/AGENTS.md)"),
-            encoding="utf-8",
-        )
+        for document in ["README.md", "CONTRIBUTING.md", "SECURITY.md"]:
+            ship_markdown(document, folder, repository, version)
         base_name = dist / f"{name}-v{version}-{target}"
         if target.endswith("-apple-darwin"):
             archive = macos_archive.make_archive(folder, base_name)
