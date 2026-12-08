@@ -52,7 +52,7 @@ The agents already export OpenTelemetry, and a collector with Grafana can chart 
 
 ## Privacy
 
-Everything stays on your machine. The inspector listens only on 127.0.0.1, sends nothing anywhere, and stores what it receives in plain text under `data/`. The launchers capture full prompts, responses, tool arguments and API bodies, so **`data/` can contain source code, file paths and secrets**. Treat it as private and keep it out of issues and screenshots. Details are in [SECURITY.md](SECURITY.md).
+The inspector runs on your own computer and sends nothing anywhere; the agent still talks to its model provider as usual. By default it listens only on 127.0.0.1. Binding it to another address with `--host` exposes every captured session to that network. It stores what it receives in plain text under `data/`. The launchers capture full prompts, responses and tool arguments, and for Claude Code also the complete API request and response bodies, so **`data/` can contain source code, file paths and secrets**. Treat it as private and keep it out of issues and screenshots. Details are in [SECURITY.md](SECURITY.md).
 
 ## Documentation
 
