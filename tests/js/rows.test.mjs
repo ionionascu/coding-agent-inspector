@@ -186,6 +186,28 @@ test('a tool row without a result stops running once its agent sends its next re
   same(l2([...sub, ask('rq2', 50, { agent_id: 'a3f2c1b4d', query_source: 'compact' })]), { 'tool:tu1': over });
 });
 
+test('regression: a subagent named only by agent.name is another agent for tool rows without a result', () => {
+  // Older Claude Code names a subagent by agent.name alone, without agent_id. The main session's
+  // next request does not end the subagent's tool, nor the subagent's its, as in the graph.
+  const NAMED = { 'agent.name': 'Explore' }, q = { query_source: 'q' };
+  const ask = (rq, ts, attrs = {}) => log('api_request', { request_id: rq, model: 'm', duration_ms: 10, ...q, ...attrs }, { ts });
+  const decide = (tu, rq, ts, attrs = {}) => log('tool_decision', { tool_use_id: tu, request_id: rq, tool_name: 'Bash', decision: 'accept', source: 'config', ...attrs }, { ts });
+  const l2 = events => Object.fromEntries(session(app, events).rows.filter(r => r.type === 'tool').map(r => [r.key, r.view.l2]));
+  const run = 'accept (config) · running…', over = 'accept (config) · ∅ no result logged (its agent has already sent its next request)';
+  // The main session's tool, then a request of the subagent: the main session has not moved on.
+  const mainTool = [ask('rq1', 10), decide('tu1', 'rq1', 11)];
+  same(l2([...mainTool, ask('rq2', 50, NAMED)]), { 'tool:tu1': run });
+  same(l2([...mainTool, ask('rq2', 50)]), { 'tool:tu1': over });
+  // The subagent's tool, then a request of the main session: the subagent has not moved on.
+  const subTool = [ask('rq1', 10, NAMED), decide('tu1', 'rq1', 11, NAMED)];
+  same(l2([...subTool, ask('rq2', 50)]), { 'tool:tu1': run });
+  same(l2([...subTool, log('api_request_body', { request_body_id: 'rb2', ...q }, { ts: 50 })]), { 'tool:tu1': run });
+  same(l2([...subTool, ask('rq2', 50, NAMED)]), { 'tool:tu1': over });
+  same(l2([...subTool, log('api_request_body', { request_body_id: 'rb2', ...q, ...NAMED }, { ts: 50 })]), { 'tool:tu1': over });
+  // Another subagent type is another agent too.
+  same(l2([...subTool, ask('rq2', 50, { 'agent.name': 'Plan' })]), { 'tool:tu1': run });
+});
+
 test('a logged decision without a logged result takes its outcome from the execution span', () => {
   const s = session(app, [
     log('tool_decision', { tool_use_id: 'tu1', tool_name: 'Bash', decision: 'accept', source: 'config' }, { ts: 1 }),
@@ -196,6 +218,14 @@ test('a logged decision without a logged result takes its outcome from the execu
   const v = s.rows[0].view;
   assert.equal(v.l2, 'accept (config) · ✗ failed: exit 1');
   assert.equal(v.failed, true);
+  // A successful execution span says so; a failed one without an error just says failed.
+  const outcome = attrs => session(app, [
+    log('tool_decision', { tool_use_id: 'tu1', tool_name: 'Bash', decision: 'accept', source: 'config' }, { ts: 1 }),
+    span('claude_code.tool', { tool_use_id: 'tu1', tool_name: 'Bash' }, { ts: 1, spanId: 'p' }),
+    span('claude_code.tool.execution', { tool_use_id: 'tu1', ...attrs }, { ts: 2, parent: 'p' }),
+  ]).rows[0].view;
+  same([outcome({ success: true }).l2, outcome({ success: true }).failed], ['accept (config) · ✓ success', false]);
+  assert.equal(outcome({ success: false }).l2, 'accept (config) · ✗ failed');
 });
 
 test('failed and rejected tool calls', () => {

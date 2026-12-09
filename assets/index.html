@@ -529,6 +529,23 @@ function buildSession(s) {
     }
   }
   rows.sort((x, y) => x.ts - y.ts);
+  // The agent that raised an event, as the graph's agentId names it: its agent_id, else the agent
+  // of its request (a subagent's tool decision may name none), else, for older Claude Code that
+  // names a subagent only by agent.name, that name. '' is the main session.
+  // The model requests sent (logs and spans) are gathered in the same pass, for the tool rule below.
+  const rqSrc = new Map(), rqWho = new Map(), sent = [];
+  for (const e of evs) {
+    const a = e.attrs || {};
+    if (a.request_id && a.query_source) rqSrc.set(a.request_id, a.query_source);
+    if (a.request_id && a.agent_id) rqWho.set(a.request_id, Graph.canonAgent(a.agent_id));
+    if (e.kind === 'log' && (e.name === 'api_request_body' || e.name === 'api_request' || e.name === 'api_error')) {
+      const ts = Graph.sentAt(e);
+      if (ts != null) sent.push({ ts, a });
+    } else if (e.kind === 'span' && e.name === 'claude_code.llm_request') {
+      sent.push({ ts: e.ts_ms, a });
+    }
+  }
+  const whoOf = a => Graph.canonAgent(a.agent_id) || rqWho.get(a.request_id) || (a['agent.name'] ? 'name:' + a['agent.name'] : '');
   // A model call whose end was never logged, but that its agent has moved past, is not waiting.
   const calls = [];
   for (const r of rows) {
@@ -537,10 +554,7 @@ function buildSession(s) {
     // Any other event of the call ends it, except a refusal the API retried on another model.
     // A Codex request that a later request of its thread interrupted is over too.
     const logged = r.events.some(e => e.name !== 'api_request_body' && !(e.name === 'api_refusal' && truthy(e.attrs.server_fallback_hop)));
-    // Older Claude Code names a subagent by agent.name alone: it is another agent than the main
-    // session, as in the graph's agentId.
-    const who = Graph.canonAgent(req.attrs.agent_id) || (req.attrs['agent.name'] ? 'name:' + req.attrs['agent.name'] : '');
-    calls.push({ id: r.key, ts: req.ts_ms, sent: evKey(req), who, qsrc: req.attrs.query_source, pos: Graph.convPos(req.summary),
+    calls.push({ id: r.key, ts: req.ts_ms, sent: evKey(req), who: whoOf(req.attrs), qsrc: req.attrs.query_source, pos: Graph.convPos(req.summary),
       ended: logged || Codex.interrupted(req), logged, main: !req.attrs.agent_id && !req.attrs['agent.name'] && !req.rawName, model: req.attrs.model || req.summary?.model,
       fp: req.summary?.fingerprint });
   }
@@ -557,24 +571,12 @@ function buildSession(s) {
   // wording goes before "likely cancelled" and "a later call has already ended".
   const retried = Graph.retriedCalls(calls, yours);
   // A tool call with no result whose agent has since sent its next model request is over too.
-  const rqSrc = new Map(), rqWho = new Map(), sends = [], tools = [];
-  for (const e of evs) {
-    const a = e.attrs || {};
-    if (a.request_id && a.query_source) rqSrc.set(a.request_id, a.query_source);
-    if (a.request_id && a.agent_id) rqWho.set(a.request_id, Graph.canonAgent(a.agent_id));
-    if (e.kind === 'log' && (e.name === 'api_request_body' || e.name === 'api_request' || e.name === 'api_error')) {
-      const ts = Graph.sentAt(e);
-      if (ts != null) sends.push({ ts, who: Graph.canonAgent(a.agent_id) || '', qsrc: a.query_source });
-    } else if (e.kind === 'span' && e.name === 'claude_code.llm_request') {
-      sends.push({ ts: e.ts_ms, who: Graph.canonAgent(a.agent_id) || '', qsrc: a.query_source });
-    }
-  }
+  const sends = sent.map(({ ts, a }) => ({ ts, who: whoOf(a), qsrc: a.query_source })), tools = [];
   for (const r of rows) {
     const logOf = name => r.events.find(e => e.name === name && e.kind === 'log');
     const d = r.type === 'tool' && !logOf('tool_result') && logOf('tool_decision');
     if (!d) continue;
-    const rq = d.attrs.request_id;
-    tools.push({ id: r.key, ts: d.ts_ms, who: Graph.canonAgent(d.attrs.agent_id) || rqWho.get(rq) || '', qsrc: Graph.toolQuery(d, rqSrc) });
+    tools.push({ id: r.key, ts: d.ts_ms, who: whoOf(d.attrs), qsrc: Graph.toolQuery(d, rqSrc) });
   }
   const toolsOver = Graph.finishedTools(tools, sends);
   // Once the session exited (/exit or /clear), nothing it had started still waits.

@@ -86,3 +86,9 @@ Measure Rust and page-logic coverage with the commands below. Neither may drop. 
 cargo llvm-cov --locked --summary-only --fail-under-lines 95
 node --test --experimental-test-coverage tests/js/*.test.mjs
 ```
+
+## Scheduled cleanups
+
+Check this list against today's date at the start of a task. When an item is due, tell the user and offer to do it.
+
+- **Due 2027-02-09: drop subagents named only by `agent.name`.** Claude Code before v2.1.310 names a subagent by its type (`agent.name`) without an `agent_id`. The page falls back to `name:<agent.name>` as the subagent's identity in the graph's `agentId`, the list's `whoOf` (`assets/index.html`) and its main-session check, and `userPromptTimes`. If no release the README or [Supported versions](docs/limitations.md#supported-versions) still promises needs it, remove the fallback with its tests, and update the subagent ids row of that table. Keep Codex's `agent.name`, which `assets/codex.js` sets beside an `agent_id`.
