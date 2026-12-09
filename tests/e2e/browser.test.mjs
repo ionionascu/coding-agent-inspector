@@ -304,7 +304,57 @@ test('requests you cancelled are not in flight, and keep their model icon after 
   assert.deepEqual(page.errors, []);
 });
 
-test('a tool call whose result was never logged stops running once its agent sends its next request', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+test('a request Claude Code sent again by itself is over, not waiting or cancelled, in the list, the graph and the flow', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  // Claude Code 2.1.340 logs nothing for an attempt whose stream failed before anything usable
+  // arrived, then sends the identical request again. Bodies are files, as Claude Code writes them,
+  // so the server computes their fingerprints.
+  const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-retried', model = 'claude-opus-5-5', now = Date.now();
+  const user = t => ({ role: 'user', content: [{ type: 'text', text: t }] });
+  const call = { role: 'assistant', content: [{ type: 'tool_use', id: 'rtu1', name: 'Bash', input: { command: 'echo hi' } }] };
+  const results = { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'rtu1', content: 'hi' }] };
+  const file = (name, v) => { fs.writeFileSync(path.join(raw, name), JSON.stringify(v)); return path.join(raw, name); };
+  const a = rb => ({ request_body_id: rb, model, query_source: 'repl_main_thread' });
+  const sent = (rb, ts, messages) => rec(sid, 'api_request_body', ts, { ...a(rb), body_ref: file(rb + '.request.json', { model, system: 'sys', messages }) });
+  const ended = (rb, ts, content) => [rec(sid, 'api_response_body', ts, { ...a(rb), request_id: 'rq-' + rb, body_ref: file(rb + '.response.json', { id: 'msg_' + rb, model, content, stop_reason: 'end_turn' }) }),
+    rec(sid, 'api_request', ts, { ...a(rb), request_id: 'rq-' + rb, cost_usd: 0.25, input_tokens: 100, output_tokens: 20, duration_ms: 800 })];
+  const after = [user('run it'), call, results];
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'run it' }),
+    sent('rs1', now - 29000, [user('run it')]), ...ended('rs1', now - 28000, call.content),
+    sent('rs2', now - 27000, after));
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  const l1 = `[...${rows(sid)}.querySelectorAll('.row .sum .l1')].map(l => l.textContent)`;
+  await waitFor(`${l1}.some(t => t.endsWith('⏳ waiting for response…'))`, 'the attempt waiting');
+  // The same request again: the attempt turns over live, before the retry ends.
+  await post(sent('rs3', now - 26000, after));
+  const RETRIED = '∅ no response logged (the same request was sent again)';
+  await waitFor(`${l1}.filter(t => t.endsWith(${JSON.stringify(RETRIED)})).length === 1 && ${l1}.filter(t => t.endsWith('⏳ waiting for response…')).length === 1`, 'the attempt retried, the retry waiting');
+  // The retry ends, and your next prompt and its call follow: still retried, not likely cancelled.
+  await post(...ended('rs3', now - 25000, [{ type: 'text', text: 'Done.' }]),
+    rec(sid, 'user_prompt', now - 10000, { prompt: 'now say hi' }),
+    sent('rs4', now - 9000, [...after, { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, user('now say hi')]),
+    ...ended('rs4', now - 8000, [{ type: 'text', text: 'hi' }]));
+  await waitFor(`${l1}.filter(t => t.endsWith('hi')).length >= 1 && ${l1}.filter(t => t.endsWith(${JSON.stringify(RETRIED)})).length === 1`, 'the rows after your next prompt');
+  assert.equal(await page.evaluate(`${l1}.some(t => t.includes('likely cancelled'))`), false);
+
+  // The graph counts it as a call with no response, nothing in flight.
+  await page.evaluate(`location.hash = '#/graph/${sid}'`);
+  const labels = `[...document.querySelectorAll('#graphView .elbl')].map(l => [...l.querySelectorAll('.l1, .l2')].map(t => t.textContent).join(' | '))`;
+  await waitFor(`!document.getElementById('graphView').hidden && ${labels}.some(t => t.includes('∅ 1 no response'))`, 'the arrow with one call with no response');
+  assert.equal(await page.evaluate(`${labels}.some(t => t.includes('⏳'))`), false, 'nothing in flight');
+
+  // The flow says why its thinking step has no response.
+  await page.evaluate(`location.hash = '#/flow/${sid}'`);
+  const blocks = `[...document.querySelectorAll('#fCanvas .fb.k-model')].map(b => b.textContent)`;
+  await waitFor(`${blocks}.length > 0 && ${blocks}.some(t => t.includes('1 without response'))`, 'the thinking step with the attempt');
+  assert.equal(await page.evaluate(`${blocks}.some(t => t.includes('likely cancelled'))`), false);
+  await page.evaluate(`location.hash = '#/'`);
+  assert.deepEqual(page.errors, []);
+});
+
+test('a tool call whose result was never logged stops running once its agent sends its next request',{ skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const now = Date.now(), sid = 'sess-lost-tool';
   const ask = (rq, ts) => rec(sid, 'api_request', ts, { request_id: rq, model: 'claude-opus-5-5', query_source: 'repl_main_thread', duration_ms: 500 });
   // The Bash call's tool_result came while the inspector was down.

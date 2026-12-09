@@ -14,9 +14,9 @@ const Graph = (() => {
   const NO_RESPONSE = {
     dropped: 'the next prompt was sent, so the suggestion was dropped',
     interrupted: 'interrupted: its thread sent a new request',
+    retried: 'the same request was sent again',
     cancelled: 'you sent a new prompt: likely cancelled',
     superseded: 'a later call has already ended',
-    retried: 'the same request was sent again',
     exited: 'the session exited',
     window: `not within ${RUNNING_WINDOW / 60e3} minutes`,
   };
@@ -852,6 +852,36 @@ const Graph = (() => {
     }
     return over;
   }
+  // A request Claude Code sent again by itself. When a response stream fails before anything
+  // usable arrived (cut off before any content or inside a lone tool call, or ended by an error
+  // event after only thinking), Claude Code logs nothing for the attempt: no api_request,
+  // api_error or response body. After a short wait it sends the identical request again, and the
+  // retry's cost_usd includes the failed attempts' (seen in Claude Code 2.1.340, alike on the
+  // Anthropic API, Vertex and Foundry). A call with no end is over once the same agent sent the
+  // identical request (same fingerprint: model, system prompt, tools and messages) for the same
+  // query source later. This is told apart before cancelledCalls and supersededCalls, which
+  // would otherwise word it as cancelled or overtaken. For a call of the main session, a prompt
+  // of yours logged in between means something else: you cancelled the call (Claude Code then
+  // withdraws it) and sent the same prompt again, so the next request can be identical.
+  // items: { id, ts, sent?, who, qsrc, fp (fingerprint), ended, main }; prompts as for
+  // cancelledCalls. Returns the ids of the calls that are over.
+  function retriedCalls(items, prompts = []) {
+    const over = new Set(), byReq = new Map(), at = c => c.sent ?? c.ts;
+    for (const c of items) {
+      if (!c.fp) continue;
+      const k = [c.who, c.qsrc || '', c.fp].join('|');
+      if (!byReq.has(k)) byReq.set(k, []);
+      byReq.get(k).push(c);
+    }
+    for (const list of byReq.values()) {
+      for (const c of list) {
+        if (c.ended) continue;
+        const cancelled = d => c.main && prompts.some(p => comesAfter(p, at(c), false) && comesAfter(at(d), p, true));
+        if (list.some(d => d !== c && comesAfter(at(d), at(c), false) && !cancelled(d))) over.add(c.id);
+      }
+    }
+    return over;
+  }
   // The times of the prompts you sent: user_prompt logs (in log order) and claude_code.interaction
   // spans (which stand in for prompts not logged), not a message from another agent, a background
   // task's notification, or a prompt of a subagent (agent_id, or agent.name in older Claude Code).
@@ -1183,33 +1213,29 @@ const Graph = (() => {
     const endLogged = new Set([...closed].filter(id => !interrupted.has(id)));
     // A call whose end was never logged (sent while the inspector was down, say) is over once its
     // agent has ended a later call further on in the conversation, once you sent a new prompt
-    // and its agent the next request (a call you cancelled), or, a prompt suggestion, once you
-    // sent a prompt.
+    // and its agent the next request (a call you cancelled), once its agent sent the same request
+    // again (a retry), or, a prompt suggestion, once you sent a prompt.
     const items = bodies.map(b => ({
       id: b.id, ts: b.e.ts_ms, who: b.who, qsrc: b.e.attrs.query_source, pos: convPos(b.e.summary), ended: closed.has(b.id),
-      sent: [b.e.ts_ms, b.e.seq ?? 0, b.e.id], main: !b.aid && !b.e.rawName,
+      sent: [b.e.ts_ms, b.e.seq ?? 0, b.e.id], main: !b.aid && !b.e.rawName, fp: b.e.summary?.fingerprint,
     }));
-    const superseded = supersededCalls(items), cancelled = cancelledCalls(items, userPromptTimes(all));
-    const dropped = dismissedSuggestions(items, evs.filter(e => e.name === 'user_prompt').map(e => e.ts_ms));
-    for (const id of [...superseded, ...cancelled, ...dropped]) closed.add(id);
     // A retry sends the same request again: an earlier attempt is over once a later one exists.
     // Only an identical request (same model, system prompt, tools and messages: the fingerprint)
     // counts; parallel calls that merely share the last user message stay in flight separately.
-    const sameReq = b => {
-      const f = b.e.summary?.fingerprint;
-      return f ? [b.who, b.e.attrs.query_source || '', f].join('|') : null;
-    };
+    const prompts = userPromptTimes(all);
+    const superseded = supersededCalls(items), cancelled = cancelledCalls(items, prompts), retried = retriedCalls(items, prompts);
+    const dropped = dismissedSuggestions(items, evs.filter(e => e.name === 'user_prompt').map(e => e.ts_ms));
+    for (const id of [...superseded, ...cancelled, ...dropped, ...retried]) closed.add(id);
     // A sent request is one of its model's calls even before (or without) an end: one that is
     // over without an end logged still draws its model's icon and arrow, as a call with no
     // response (`lost`, with why it is over, worded as in the list), never with tokens or cost.
     // That includes a prompt suggestion dropped when you sent a prompt: it went to the model too,
     // and the list shows it as a row of its own, so the icon that lists the model's calls has it.
-    const lastAttempt = new Map(), inflight = [], lost = [];
-    for (const b of bodies) { const k = sameReq(b); if (k) lastAttempt.set(k, b); }
+    const inflight = [], lost = [];
     for (const b of bodies) {
       if (endLogged.has(b.id)) continue;
-      const k = sameReq(b), why = dropped.has(b.id) ? 'dropped' : interrupted.has(b.id) ? 'interrupted' : cancelled.has(b.id) ? 'cancelled'
-        : superseded.has(b.id) ? 'superseded' : k && lastAttempt.get(k) !== b ? 'retried' : exited ? 'exited'
+      const why = dropped.has(b.id) ? 'dropped' : interrupted.has(b.id) ? 'interrupted' : retried.has(b.id) ? 'retried'
+        : cancelled.has(b.id) ? 'cancelled' : superseded.has(b.id) ? 'superseded' : exited ? 'exited'
         : now - b.e.ts_ms >= RUNNING_WINDOW ? 'window' : null;
       const up = edge(b.who, modelNode(b.e.attrs.model || b.e.summary?.model, b.e.ts_ms).key, 'mout');
       if (why) { lost.push({ ...b, why, reason: NO_RESPONSE[why] }); up.lost++; g.nodes.get(up.to).lost++; continue; }
@@ -2585,10 +2611,10 @@ const Graph = (() => {
   }
 
   // graphEvents, canonAgent, shellEffects, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
-  // supersededCalls, dismissedSuggestions, cancelledCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls,
+  // supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls,
   // discardedBodies, finishedTools, sentAt and exitedAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
   // toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices and agentMessage are shared with the
   // flow view (flow.js).
-  return { ARR, render, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();
