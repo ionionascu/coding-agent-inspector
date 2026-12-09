@@ -702,6 +702,16 @@ const Graph = (() => {
     return list.filter(n => str(n?.tool_use_id)).map(n => ({ toolUseId: n.tool_use_id, taskId: str(n.task_id),
       status: str(n.status), summary: str(n.summary), end: endStatus(str(n.status)) }));
   }
+  // A task the agent stops itself (TaskStop, naming its task id) gets no notification (seen in
+  // Claude Code 2.1.340). Only the launch's result tells a task's id: the server lists the ids a
+  // request's tool results name as started (task_launches). The tasks a request body lists:
+  // [{ toolUseId, taskId }], [] for any other event and for a body summarized before the server did.
+  function bodyLaunches(e) {
+    const list = e?.name === 'api_request_body' ? e.summary?.task_launches : null;
+    if (!Array.isArray(list)) return [];
+    const str = v => typeof v === 'string' && v ? v : null;
+    return list.filter(n => str(n?.tool_use_id) && str(n?.task_id)).map(n => ({ toolUseId: n.tool_use_id, taskId: n.task_id }));
+  }
 
   // ------------------------------------------------------------ messages from agents
   // A message another agent sent this one reaches it as a user_prompt that is not yours:
@@ -1088,6 +1098,7 @@ const Graph = (() => {
       return r;
     };
     const calls = new Map();   // tool_use_id -> merged tool_decision/tool_result
+    const taskOf = new Map();  // background task id -> tool_use_id of the call that started it
     const bodies = [], ends = [];   // request bodies, and the events that end a model call
     // Calls whose response Claude Code discarded, by request_id: still calls (they were billed),
     // counted apart from errors.
@@ -1172,6 +1183,8 @@ const Graph = (() => {
             const tc = calls.get(tn.toolUseId);
             if (tc && !AGENT_TOOLS.has(tc.name) && !tc.notices?.some(x => x.end)) (tc.notices ||= []).push({ ...tn, e });
           }
+          // The first call a body names for a task id started it: a later output quoting its line did not.
+          for (const l of bodyLaunches(e)) if (!taskOf.has(l.taskId)) taskOf.set(l.taskId, l.toolUseId);
           break;
         case 'tool_decision': case 'tool_result': {
           const tid = a.tool_use_id || 'ev' + e.id;
@@ -1255,6 +1268,24 @@ const Graph = (() => {
     const sends = [...bodies, ...ends].map(({ e, who }) => ({ ts: sentAt(e), who, qsrc: e.attrs.query_source })).filter(x => x.ts != null);
     const pending = [...calls.values()].filter(c => !c.result);
     const toolsOver = finishedTools(pending.map(c => ({ id: c.id, ts: c.ts, who: c.who, qsrc: toolQuery(c.decision, rqSrc) })), sends);
+    // A task its agent stopped (a successful TaskStop) ends there, as stopped: no notification
+    // comes (see bodyLaunches). The task is the call that started the id TaskStop names. For a
+    // launch no body names (summarized before the server listed launches, or no body logged), it
+    // is the agent's only background task running then; with several, which one is unknown.
+    const ongoing = c => c && !AGENT_TOOLS.has(c.name) && !c.notices?.some(x => x.end);
+    const launchIds = new Set(taskOf.values());
+    for (const s of calls.values()) {
+      if (s.name !== 'TaskStop' || !truthy(s.result?.attrs?.success)) continue;
+      const tid = inputField(s, 'task_id');
+      if (typeof tid !== 'string' || !tid) continue;
+      let tc = taskOf.has(tid) ? calls.get(taskOf.get(tid)) : null;
+      if (!taskOf.has(tid)) {
+        const running = [...calls.values()].filter(c => c.who === s.who && c.ts < s.ts && ongoing(c) && !launchIds.has(c.id)
+          && truthy(c.result?.attrs?.success) && launchedInBackground(c));
+        if (running.length === 1) tc = running[0];
+      }
+      if (ongoing(tc)) (tc.notices ||= []).push({ toolUseId: tc.id, taskId: tid, status: 'stopped', summary: null, end: true, stopped: true, e: s.result });
+    }
     const agentCalls = [], sendCalls = [];
     for (const c of calls.values()) {
       c.a = { ...(c.decision?.attrs || {}), ...(c.result?.attrs || {}) };
@@ -1269,7 +1300,7 @@ const Graph = (() => {
       // call whose launch result was never logged.
       c.end = c.notices?.find(x => x.end) || null;
       c.bg = !c.rejected && (!!c.notices || (!!c.result && c.ok && launchedInBackground(c)));
-      if (c.bg && c.end) c.ok = c.ok !== false && /^completed$/i.test(c.end.status);
+      if (c.bg && c.end) c.ok = c.ok !== false && (c.end.stopped || /^completed$/i.test(c.end.status));
       else if (c.bg && c.ok !== false) c.bgRunning = sessionActive || (!exited && c.name === 'Monitor' && monitorLasts(c));
       if (c.name === 'SendMessage') { sendCalls.push(c); continue; }
       // A subagent's hand-back is its result, which the result arrow shows: not a tool of its own,
@@ -2616,5 +2647,5 @@ const Graph = (() => {
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
   // toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices and agentMessage are shared with the
   // flow view (flow.js).
-  return { ARR, render, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

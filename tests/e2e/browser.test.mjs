@@ -412,6 +412,37 @@ test('a Monitor shows as running in the background until its task notification a
   assert.deepEqual(page.errors, []);
 });
 
+test('a background command the agent stopped itself (TaskStop) no longer runs in the graph', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  // Reported: background commands the agent had stopped with TaskStop showed as running whenever
+  // the session was active: Claude Code 2.1.340 sends no notification for them. Two run; the
+  // request after their launch (a body file, as Claude Code writes it) tells their task ids, and
+  // the stop names one of them.
+  const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-taskstop', model = 'claude-opus-5-5', now = Date.now();
+  const bg = (tu, cmd, ts) => [rec(sid, 'tool_decision', ts, { tool_use_id: tu, tool_name: 'Bash', decision: 'accept', source: 'config' }),
+    rec(sid, 'tool_result', ts + 6, { tool_use_id: tu, tool_name: 'Bash', success: 'true', duration_ms: 6,
+      tool_input: JSON.stringify({ command: cmd, run_in_background: true }) })];
+  const launched = id => `Command running in background with ID: ${id}. Output is being written to: /tmp/tasks/${id}.output.`;
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'start both servers' }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'sb1', name: 'Bash', input: { command: 'serve a' } }, { type: 'tool_use', id: 'sb2', name: 'Bash', input: { command: 'serve b' } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'sb1', content: launched('bka') }, { type: 'tool_result', tool_use_id: 'sb2', content: launched('bkb') }] }];
+  fs.writeFileSync(path.join(raw, 'rts1.request.json'), JSON.stringify({ model, system: 'sys', messages }));
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'start both servers' }), ...bg('sb1', 'serve a', now - 29000), ...bg('sb2', 'serve b', now - 28990),
+    rec(sid, 'api_request_body', now - 28000, { request_body_id: 'rts1', model, query_source: 'repl_main_thread', body_ref: path.join(raw, 'rts1.request.json') }));
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
+  const label = `[...document.querySelectorAll('#graphView .elbl')].map(l => l.querySelector('.l1')?.textContent || '')`;
+  await waitFor(`!document.getElementById('graphView').hidden && ${label}.includes('⏳ 2 in background')`, 'both commands running');
+
+  // The agent stops the second one: it ends there, as stopped, not failed; the first still runs.
+  await post(rec(sid, 'tool_decision', now - 10000, { tool_use_id: 'st1', tool_name: 'TaskStop', decision: 'accept', source: 'config' }),
+    rec(sid, 'tool_result', now - 9990, { tool_use_id: 'st1', tool_name: 'TaskStop', success: 'true', duration_ms: 10, tool_input: '{"task_id":"bkb"}' }));
+  await waitFor(`${label}.includes('⏳ 1 in background') && !${label}.includes('⏳ 2 in background')`, 'one command stopped');
+  await clickIcon('tool:terminal');
+  await waitFor(`!document.getElementById('gPanel').hidden && document.getElementById('gPanel').textContent.includes('background task stopped after 19.0s')`, 'the panel line');
+  assert.equal(await page.evaluate(`document.getElementById('gPanel').textContent.includes('✗')`), false, 'a stopped task did not fail');
+  assert.deepEqual(page.errors, []);
+});
+
 test('after /exit or /clear the session is no longer active and nothing it started still runs', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const now = Date.now(), sid = 'sess-exit';
   // A background command whose end notification never came, and a tool call whose result never came.

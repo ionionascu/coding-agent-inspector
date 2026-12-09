@@ -355,6 +355,77 @@ test('a request body that repeats a notification changes nothing, and never ends
   assert.equal(graph([...started, bodyWith('rb2', T(9), [tnote('elsewhere')])]).edges.get('main>tool:terminal').bg, 1);
 });
 
+// A TaskStop call (its logged tool_input names the task) and a request body whose summary lists
+// the tasks its tool results started (task_launches, read by the server; Claude Code 2.1.340).
+const stop = (tu, ts, taskId, attrs = {}) => launch(tu, 'TaskStop', ts, { task_id: taskId }, attrs);
+const bodyLaunched = (rb, ts, launches) => log('api_request_body', { request_body_id: rb, query_source: 'repl_main_thread', model: 'claude-opus-5-5' },
+  { ts, summary: { model: 'claude-opus-5-5', n_messages: 1, task_launches: launches.map(([tu, id]) => ({ tool_use_id: tu, task_id: id })) } });
+const tasks = g => g.nodes.get('tool:terminal').list.filter(c => c.name !== 'TaskStop')
+  .map(c => [c.id, c.end?.status ?? null, c.ok, !!c.running]);
+
+test('bodyLaunches reads the tasks a request body lists as started, and nothing else', () => {
+  same(Graph.bodyLaunches(bodyLaunched('rb1', T(1), [['tu1', 'bk1'], ['tu2', 'bk2']])), [{ toolUseId: 'tu1', taskId: 'bk1' }, { toolUseId: 'tu2', taskId: 'bk2' }]);
+  same(Graph.bodyLaunches(log('api_request_body', {}, { ts: T(1), summary: { task_launches: [{ tool_use_id: 'tu1' }, { task_id: 'x' }, { tool_use_id: '', task_id: 'y' }, null] } })), []);
+  // A body summarized before the server listed them, and any other event: none.
+  same(Graph.bodyLaunches(bodyWith('rb1', T(1))), []);
+  same(Graph.bodyLaunches(log('api_response_body', {}, { ts: T(1), summary: { task_launches: [{ tool_use_id: 'tu1', task_id: 'x' }] } })), []);
+  same(Graph.bodyLaunches(null), []);
+});
+
+test('regression: background commands the agent stopped itself (TaskStop) no longer run, also with older summaries', () => {
+  // Reported: two background commands this session started (scratch servers) and later stopped
+  // with TaskStop showed as running whenever the session was active. Claude Code 2.1.340 sends no
+  // notification for a task its agent stopped. Their request bodies were summarized before the
+  // server listed task launches: each stop names a task id no body tells, and its agent had one
+  // background task running then.
+  const g = graph([log('user_prompt', { 'prompt.id': 'p1', prompt: 'verify' }, { ts: T(0) }),
+    ...launch('b1', 'Bash', T(1), { command: 'exec inspector --ui-port 17171', run_in_background: true }),
+    ...stop('s1', T(10), 'bryogxufp'),
+    ...launch('b2', 'Bash', T(12), { command: 'exec inspector --ui-port 17171', run_in_background: true }),
+    ...stop('s2', T(30), 'buymvabhr'),
+    bodyWith('rb9', T(40))]);
+  same(tasks(g), [['b1', 'stopped', true, false], ['b2', 'stopped', true, false]]);
+  const e = g.edges.get('main>tool:terminal');
+  same([e.inflight, e.bg], [0, 0]);
+  const down = g.edges.get('tool:terminal>main');
+  assert.equal(down.fails, 0);
+  assert.match(down.title, /Bash \(background task stopped after 9\.0s\)/);
+  assert.match(down.title, /Bash \(background task stopped after 18\.0s\)/);
+});
+
+test('a TaskStop ends the task whose id the launch result named, and only that one', () => {
+  const started = [...launch('b1', 'Bash', T(1), { command: 'serve a', run_in_background: true }),
+    ...launch('b2', 'Bash', T(2), { command: 'serve b', run_in_background: true }),
+    bodyLaunched('rb2', T(3), [['b1', 'bk1'], ['b2', 'bk2']])];
+  same(tasks(graph([...started, ...stop('s1', T(9), 'bk2')])), [['b1', null, true, true], ['b2', 'stopped', true, false]]);
+  // A Monitor too, though its own timeout has not passed.
+  const m = graph([...monitor('m1', T(1), { timeout_ms: 3600e3 }), bodyLaunched('rb2', T(2), [['m1', 'bm1']]), ...stop('s1', T(9), 'bm1')]);
+  same(tasks(m), [['m1', 'stopped', true, false]]);
+  // The first call a body names for a task id started it: a later output quoting the line did not.
+  const q = graph([...started, ...launch('g1', 'Bash', T(4), { command: 'grep -r background' }), bodyLaunched('rb3', T(5), [['b1', 'bk1'], ['g1', 'bk2']]),
+    ...stop('s1', T(9), 'bk2')]);
+  same(tasks(q).filter(t => t[0] !== 'g1'), [['b1', null, true, true], ['b2', 'stopped', true, false]]);
+});
+
+test('a TaskStop changes nothing when it failed, came after the end, or cannot tell which task it stopped', () => {
+  const two = [...launch('b1', 'Bash', T(1), { command: 'serve a', run_in_background: true }),
+    ...launch('b2', 'Bash', T(2), { command: 'serve b', run_in_background: true })];
+  // Two tasks running and no body naming the stopped one: either could be it.
+  same(tasks(graph([...two, ...stop('s1', T(9), 'bk9')])), [['b1', null, true, true], ['b2', null, true, true]]);
+  // A task whose id is known to be another one is not it: the other running task is.
+  same(tasks(graph([...two, bodyLaunched('rb2', T(3), [['b1', 'bk1']]), ...stop('s1', T(9), 'bk9')])), [['b1', null, true, true], ['b2', 'stopped', true, false]]);
+  // A stop that failed, or that names no task, stops nothing.
+  const one = launch('b1', 'Bash', T(1), { command: 'serve a', run_in_background: true });
+  same(tasks(graph([...one, ...stop('s1', T(9), 'bk1', { success: 'false' })])), [['b1', null, true, true]]);
+  same(tasks(graph([...one, ...launch('s1', 'TaskStop', T(9), {})])), [['b1', null, true, true]]);
+  // A task that had already ended keeps the end its notification told.
+  same(tasks(graph([...one, notify('b1', T(5)), ...stop('s1', T(9), 'bk1')])), [['b1', 'completed', true, false]]);
+  // A task started after the stop, or by another agent, is not the one stopped.
+  same(tasks(graph([...stop('s1', T(1), 'bk1'), ...one.map(e => ({ ...e, ts_ms: e.ts_ms + 5000 }))])), [['b1', null, true, true]]);
+  const sub = graph([...one, ...stop('s1', T(9), 'bk1', { agent_id: X })]);
+  same(tasks(sub), [['b1', null, true, true]]);
+});
+
 test('a background task that failed or was killed is a failed result', () => {
   for (const st of ['failed', 'killed']) {
     const g = graph([...launch('b1', 'Bash', T(1), { command: 'make', run_in_background: true }), notify('b1', T(9), st, 'Background command "make" failed')]);

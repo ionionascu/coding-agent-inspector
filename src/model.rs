@@ -424,6 +424,61 @@ fn task_notices(msgs: &[Value]) -> Vec<Value> {
     out
 }
 
+/// The background tasks a request's tool results say their calls started, in order: `tool_use_id`
+/// and `task_id`. The task id is what a TaskStop call names, and only the launch's result tells
+/// it. Seen in Claude Code 2.1.340 as a line of the result: "Command running in background with
+/// ID: <id>." (run_in_background), "Command did not complete … moved to the background (ID: <id>)."
+/// (a command that outran its timeout) and "Monitor started (task <id>, …". Only a successful
+/// tool result counts, and only its first such line: output quoting one mid-line is not a launch.
+fn task_launches(msgs: &[Value]) -> Vec<Value> {
+    let mut out = vec![];
+    // Tool results come only in user messages: a model quoting the line is no launch.
+    for m in msgs {
+        for b in content_blocks(m.get("content").unwrap_or(&Value::Null)) {
+            if b.get("type").and_then(Value::as_str) != Some("tool_result")
+                || b.get("is_error").and_then(Value::as_bool) == Some(true)
+            {
+                continue;
+            }
+            let Some(tool_use_id) = b
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let text = content_blocks(b.get("content").unwrap_or(&Value::Null))
+                .iter()
+                .filter_map(|t| t.get("text").and_then(Value::as_str).map(str::to_string))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some(task_id) = text.lines().find_map(launched_task) {
+                out.push(json!({"tool_use_id": tool_use_id, "task_id": task_id}));
+            }
+        }
+    }
+    out
+}
+
+/// The task id a line of a tool result names as started in the background (see task_launches).
+fn launched_task(line: &str) -> Option<&str> {
+    const MOVED: &str = "moved to the background (ID: ";
+    let line = line.trim_start();
+    let rest = if let Some(r) = line.strip_prefix("Command running in background with ID: ") {
+        r
+    } else if let Some(r) = line.strip_prefix("Monitor started (task ") {
+        r
+    } else if line.starts_with("Command ") {
+        &line[line.find(MOVED)? + MOVED.len()..]
+    } else {
+        return None;
+    };
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .unwrap_or(rest.len());
+    Some(&rest[..end]).filter(|id| !id.is_empty())
+}
+
 fn request_summary(p: &Value) -> Value {
     let Value::Object(_) = p else {
         return json!({"unparsed": true, "model": sniff_model(p)});
@@ -510,6 +565,9 @@ fn request_summary(p: &Value) -> Value {
         // Background tasks the request reports on: the page ends a task at a notification it
         // finds here as well as at one logged as a user_prompt (see buildGraph in assets/graph.js).
         "task_notices": task_notices(&msgs),
+        // Background tasks the request's tool results started, by task id: a TaskStop call names
+        // one, and the page ends the task it started (see buildGraph in assets/graph.js).
+        "task_launches": task_launches(&msgs),
     })
 }
 
@@ -1200,6 +1258,74 @@ mod tests {
         let cut = s["task_notices"][1]["summary"].as_str().unwrap();
         assert_eq!(cut.chars().count(), NOTICE_SUMMARY_CHARS + 1);
         assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn request_summary_lists_the_background_tasks_tool_results_started() {
+        // Reported: background commands the agent stopped itself (TaskStop) showed as running for
+        // good: Claude Code 2.1.340 sends no notification for them. TaskStop names the task by its
+        // id, which only the launch's result tells, as these lines (Claude Code 2.1.340).
+        let bg = "Command running in background with ID: bryogxufp. Output is being written to: \
+                  /tmp/tasks/bryogxufp.output. You will be notified when it completes.";
+        let moved = "      97\nCommand did not complete within its 400s timeout and was moved to the \
+                     background (ID: bk4o8ooiz). Output is being written to: /tmp/tasks/bk4o8ooiz.output.";
+        let monitor =
+            "Monitor started (task b921a16kw, expires in 5m unless the source ends first).";
+        let s = summarize(
+            "api_request_body",
+            request(json!([
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu1", "content": bg},
+                    {"type": "tool_result", "tool_use_id": "tu2", "content": [{"type": "text", "text": moved}]},
+                    {"type": "tool_result", "tool_use_id": "tu3", "content": monitor, "is_error": false},
+                    {"type": "tool_result", "tool_use_id": "tu4", "content": "ok"},
+                ]},
+            ])),
+        );
+        assert_eq!(
+            s["task_launches"],
+            json!([
+                {"tool_use_id": "tu1", "task_id": "bryogxufp"},
+                {"tool_use_id": "tu2", "task_id": "bk4o8ooiz"},
+                {"tool_use_id": "tu3", "task_id": "b921a16kw"},
+            ])
+        );
+    }
+
+    #[test]
+    fn request_summary_ignores_task_launches_quoted_failed_or_without_an_id() {
+        let bg = "Command running in background with ID: b1. Output is being written to: /tmp/b1.output.";
+        let s = summarize(
+            "api_request_body",
+            request(json!([
+                // Said by the model, in text, mid-line in a tool's output, or in a failed call.
+                {"role": "assistant", "content": [{"type": "text", "text": bg}]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": bg},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": format!("grep found: {bg}")},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": bg, "is_error": true},
+                    // No id, no call named, or another wording.
+                    {"type": "tool_result", "tool_use_id": "t3", "content": "Command running in background with ID: ."},
+                    {"type": "tool_result", "content": bg},
+                    {"type": "tool_result", "tool_use_id": "", "content": bg},
+                    {"type": "tool_result", "tool_use_id": "t4", "content": "Command moved along (ID: b2)"},
+                    {"type": "tool_result", "tool_use_id": "t5", "content": 42},
+                ]},
+            ])),
+        );
+        assert_eq!(s["task_launches"], json!([]));
+        // Only the first launch line of a result counts.
+        let two = format!("{bg}\nMonitor started (task b3, expires in 5m).");
+        let s = summarize(
+            "api_request_body",
+            request(
+                json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t6", "content": two}]}]),
+            ),
+        );
+        assert_eq!(
+            s["task_launches"],
+            json!([{"tool_use_id": "t6", "task_id": "b1"}])
+        );
     }
 
     #[test]
