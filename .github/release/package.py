@@ -44,6 +44,20 @@ def check_linux_binary(binary, target):
         assert newest <= GLIBC_FLOOR, f"{binary} needs glibc {'.'.join(map(str, newest))}, docs promise {floor}"
 
 
+def about_targets(config="about.toml"):
+    """The targets cargo-about resolves dependencies for when it writes THIRD-PARTY.txt."""
+    text = Path(config).read_text(encoding="utf-8")
+    match = re.search(r"^targets\s*=\s*\[(.*?)\]", text, re.S | re.M)
+    assert match, f"{config} has no targets list"
+    return re.findall(r'"([^"]+)"', match.group(1))
+
+
+def check_notices_cover(target, config="about.toml"):
+    """A download's THIRD-PARTY.txt must include the crates only its target uses."""
+    assert target in about_targets(config), \
+        f"add {target} to targets in {config} so THIRD-PARTY.txt covers its dependencies"
+
+
 def check_local_links(document):
     """Relative links and images in shipped Markdown must resolve inside the archive."""
     markdown = document.read_text(encoding="utf-8")
@@ -160,6 +174,7 @@ def main(target):
     binary = name + (".exe" if windows else "")
     ext = ".cmd" if windows else ".sh"
     launchers = ["claude-with-inspector" + ext, "codex-with-inspector" + ext]
+    check_notices_cover(target)
     built = Path("target") / target / "release" / binary
     check_linux_binary(built, target)
     dist = Path("target/dist").resolve()
