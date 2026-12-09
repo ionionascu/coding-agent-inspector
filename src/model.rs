@@ -469,6 +469,22 @@ fn request_summary(p: &Value) -> Value {
             .sum(),
         _ => 0,
     };
+    // A "continue" request sends only the new messages and names the assistant message it builds
+    // on: in `thread` (with its type), or, seen in Claude Code 2.1.340, as a top-level
+    // previous_message_id without a `thread`. The copy under `diagnostics` is not read: full
+    // requests carry one too.
+    let thread_prev = p
+        .pointer("/thread/previous_message_id")
+        .and_then(Value::as_str);
+    let top_prev = p
+        .get("previous_message_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let thread = match p.pointer("/thread/type").and_then(Value::as_str) {
+        Some(t) => Some(t),
+        None if p.get("thread").is_none() && top_prev.is_some() => Some("continue"),
+        None => None,
+    };
     json!({
         "model": p.get("model"),
         "max_tokens": p.get("max_tokens"),
@@ -481,11 +497,10 @@ fn request_summary(p: &Value) -> Value {
         "fallbacks": p.get("fallbacks"),
         "last_user_text": last_user_text,
         "last_user_tool_results": tool_results,
-        // A "continue" request sends only the new messages and names the assistant message it
-        // builds on. Calls running in parallel build on the same one; the next call does not.
-        "previous_message_id": p.pointer("/thread/previous_message_id").and_then(Value::as_str),
+        // Calls running in parallel build on the same message; the next call does not.
+        "previous_message_id": thread_prev.or(top_prev),
         // "create" starts a new thread with the whole conversation; "continue" adds to one.
-        "thread": p.pointer("/thread/type").and_then(Value::as_str),
+        "thread": thread,
         // The content keys of every message sent (each once) and of the last user message: the
         // page tells from them whether a later request kept a response (see discardedCalls in
         // assets/graph.js). A "continue" request sends only its new messages, so its keys are few.
@@ -1446,6 +1461,42 @@ mod tests {
         );
         body["thread"] = json!({"type": 3});
         assert_eq!(summarize("api_request_body", body)["thread"], Value::Null);
+    }
+
+    #[test]
+    fn request_summary_reads_a_continue_request_without_a_thread() {
+        // Claude Code 2.1.340 sends a continue request without `thread`: the message it builds on
+        // is a top-level previous_message_id (repeated under `diagnostics`).
+        let mut body = request(
+            json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1"}]}]),
+        );
+        body["previous_message_id"] = json!("msg_2");
+        body["diagnostics"] = json!({"previous_message_id": "msg_2"});
+        let s = summarize("api_request_body", body.clone());
+        assert_eq!(s["previous_message_id"], "msg_2");
+        assert_eq!(s["thread"], "continue");
+        // The older form wins where both are given.
+        body["thread"] = json!({"type": "continue", "previous_message_id": "msg_1"});
+        let s = summarize("api_request_body", body.clone());
+        assert_eq!(s["previous_message_id"], "msg_1");
+        assert_eq!(s["thread"], "continue");
+        body["thread"] = json!({"type": "create"});
+        assert_eq!(summarize("api_request_body", body)["thread"], "create");
+        // A full request names its previous message under `diagnostics` only: it continues nothing.
+        let mut full = request(
+            json!([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"}]),
+        );
+        full["diagnostics"] = json!({"previous_message_id": "msg_3"});
+        let s = summarize("api_request_body", full.clone());
+        assert_eq!(s["previous_message_id"], Value::Null);
+        assert_eq!(s["thread"], Value::Null);
+        // A previous_message_id that is not a string, or empty, names none.
+        for bad in [json!(7), json!(null), json!("")] {
+            full["previous_message_id"] = bad.clone();
+            let s = summarize("api_request_body", full.clone());
+            assert_eq!(s["previous_message_id"], Value::Null, "{bad}");
+            assert_eq!(s["thread"], Value::Null, "{bad}");
+        }
     }
 
     #[test]
