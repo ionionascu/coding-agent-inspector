@@ -28,29 +28,47 @@ The catch-all in `.github/CODEOWNERS` includes the workflows and CODEOWNERS itse
    git fetch origin main
    git show --no-patch origin/main
    git show origin/main:Cargo.toml
-   git tag -a v0.1.0-alpha.4 origin/main -m "Coding Agent Inspector 0.1.0-alpha.4"
-   git push origin refs/tags/v0.1.0-alpha.4
+   git tag -a v0.1.0-alpha.5 origin/main -m "Coding Agent Inspector 0.1.0-alpha.5"
+   git push origin refs/tags/v0.1.0-alpha.5
    ```
 
-3. Open **Actions → Release**. The workflow checks that you created a protected tag, that the tagged commit is on `main`, and that the tag equals `v` plus the Cargo version. It reruns CI at that commit. Review the run, the five native build results and their downloadable archives, then approve **Review deployments → release**. Only the publish job receives a token with repository write permission.
-4. Check the release page for all five archives and `SHA256SUMS`. The CLI uploads assets to a draft before publishing. Alpha, beta and other prerelease versions get GitHub's **Pre-release** label. A failed build or a rejected deployment leaves the release unpublished. If an upload failure leaves a draft behind, inspect and discard that incomplete draft before retrying the job for the same tag. Once published, fixes get a new version and tag. [GitHub CLI release behavior](https://cli.github.com/manual/gh_release_create).
+3. Open **Actions → Release**. The workflow checks that you created a protected tag, that the tagged commit is on `main`, and that the tag equals `v` plus the Cargo version. It reruns CI at that commit. Review the run, the five native build results and their downloadable archives, then approve **Review deployments → release**. Only the draft job receives a token with repository write permission. It holds no Apple credentials and signs nothing. It creates a **draft** release with the Windows and Linux archives and their `SHA256SUMS`, without the macOS archive. Alpha, beta and other prerelease versions get GitHub's **Pre-release** label. The tested, unsigned macOS archive stays in the run's `binary-aarch64-apple-darwin` artifact for seven days. A failed build or a rejected deployment creates no draft. If a failure leaves a draft behind, inspect and discard it before retrying the job for the same tag.
+4. On your Mac, sign and notarize that tested macOS archive, add it to the draft and replace `SHA256SUMS` with checksums of all five archives. See [macOS signing](#macos-signing) for the credentials. Run this in Bash from a clean checkout of the tag:
 
-## macOS release credentials
+   ```bash
+   set -euo pipefail
+   tag=v0.1.0-alpha.5 repo=ionionascu/coding-agent-inspector checkout=$(pwd -P)
+   archive="coding-agent-inspector-$tag-aarch64-apple-darwin.tar.gz"
+   run=$(gh run list --repo "$repo" --workflow release.yml --branch "$tag" --status success --limit 1 --json databaseId -q '.[0].databaseId')
+   cd "$(mktemp -d)"
+   gh run download "$run" --repo "$repo" --name binary-aarch64-apple-darwin
+   gh release download "$tag" --repo "$repo"
+   shasum -a 256 -c SHA256SUMS
+   BUILD_CERTIFICATE_BASE64=$(base64 -i "$IDENTITY_P12") bash "$checkout/.github/release/prepare-macos.sh" "$archive"
+   shasum -a 256 coding-agent-inspector-"$tag"-* > SHA256SUMS
+   gh release upload "$tag" --repo "$repo" --clobber "$archive" SHA256SUMS
+   ```
 
-In the protected `release` environment, set the variable `APPLE_TEAM_ID` to the Developer ID team. Add these environment secrets before approving a release. Keep `APPLE_ID` a secret, not a variable: Actions logs print each step's environment, mask only secrets, and are public on a public repository.
+   `prepare-macos.sh` signs the executable in a temporary keychain, submits a ZIP of it to Apple and repacks the archive only after Apple accepts it. Otherwise it leaves the archive untouched and fails.
+5. Check the draft for all five archives and `SHA256SUMS`, edit its notes (say how the macOS download was signed and notarized), then publish it with `gh release edit "$tag" --repo "$repo" --draft=false`. Release immutability fixes the assets once published, so fixes get a new version and tag. [GitHub CLI release behavior](https://cli.github.com/manual/gh_release_create).
 
-| Secret | Contents |
+## macOS signing
+
+The release workflow and the `release` environment need no Apple credentials, so keep none in GitHub. The signing step in [Cut a release](#cut-a-release) reads these from your shell:
+
+| Variable | Contents |
 | --- | --- |
-| `APPLE_ID` | The email address of the Apple Account used for notarization. |
-| `BUILD_CERTIFICATE_BASE64` | A base64-encoded, password-protected PKCS#12 export containing the team's Developer ID Application certificate **and its private key**. In Keychain Access, export the identity from **My Certificates**. |
+| `IDENTITY_P12` | The path of a password-protected PKCS#12 export containing the team's Developer ID Application certificate **and its private key**. In Keychain Access, export the identity from **My Certificates**. |
 | `P12_PASSWORD` | The export password for that PKCS#12 file. |
+| `APPLE_TEAM_ID` | The Developer ID team. |
+| `APPLE_ID` | The email address of the Apple Account used for notarization. |
 | `APPLE_APP_SPECIFIC_PASSWORD` | An app-specific password generated for the notarization service under **Apple Account → Sign-In and Security → App-Specific Passwords**. |
 
-The publish job signs the tested executable in a temporary keychain and submits a ZIP of that executable to Apple. After acceptance it repacks the release tarball and generates checksums for the final downloads. The notary service publishes the ticket online for Gatekeeper. Branch and pull request builds run without signing credentials. Windows downloads are unsigned. [Apple's notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/)
+The notary service publishes the ticket online for Gatekeeper. Branch, pull request and release builds run without signing credentials. Windows downloads are unsigned. [Apple's notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/)
 
 ## Build a signed Apple Silicon release locally
 
-Start in a clean checkout of the release tag. Obtain `THIRD-PARTY.txt` from the successful CI run for that commit and place it in `target/notices/`. Set `IDENTITY_P12` to the path of the exported signing identity and supply `APPLE_TEAM_ID` and `P12_PASSWORD` to the signing step.
+Use this instead of step 4 of [Cut a release](#cut-a-release) only when the tested macOS archive from the release run can't be used, for example after its artifact expired. Start in a clean checkout of the release tag. Obtain `THIRD-PARTY.txt` from the successful CI run for that commit and place it in `target/notices/`. Set `IDENTITY_P12` to the path of the exported signing identity and supply `APPLE_TEAM_ID` and `P12_PASSWORD` to the signing step.
 
 Run the following in Bash. The compiler flags replace the home and checkout prefixes in embedded source paths. The unit separator keeps paths containing spaces intact.
 
