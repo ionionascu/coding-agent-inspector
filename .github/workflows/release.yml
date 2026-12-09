@@ -76,6 +76,8 @@ jobs:
             "$prefix-aarch64-apple-darwin.tar.gz"
             "$prefix-x86_64-pc-windows-msvc.zip"
             "$prefix-x86_64-unknown-linux-gnu.tar.gz"
+            "$prefix-x86_64-unknown-linux-musl.tar.gz"
+            "$prefix-aarch64-unknown-linux-gnu.tar.gz"
           )
           shasum -a 256 "${archives[@]}" > SHA256SUMS
           options=()

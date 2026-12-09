@@ -32,8 +32,8 @@ The catch-all in `.github/CODEOWNERS` includes the workflows and CODEOWNERS itse
    git push origin refs/tags/v0.1.0-alpha.4
    ```
 
-3. Open **Actions → Release**. The workflow checks that you created a protected tag, that the tagged commit is on `main`, and that the tag equals `v` plus the Cargo version. It reruns CI at that commit. Review the run, the three native build results and their downloadable archives, then approve **Review deployments → release**. Only the publish job receives a token with repository write permission.
-4. Check the release page for all three archives and `SHA256SUMS`. The CLI uploads assets to a draft before publishing. Alpha, beta and other prerelease versions get GitHub's **Pre-release** label. A failed build or a rejected deployment leaves the release unpublished. If an upload failure leaves a draft behind, inspect and discard that incomplete draft before retrying the job for the same tag. Once published, fixes get a new version and tag. [GitHub CLI release behavior](https://cli.github.com/manual/gh_release_create).
+3. Open **Actions → Release**. The workflow checks that you created a protected tag, that the tagged commit is on `main`, and that the tag equals `v` plus the Cargo version. It reruns CI at that commit. Review the run, the five native build results and their downloadable archives, then approve **Review deployments → release**. Only the publish job receives a token with repository write permission.
+4. Check the release page for all five archives and `SHA256SUMS`. The CLI uploads assets to a draft before publishing. Alpha, beta and other prerelease versions get GitHub's **Pre-release** label. A failed build or a rejected deployment leaves the release unpublished. If an upload failure leaves a draft behind, inspect and discard that incomplete draft before retrying the job for the same tag. Once published, fixes get a new version and tag. [GitHub CLI release behavior](https://cli.github.com/manual/gh_release_create).
 
 ## macOS release credentials
 
