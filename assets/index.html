@@ -87,6 +87,8 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .row.k-discarded > .r-main { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--red) 55%, transparent); }
 .s-totals .discarded b, .s-totals .discarded { color: var(--red); }
 .callout.discarded { border-left-style: dashed; } .callout.discarded .ct { color: var(--red); }
+/* A request you likely cancelled: nothing went wrong, nothing was logged. */
+.callout.cancelled { border-left-color: var(--muted); border-left-style: dashed; } .callout.cancelled .ct { color: var(--muted); }
 .s-totals .refused b, .s-totals .refused { color: var(--red); } .s-totals .fellback b, .s-totals .fellback { color: var(--yellow); }
 .callout { border: 1px solid var(--border); border-left: 4px solid var(--red); border-radius: 6px; padding: 8px 10px; margin: 4px 0 12px; background: var(--panel); }
 .callout.fallback { border-left-color: var(--yellow); }
@@ -534,13 +536,17 @@ function buildSession(s) {
     if (!req) continue;
     // Any other event of the call ends it, except a refusal the API retried on another model.
     // A Codex request that a later request of its thread interrupted is over too.
-    const ended = Codex.interrupted(req) || r.events.some(e => e.name !== 'api_request_body' && !(e.name === 'api_refusal' && truthy(e.attrs.server_fallback_hop)));
-    calls.push({ id: r.key, ts: req.ts_ms, who: Graph.canonAgent(req.attrs.agent_id) || '', qsrc: req.attrs.query_source, pos: Graph.convPos(req.summary), ended });
+    const logged = r.events.some(e => e.name !== 'api_request_body' && !(e.name === 'api_refusal' && truthy(e.attrs.server_fallback_hop)));
+    calls.push({ id: r.key, ts: req.ts_ms, who: Graph.canonAgent(req.attrs.agent_id) || '', qsrc: req.attrs.query_source, pos: Graph.convPos(req.summary),
+      ended: logged || Codex.interrupted(req), logged, main: !req.attrs.agent_id && !req.attrs['agent.name'] && !req.rawName, model: req.attrs.model || req.summary?.model });
   }
   const gone = Graph.supersededCalls(calls);
   // A prompt suggestion with no end is dropped once the user sends a prompt (log or span).
   const promptTimes = evs.filter(e => e.name === 'user_prompt' || (e.kind === 'span' && e.name === 'claude_code.interaction')).map(e => e.ts_ms);
   const dropped = Graph.dismissedSuggestions(calls, promptTimes);
+  // A main-session call with no end is one you cancelled once you sent a new prompt and Claude
+  // Code its next request (Claude Code 2.1.340 logs nothing for a cancelled request).
+  const cancelled = Graph.cancelledCalls(calls, Graph.userPromptTimes(evs));
   // A tool call with no result whose agent has since sent its next model request is over too.
   const rqSrc = new Map(), rqWho = new Map(), sends = [], tools = [];
   for (const e of evs) {
@@ -568,9 +574,10 @@ function buildSession(s) {
   const discarded = Graph.discardedBodies(evs);
   let refused = 0, fellBack = 0, nDiscarded = 0;
   for (const r of rows) {
-    r.superseded = gone.has(r.key) || toolsOver.has(r.key) || dropped.has(r.key) || (r.type === 'api' && r.events.some(Codex.interrupted));
+    r.superseded = gone.has(r.key) || toolsOver.has(r.key) || dropped.has(r.key) || cancelled.has(r.key) || (r.type === 'api' && r.events.some(Codex.interrupted));
     r.interrupted = r.type === 'api' && r.events.some(Codex.interrupted);
     r.dropped = dropped.has(r.key);
+    r.cancelled = cancelled.has(r.key);
     r.exited = exited != null;
     const rb = r.type === 'api' && r.key.startsWith('api:rb:') ? r.key.slice(7) : null;
     r.discardedBy = rb && discarded.has(rb) ? 'api:rb:' + discarded.get(rb) : null;
@@ -582,6 +589,8 @@ function buildSession(s) {
 
   // session stats
   let cost = 0, priced = false, codex = false, tin = 0, tout = 0, tcr = 0, tcw = 0, prompts = 0, apis = 0, title = null, last = 0, first = Infinity;
+  // The models asked: those of ended calls, and of requests sent that never ended (a call you
+  // cancelled, say), as the graph draws them.
   const models = new Set(); let meta = {};
   for (const e of evs) {
     first = Math.min(first, e.ts_ms); last = Math.max(last, e.end_ts_ms || e.ts_ms, e.ts_ms);
@@ -606,6 +615,7 @@ function buildSession(s) {
     if (!meta.terminal && a['terminal.type']) meta.terminal = a['terminal.type'];
     if (!meta.entry && (a['app.entrypoint'] || a.originator)) meta.entry = a['app.entrypoint'] || a.originator;
   }
+  for (const c of calls) if (!c.logged && c.model) models.add(c.model);
   // Codex logs no cost: a Codex session with none reported says so, not $0, also while no call has
   // ended yet. Whether a cost was reported is kept apart from the sum, which is 0 either way. A
   // session is Codex's by its events (codex.*) or by its service.name (its debug logs alone).
@@ -615,6 +625,7 @@ function buildSession(s) {
 
 function first(row, name, kind = 'log') { return row.events.find(e => e.name === name && e.kind === kind); }
 const truthy = v => v === true || String(v) === 'true';
+const noResponse = why => `∅ no response logged (${Graph.NO_RESPONSE[why]})`;
 const DISCARDED_LINE = '⚠ response discarded: the next request went on without it (likely a stream cut off mid-response: Claude Code then shows an API error or retries)';
 const baseModel = m => String(m || '').replace(/\[[^\]]*\]$/, '');   // claude-opus-5-5[1m] -> claude-opus-5-5
 
@@ -736,9 +747,8 @@ function rowView(row) {
     if (tools.length) l1.push('→ ' + tools.join(', '));
     if (text) l1.push(oneLine(text, 300));
     if (!l1.length) l1.push(resp || ar || span ? (stop ? `(${stop})` : '(no text)')
-      : row.dropped ? '∅ no response logged (the next prompt was sent, so the suggestion was dropped)'
-      : row.interrupted ? '∅ no response logged (interrupted: its thread sent a new request)'
-      : row.superseded ? '∅ no response logged (a later call has already ended)' : row.exited ? '∅ no response logged (the session exited)' : '⏳ waiting for response…');
+      : row.dropped ? noResponse('dropped') : row.interrupted ? noResponse('interrupted') : row.cancelled ? noResponse('cancelled')
+      : row.superseded ? noResponse('superseded') : row.exited ? noResponse('exited') : '⏳ waiting for response…');
     v.l1 = l1.join('  ');
     v.stop = stop;
     v.qsrc = qsrc;
@@ -1120,6 +1130,7 @@ function overviewTab(r, evs) {
   const rf = r.view.refusal;
   if (rf?.hops) box.append(refusalCallout(rf, evs));
   if (r.discardedBy) box.append(discardCallout(r));
+  if (r.cancelled && r.view.l1 === noResponse('cancelled')) box.append(cancelCallout());
   if (r.type === 'api') {
     const ar = evs.find(e => e.name === 'api_request'), resp = evs.find(e => e.name === 'api_response_body'), req = evs.find(e => e.name === 'api_request_body');
     const rs = resp?.summary || {}, qs = req?.summary || {};
@@ -1185,6 +1196,13 @@ function discardCallout(r) {
       why: 'The next request of the same agent and query source did not build on this response: it resent the conversation up to this call\'s last message without it. Claude Code logs no error for this. It happens when a response stream is cut off (for example when the computer goes to sleep): Claude Code then shows an API error, or retries by itself. The error text is not logged.',
       partial: 'What arrived of the response is still in the Response tab, and its tokens and cost still count.',
     }));
+}
+
+// Why the row says the call was likely cancelled.
+function cancelCallout() {
+  return el('div', { class: 'callout cancelled' },
+    el('div', { class: 'ct', text: '∅ No response logged: likely cancelled' }),
+    kvGrid({ why: Graph.CANCELLED_WHY }));
 }
 
 function payloadOf(e) {

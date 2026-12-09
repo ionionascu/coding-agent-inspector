@@ -261,6 +261,49 @@ test('a prompt suggestion with no end stops being in flight once the next prompt
   assert.deepEqual(page.errors, []);
 });
 
+test('requests you cancelled are not in flight, and keep their model icon after /exit, in the graph, the list and the flow', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  // Claude Code 2.1.340 logs nothing for a request you cancel (Esc) before its reply: only its
+  // body. You sent the prompt three times; a session title ended normally.
+  const now = Date.now(), sid = 'sess-cancelled';
+  const opus = rb => ({ request_body_id: rb, model: 'claude-opus-5-5', query_source: 'repl_main_thread' });
+  const haiku = { model: 'claude-haiku-5-5', query_source: 'generate_session_title' };
+  await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'fix the bug' }),
+    rec(sid, 'api_request_body', now - 8900, opus('cb-1')),
+    rec(sid, 'api_request_body', now - 8800, { request_body_id: 'cb-t', ...haiku }),
+    rec(sid, 'api_response_body', now - 8000, { request_body_id: 'cb-t', request_id: 'cq-t', ...haiku }),
+    rec(sid, 'api_request', now - 8000, { request_id: 'cq-t', duration_ms: 800, cost_usd: 0.0002, input_tokens: 100, output_tokens: 8, ...haiku }));
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
+  const labels = `[...document.querySelectorAll('#graphView .elbl')].map(l => [...l.querySelectorAll('.l1, .l2')].map(t => t.textContent).join(' | '))`;
+  await waitFor(`!document.getElementById('graphView').hidden && ${labels}.includes('⏳ 1 in flight')`, 'the first try in flight');
+  // You sent the prompt again twice: the earlier tries are over, the last one waits.
+  await post(rec(sid, 'user_prompt', now - 5000, { prompt: 'fix the bug' }), rec(sid, 'api_request_body', now - 4900, opus('cb-2')),
+    rec(sid, 'user_prompt', now - 3000, { prompt: 'fix the bug' }), rec(sid, 'api_request_body', now - 2900, opus('cb-3')));
+  await waitFor(`${labels}.includes('⏳ 1 in flight') && ${labels}.includes('2 calls | no response logged')`, 'one try in flight, two cancelled');
+
+  // /exit: nothing is in flight, and the Opus icon and its arrow stay.
+  await post(rec(sid, 'user_prompt', now - 1000, { prompt: '/exit', command_name: 'exit', command_source: 'builtin' }));
+  await waitFor(`!${labels}.some(t => t.includes('⏳')) && ${labels}.includes('3 calls | no response logged')`, 'three calls with no response after /exit');
+  assert.equal(await page.evaluate(`document.querySelector('#gNodes > g[data-key="model:claude-opus-5-5"]')?.textContent.includes('3 calls · no response logged')`), true, 'the Opus icon');
+
+  // The list says why each has no response, and the header names both models.
+  await page.evaluate(`location.hash = '#/'`);
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  const l1 = `[...${rows(sid)}.querySelectorAll('.row .sum .l1')].map(l => l.textContent)`;
+  await waitFor(`${l1}.filter(t => t.endsWith('∅ no response logged (you sent a new prompt: likely cancelled)')).length === 2
+    && ${l1}.filter(t => t.endsWith('∅ no response logged (the session exited)')).length === 1`, 'the rows');
+  assert.match(await page.evaluate(`${rows(sid)}.querySelector('.m').textContent`), /claude-haiku-5-5, claude-opus-5-5/);
+
+  // The flow shows the three tries as thinking steps that got no response.
+  await page.evaluate(`location.hash = '#/flow/${sid}'`);
+  const texts = `[...document.querySelectorAll('#fCanvas .fb.k-model .fb-x')].map(x => x.textContent)`;
+  await waitFor(`${texts}.length === 3`, 'three thinking blocks');
+  assert.deepEqual(await page.evaluate(texts), ['∅ no response logged (you sent a new prompt: likely cancelled)',
+    '∅ no response logged (you sent a new prompt: likely cancelled)', '∅ no response logged (the session exited)']);
+  assert.deepEqual(page.errors, []);
+});
+
 test('a tool call whose result was never logged stops running once its agent sends its next request', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const now = Date.now(), sid = 'sess-lost-tool';
   const ask = (rq, ts) => rec(sid, 'api_request', ts, { request_id: rq, model: 'claude-opus-5-5', query_source: 'repl_main_thread', duration_ms: 500 });
