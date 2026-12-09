@@ -14,9 +14,9 @@ const Graph = (() => {
   const NO_RESPONSE = {
     dropped: 'the next prompt was sent, so the suggestion was dropped',
     interrupted: 'interrupted: its thread sent a new request',
+    retried: 'the same request was sent again',
     cancelled: 'you sent a new prompt: likely cancelled',
     superseded: 'a later call has already ended',
-    retried: 'the same request was sent again',
     exited: 'the session exited',
     window: `not within ${RUNNING_WINDOW / 60e3} minutes`,
   };
@@ -702,6 +702,16 @@ const Graph = (() => {
     return list.filter(n => str(n?.tool_use_id)).map(n => ({ toolUseId: n.tool_use_id, taskId: str(n.task_id),
       status: str(n.status), summary: str(n.summary), end: endStatus(str(n.status)) }));
   }
+  // A task the agent stops itself (TaskStop, naming its task id) gets no notification (seen in
+  // Claude Code 2.1.340). Only the launch's result tells a task's id: the server lists the ids a
+  // request's tool results name as started (task_launches). The tasks a request body lists:
+  // [{ toolUseId, taskId }], [] for any other event and for a body summarized before the server did.
+  function bodyLaunches(e) {
+    const list = e?.name === 'api_request_body' ? e.summary?.task_launches : null;
+    if (!Array.isArray(list)) return [];
+    const str = v => typeof v === 'string' && v ? v : null;
+    return list.filter(n => str(n?.tool_use_id) && str(n?.task_id)).map(n => ({ toolUseId: n.tool_use_id, taskId: n.task_id }));
+  }
 
   // ------------------------------------------------------------ messages from agents
   // A message another agent sent this one reaches it as a user_prompt that is not yours:
@@ -849,6 +859,36 @@ const Graph = (() => {
       if (!c.main || c.ended) continue;
       const last = latest.get(key(c));
       if (prompts.some(p => comesAfter(p, at(c), false) && comesAfter(last, p, true))) over.add(c.id);
+    }
+    return over;
+  }
+  // A request Claude Code sent again by itself. When a response stream fails before anything
+  // usable arrived (cut off before any content or inside a lone tool call, or ended by an error
+  // event after only thinking), Claude Code logs nothing for the attempt: no api_request,
+  // api_error or response body. After a short wait it sends the identical request again, and the
+  // retry's cost_usd includes the failed attempts' (seen in Claude Code 2.1.340, alike on the
+  // Anthropic API, Vertex and Foundry). A call with no end is over once the same agent sent the
+  // identical request (same fingerprint: model, system prompt, tools and messages) for the same
+  // query source later. This is told apart before cancelledCalls and supersededCalls, which
+  // would otherwise word it as cancelled or overtaken. For a call of the main session, a prompt
+  // of yours logged in between means something else: you cancelled the call (Claude Code then
+  // withdraws it) and sent the same prompt again, so the next request can be identical.
+  // items: { id, ts, sent?, who, qsrc, fp (fingerprint), ended, main }; prompts as for
+  // cancelledCalls. Returns the ids of the calls that are over.
+  function retriedCalls(items, prompts = []) {
+    const over = new Set(), byReq = new Map(), at = c => c.sent ?? c.ts;
+    for (const c of items) {
+      if (!c.fp) continue;
+      const k = [c.who, c.qsrc || '', c.fp].join('|');
+      if (!byReq.has(k)) byReq.set(k, []);
+      byReq.get(k).push(c);
+    }
+    for (const list of byReq.values()) {
+      for (const c of list) {
+        if (c.ended) continue;
+        const cancelled = d => c.main && prompts.some(p => comesAfter(p, at(c), false) && comesAfter(at(d), p, true));
+        if (list.some(d => d !== c && comesAfter(at(d), at(c), false) && !cancelled(d))) over.add(c.id);
+      }
     }
     return over;
   }
@@ -1058,6 +1098,7 @@ const Graph = (() => {
       return r;
     };
     const calls = new Map();   // tool_use_id -> merged tool_decision/tool_result
+    const taskOf = new Map();  // background task id -> tool_use_id of the call that started it
     const bodies = [], ends = [];   // request bodies, and the events that end a model call
     // Calls whose response Claude Code discarded, by request_id: still calls (they were billed),
     // counted apart from errors.
@@ -1142,6 +1183,8 @@ const Graph = (() => {
             const tc = calls.get(tn.toolUseId);
             if (tc && !AGENT_TOOLS.has(tc.name) && !tc.notices?.some(x => x.end)) (tc.notices ||= []).push({ ...tn, e });
           }
+          // The first call a body names for a task id started it: a later output quoting its line did not.
+          for (const l of bodyLaunches(e)) if (!taskOf.has(l.taskId)) taskOf.set(l.taskId, l.toolUseId);
           break;
         case 'tool_decision': case 'tool_result': {
           const tid = a.tool_use_id || 'ev' + e.id;
@@ -1183,33 +1226,29 @@ const Graph = (() => {
     const endLogged = new Set([...closed].filter(id => !interrupted.has(id)));
     // A call whose end was never logged (sent while the inspector was down, say) is over once its
     // agent has ended a later call further on in the conversation, once you sent a new prompt
-    // and its agent the next request (a call you cancelled), or, a prompt suggestion, once you
-    // sent a prompt.
+    // and its agent the next request (a call you cancelled), once its agent sent the same request
+    // again (a retry), or, a prompt suggestion, once you sent a prompt.
     const items = bodies.map(b => ({
       id: b.id, ts: b.e.ts_ms, who: b.who, qsrc: b.e.attrs.query_source, pos: convPos(b.e.summary), ended: closed.has(b.id),
-      sent: [b.e.ts_ms, b.e.seq ?? 0, b.e.id], main: !b.aid && !b.e.rawName,
+      sent: [b.e.ts_ms, b.e.seq ?? 0, b.e.id], main: !b.aid && !b.e.rawName, fp: b.e.summary?.fingerprint,
     }));
-    const superseded = supersededCalls(items), cancelled = cancelledCalls(items, userPromptTimes(all));
-    const dropped = dismissedSuggestions(items, evs.filter(e => e.name === 'user_prompt').map(e => e.ts_ms));
-    for (const id of [...superseded, ...cancelled, ...dropped]) closed.add(id);
     // A retry sends the same request again: an earlier attempt is over once a later one exists.
     // Only an identical request (same model, system prompt, tools and messages: the fingerprint)
     // counts; parallel calls that merely share the last user message stay in flight separately.
-    const sameReq = b => {
-      const f = b.e.summary?.fingerprint;
-      return f ? [b.who, b.e.attrs.query_source || '', f].join('|') : null;
-    };
+    const prompts = userPromptTimes(all);
+    const superseded = supersededCalls(items), cancelled = cancelledCalls(items, prompts), retried = retriedCalls(items, prompts);
+    const dropped = dismissedSuggestions(items, evs.filter(e => e.name === 'user_prompt').map(e => e.ts_ms));
+    for (const id of [...superseded, ...cancelled, ...dropped, ...retried]) closed.add(id);
     // A sent request is one of its model's calls even before (or without) an end: one that is
     // over without an end logged still draws its model's icon and arrow, as a call with no
     // response (`lost`, with why it is over, worded as in the list), never with tokens or cost.
     // That includes a prompt suggestion dropped when you sent a prompt: it went to the model too,
     // and the list shows it as a row of its own, so the icon that lists the model's calls has it.
-    const lastAttempt = new Map(), inflight = [], lost = [];
-    for (const b of bodies) { const k = sameReq(b); if (k) lastAttempt.set(k, b); }
+    const inflight = [], lost = [];
     for (const b of bodies) {
       if (endLogged.has(b.id)) continue;
-      const k = sameReq(b), why = dropped.has(b.id) ? 'dropped' : interrupted.has(b.id) ? 'interrupted' : cancelled.has(b.id) ? 'cancelled'
-        : superseded.has(b.id) ? 'superseded' : k && lastAttempt.get(k) !== b ? 'retried' : exited ? 'exited'
+      const why = dropped.has(b.id) ? 'dropped' : interrupted.has(b.id) ? 'interrupted' : retried.has(b.id) ? 'retried'
+        : cancelled.has(b.id) ? 'cancelled' : superseded.has(b.id) ? 'superseded' : exited ? 'exited'
         : now - b.e.ts_ms >= RUNNING_WINDOW ? 'window' : null;
       const up = edge(b.who, modelNode(b.e.attrs.model || b.e.summary?.model, b.e.ts_ms).key, 'mout');
       if (why) { lost.push({ ...b, why, reason: NO_RESPONSE[why] }); up.lost++; g.nodes.get(up.to).lost++; continue; }
@@ -1229,6 +1268,24 @@ const Graph = (() => {
     const sends = [...bodies, ...ends].map(({ e, who }) => ({ ts: sentAt(e), who, qsrc: e.attrs.query_source })).filter(x => x.ts != null);
     const pending = [...calls.values()].filter(c => !c.result);
     const toolsOver = finishedTools(pending.map(c => ({ id: c.id, ts: c.ts, who: c.who, qsrc: toolQuery(c.decision, rqSrc) })), sends);
+    // A task its agent stopped (a successful TaskStop) ends there, as stopped: no notification
+    // comes (see bodyLaunches). The task is the call that started the id TaskStop names. For a
+    // launch no body names (summarized before the server listed launches, or no body logged), it
+    // is the agent's only background task running then; with several, which one is unknown.
+    const ongoing = c => c && !AGENT_TOOLS.has(c.name) && !c.notices?.some(x => x.end);
+    const launchIds = new Set(taskOf.values());
+    for (const s of calls.values()) {
+      if (s.name !== 'TaskStop' || !truthy(s.result?.attrs?.success)) continue;
+      const tid = inputField(s, 'task_id');
+      if (typeof tid !== 'string' || !tid) continue;
+      let tc = taskOf.has(tid) ? calls.get(taskOf.get(tid)) : null;
+      if (!taskOf.has(tid)) {
+        const running = [...calls.values()].filter(c => c.who === s.who && c.ts < s.ts && ongoing(c) && !launchIds.has(c.id)
+          && truthy(c.result?.attrs?.success) && launchedInBackground(c));
+        if (running.length === 1) tc = running[0];
+      }
+      if (ongoing(tc)) (tc.notices ||= []).push({ toolUseId: tc.id, taskId: tid, status: 'stopped', summary: null, end: true, stopped: true, e: s.result });
+    }
     const agentCalls = [], sendCalls = [];
     for (const c of calls.values()) {
       c.a = { ...(c.decision?.attrs || {}), ...(c.result?.attrs || {}) };
@@ -1243,7 +1300,7 @@ const Graph = (() => {
       // call whose launch result was never logged.
       c.end = c.notices?.find(x => x.end) || null;
       c.bg = !c.rejected && (!!c.notices || (!!c.result && c.ok && launchedInBackground(c)));
-      if (c.bg && c.end) c.ok = c.ok !== false && /^completed$/i.test(c.end.status);
+      if (c.bg && c.end) c.ok = c.ok !== false && (c.end.stopped || /^completed$/i.test(c.end.status));
       else if (c.bg && c.ok !== false) c.bgRunning = sessionActive || (!exited && c.name === 'Monitor' && monitorLasts(c));
       if (c.name === 'SendMessage') { sendCalls.push(c); continue; }
       // A subagent's hand-back is its result, which the result arrow shows: not a tool of its own,
@@ -2585,10 +2642,10 @@ const Graph = (() => {
   }
 
   // graphEvents, canonAgent, shellEffects, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
-  // supersededCalls, dismissedSuggestions, cancelledCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls,
+  // supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls,
   // discardedBodies, finishedTools, sentAt and exitedAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
   // toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices and agentMessage are shared with the
   // flow view (flow.js).
-  return { ARR, render, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

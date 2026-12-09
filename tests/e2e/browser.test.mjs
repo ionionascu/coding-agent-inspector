@@ -304,7 +304,57 @@ test('requests you cancelled are not in flight, and keep their model icon after 
   assert.deepEqual(page.errors, []);
 });
 
-test('a tool call whose result was never logged stops running once its agent sends its next request', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+test('a request Claude Code sent again by itself is over, not waiting or cancelled, in the list, the graph and the flow', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  // Claude Code 2.1.340 logs nothing for an attempt whose stream failed before anything usable
+  // arrived, then sends the identical request again. Bodies are files, as Claude Code writes them,
+  // so the server computes their fingerprints.
+  const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-retried', model = 'claude-opus-5-5', now = Date.now();
+  const user = t => ({ role: 'user', content: [{ type: 'text', text: t }] });
+  const call = { role: 'assistant', content: [{ type: 'tool_use', id: 'rtu1', name: 'Bash', input: { command: 'echo hi' } }] };
+  const results = { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'rtu1', content: 'hi' }] };
+  const file = (name, v) => { fs.writeFileSync(path.join(raw, name), JSON.stringify(v)); return path.join(raw, name); };
+  const a = rb => ({ request_body_id: rb, model, query_source: 'repl_main_thread' });
+  const sent = (rb, ts, messages) => rec(sid, 'api_request_body', ts, { ...a(rb), body_ref: file(rb + '.request.json', { model, system: 'sys', messages }) });
+  const ended = (rb, ts, content) => [rec(sid, 'api_response_body', ts, { ...a(rb), request_id: 'rq-' + rb, body_ref: file(rb + '.response.json', { id: 'msg_' + rb, model, content, stop_reason: 'end_turn' }) }),
+    rec(sid, 'api_request', ts, { ...a(rb), request_id: 'rq-' + rb, cost_usd: 0.25, input_tokens: 100, output_tokens: 20, duration_ms: 800 })];
+  const after = [user('run it'), call, results];
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'run it' }),
+    sent('rs1', now - 29000, [user('run it')]), ...ended('rs1', now - 28000, call.content),
+    sent('rs2', now - 27000, after));
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  const l1 = `[...${rows(sid)}.querySelectorAll('.row .sum .l1')].map(l => l.textContent)`;
+  await waitFor(`${l1}.some(t => t.endsWith('⏳ waiting for response…'))`, 'the attempt waiting');
+  // The same request again: the attempt turns over live, before the retry ends.
+  await post(sent('rs3', now - 26000, after));
+  const RETRIED = '∅ no response logged (the same request was sent again)';
+  await waitFor(`${l1}.filter(t => t.endsWith(${JSON.stringify(RETRIED)})).length === 1 && ${l1}.filter(t => t.endsWith('⏳ waiting for response…')).length === 1`, 'the attempt retried, the retry waiting');
+  // The retry ends, and your next prompt and its call follow: still retried, not likely cancelled.
+  await post(...ended('rs3', now - 25000, [{ type: 'text', text: 'Done.' }]),
+    rec(sid, 'user_prompt', now - 10000, { prompt: 'now say hi' }),
+    sent('rs4', now - 9000, [...after, { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, user('now say hi')]),
+    ...ended('rs4', now - 8000, [{ type: 'text', text: 'hi' }]));
+  await waitFor(`${l1}.filter(t => t.endsWith('hi')).length >= 1 && ${l1}.filter(t => t.endsWith(${JSON.stringify(RETRIED)})).length === 1`, 'the rows after your next prompt');
+  assert.equal(await page.evaluate(`${l1}.some(t => t.includes('likely cancelled'))`), false);
+
+  // The graph counts it as a call with no response, nothing in flight.
+  await page.evaluate(`location.hash = '#/graph/${sid}'`);
+  const labels = `[...document.querySelectorAll('#graphView .elbl')].map(l => [...l.querySelectorAll('.l1, .l2')].map(t => t.textContent).join(' | '))`;
+  await waitFor(`!document.getElementById('graphView').hidden && ${labels}.some(t => t.includes('∅ 1 no response'))`, 'the arrow with one call with no response');
+  assert.equal(await page.evaluate(`${labels}.some(t => t.includes('⏳'))`), false, 'nothing in flight');
+
+  // The flow says why its thinking step has no response.
+  await page.evaluate(`location.hash = '#/flow/${sid}'`);
+  const blocks = `[...document.querySelectorAll('#fCanvas .fb.k-model')].map(b => b.textContent)`;
+  await waitFor(`${blocks}.length > 0 && ${blocks}.some(t => t.includes('1 without response'))`, 'the thinking step with the attempt');
+  assert.equal(await page.evaluate(`${blocks}.some(t => t.includes('likely cancelled'))`), false);
+  await page.evaluate(`location.hash = '#/'`);
+  assert.deepEqual(page.errors, []);
+});
+
+test('a tool call whose result was never logged stops running once its agent sends its next request',{ skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const now = Date.now(), sid = 'sess-lost-tool';
   const ask = (rq, ts) => rec(sid, 'api_request', ts, { request_id: rq, model: 'claude-opus-5-5', query_source: 'repl_main_thread', duration_ms: 500 });
   // The Bash call's tool_result came while the inspector was down.
@@ -359,6 +409,37 @@ test('a Monitor shows as running in the background until its task notification a
   // The icon's panel says how long the task ran and what its notification said.
   await clickIcon('tool:terminal');
   await waitFor(`!document.getElementById('gPanel').hidden && document.getElementById('gPanel').textContent.includes('background task completed after 7.0s: Monitor "Wait for CI" stream ended')`, 'the panel line');
+  assert.deepEqual(page.errors, []);
+});
+
+test('a background command the agent stopped itself (TaskStop) no longer runs in the graph', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  // Reported: background commands the agent had stopped with TaskStop showed as running whenever
+  // the session was active: Claude Code 2.1.340 sends no notification for them. Two run; the
+  // request after their launch (a body file, as Claude Code writes it) tells their task ids, and
+  // the stop names one of them.
+  const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-taskstop', model = 'claude-opus-5-5', now = Date.now();
+  const bg = (tu, cmd, ts) => [rec(sid, 'tool_decision', ts, { tool_use_id: tu, tool_name: 'Bash', decision: 'accept', source: 'config' }),
+    rec(sid, 'tool_result', ts + 6, { tool_use_id: tu, tool_name: 'Bash', success: 'true', duration_ms: 6,
+      tool_input: JSON.stringify({ command: cmd, run_in_background: true }) })];
+  const launched = id => `Command running in background with ID: ${id}. Output is being written to: /tmp/tasks/${id}.output.`;
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'start both servers' }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'sb1', name: 'Bash', input: { command: 'serve a' } }, { type: 'tool_use', id: 'sb2', name: 'Bash', input: { command: 'serve b' } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'sb1', content: launched('bka') }, { type: 'tool_result', tool_use_id: 'sb2', content: launched('bkb') }] }];
+  fs.writeFileSync(path.join(raw, 'rts1.request.json'), JSON.stringify({ model, system: 'sys', messages }));
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'start both servers' }), ...bg('sb1', 'serve a', now - 29000), ...bg('sb2', 'serve b', now - 28990),
+    rec(sid, 'api_request_body', now - 28000, { request_body_id: 'rts1', model, query_source: 'repl_main_thread', body_ref: path.join(raw, 'rts1.request.json') }));
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
+  const label = `[...document.querySelectorAll('#graphView .elbl')].map(l => l.querySelector('.l1')?.textContent || '')`;
+  await waitFor(`!document.getElementById('graphView').hidden && ${label}.includes('⏳ 2 in background')`, 'both commands running');
+
+  // The agent stops the second one: it ends there, as stopped, not failed; the first still runs.
+  await post(rec(sid, 'tool_decision', now - 10000, { tool_use_id: 'st1', tool_name: 'TaskStop', decision: 'accept', source: 'config' }),
+    rec(sid, 'tool_result', now - 9990, { tool_use_id: 'st1', tool_name: 'TaskStop', success: 'true', duration_ms: 10, tool_input: '{"task_id":"bkb"}' }));
+  await waitFor(`${label}.includes('⏳ 1 in background') && !${label}.includes('⏳ 2 in background')`, 'one command stopped');
+  await clickIcon('tool:terminal');
+  await waitFor(`!document.getElementById('gPanel').hidden && document.getElementById('gPanel').textContent.includes('background task stopped after 19.0s')`, 'the panel line');
+  assert.equal(await page.evaluate(`document.getElementById('gPanel').textContent.includes('✗')`), false, 'a stopped task did not fail');
   assert.deepEqual(page.errors, []);
 });
 

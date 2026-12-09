@@ -1265,6 +1265,63 @@ async fn continue_requests_without_a_thread_name_their_previous_message() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Claude Code 2.1.340 sends no notification for a background task its agent stopped (TaskStop):
+/// the page ends the task at the stop, by the task id that only the launch's result tells. The
+/// request after a background launch is summarized with the task it started, saved, and loaded
+/// again after a restart.
+#[tokio::test]
+async fn background_task_launches_are_summarized_saved_and_survive_a_restart() {
+    let dir = scratch_dir();
+    let srv = Server::start_in(dir.clone());
+    let origin = format!("http://127.0.0.1:{}", srv.ui);
+    let mut ws = ws_connect(srv.ui, Some(&origin)).await.unwrap();
+    assert_eq!(ws_next(&mut ws).await["type"], "snapshot");
+    let launched = "Command running in background with ID: bryogxufp. Output is being written to: \
+                    /tmp/tasks/bryogxufp.output. You will be notified when it completes.";
+    let body = json!({"model": "m", "stream": true, "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "start the server"}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "tu1", "name": "Bash",
+            "input": {"command": "serve", "run_in_background": true}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": launched}]},
+    ]});
+    let path = srv.raw_dir().join("rb1.request.json");
+    std::fs::write(&path, body.to_string()).unwrap();
+    let record = log_record(
+        "s",
+        "api_request_body",
+        1,
+        &[
+            ("body_ref", path.to_str().unwrap()),
+            ("request_body_id", "rb1"),
+            ("query_source", "repl_main_thread"),
+        ],
+    );
+    assert_eq!(
+        post_json(srv.otlp, "/v1/logs", &logs(vec![record])).status,
+        200
+    );
+    let live = ws_next(&mut ws).await["events"].as_array().unwrap().clone();
+    let check = |evs: &[Value]| {
+        let s = summary_of(evs, "api_request_body", "rb1");
+        assert_eq!(
+            s["task_launches"],
+            json!([{"tool_use_id": "tu1", "task_id": "bryogxufp"}])
+        );
+    };
+    check(&live);
+    check(&file_lines(&srv.events_file("s")));
+    drop(ws);
+    drop(srv);
+
+    let srv = Server::start_in(dir.clone());
+    let mut ws = ws_connect(srv.ui, None).await.unwrap();
+    let snap = ws_next(&mut ws).await;
+    check(snap["events"].as_array().unwrap());
+    drop(ws);
+    drop(srv);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The sequences behind the discarded-response rule, posted as Claude Code sends them (bodies in
 /// files): a stream cut off after its thinking block and the user's "retry" in a new thread
 /// without that response, and a /compact whose new thread turns the tool calls into text. The
