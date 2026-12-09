@@ -825,22 +825,36 @@ const Graph = (() => {
   // request for the same query source. Parallel calls with no prompt of yours in between stay in
   // flight (supersededCalls decides those); subagents get no prompts of yours; Codex has its own
   // rule (Codex.interrupted).
-  // items: { id, ts, who, qsrc, ended, main } (main: a call of Claude Code's main session);
-  // prompts: the times of your prompts (userPromptTimes). Returns the ids of the calls that are over.
+  // Times are compared in log order when both are logs: (ts_ms, event.sequence, id), so a request
+  // logged just before your prompt in the same millisecond was sent before it. A span's time (a
+  // plain number) has no sequence: a prompt in the call's own millisecond counts as before the call,
+  // and a request in the prompt's millisecond as after the prompt.
+  // items: { id, ts, sent?, who, qsrc, ended, main } (sent: the request body's log order; main: a
+  // call of Claude Code's main session); prompts: your prompts' times (userPromptTimes), each a
+  // triple or a plain number. Returns the ids of the calls that are over.
+  const comesAfter = (a, b, tie) => {
+    if (Array.isArray(a) && Array.isArray(b)) return logOrder(a, b) > 0;
+    const d = [].concat(a)[0] - [].concat(b)[0];
+    return d > 0 || (d === 0 && tie);
+  };
   function cancelledCalls(items, prompts) {
-    const ps = [...prompts].sort((a, b) => a - b), latest = new Map(), over = new Set();
-    const key = c => c.who + '|' + (c.qsrc || '');
-    for (const c of items) if (c.main && !(latest.get(key(c)) >= c.ts)) latest.set(key(c), c.ts);
+    const latest = new Map(), over = new Set();
+    const key = c => c.who + '|' + (c.qsrc || ''), at = c => c.sent ?? c.ts;
+    for (const c of items) {
+      if (!c.main) continue;
+      const last = latest.get(key(c));
+      if (last == null || comesAfter(at(c), last, false)) latest.set(key(c), at(c));
+    }
     for (const c of items) {
       if (!c.main || c.ended) continue;
-      const p = ps.find(t => t > c.ts);
-      if (p != null && latest.get(key(c)) >= p) over.add(c.id);
+      const last = latest.get(key(c));
+      if (prompts.some(p => comesAfter(p, at(c), false) && comesAfter(last, p, true))) over.add(c.id);
     }
     return over;
   }
-  // The times of the prompts you sent: user_prompt logs and claude_code.interaction spans (which
-  // stand in for prompts not logged), not a message from another agent, a background task's
-  // notification, or a prompt of a subagent.
+  // The times of the prompts you sent: user_prompt logs (in log order) and claude_code.interaction
+  // spans (which stand in for prompts not logged), not a message from another agent, a background
+  // task's notification, or a prompt of a subagent (agent_id, or agent.name in older Claude Code).
   function userPromptTimes(events) {
     const out = [];
     for (const e of events) {
@@ -848,8 +862,8 @@ const Graph = (() => {
       const log = e.kind === 'log' && e.name === 'user_prompt', sp = e.kind === 'span' && e.name === 'claude_code.interaction';
       if (!log && !sp) continue;
       const p = log ? a.prompt ?? a.prompt_text : a.user_prompt;
-      if (a.agent_id || agentMessage(p) || taskNotice(p)) continue;
-      out.push(e.ts_ms);
+      if (a.agent_id || a['agent.name'] || agentMessage(p) || taskNotice(p)) continue;
+      out.push(log ? [e.ts_ms, e.seq ?? 0, e.id] : e.ts_ms);
     }
     return out;
   }
@@ -1173,7 +1187,7 @@ const Graph = (() => {
     // sent a prompt.
     const items = bodies.map(b => ({
       id: b.id, ts: b.e.ts_ms, who: b.who, qsrc: b.e.attrs.query_source, pos: convPos(b.e.summary), ended: closed.has(b.id),
-      main: !b.aid && !b.e.rawName,
+      sent: [b.e.ts_ms, b.e.seq ?? 0, b.e.id], main: !b.aid && !b.e.rawName,
     }));
     const superseded = supersededCalls(items), cancelled = cancelledCalls(items, userPromptTimes(all));
     const dropped = dismissedSuggestions(items, evs.filter(e => e.name === 'user_prompt').map(e => e.ts_ms));

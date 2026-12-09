@@ -68,6 +68,15 @@ test('cancelledCalls: a main call with no end is over once a prompt of yours and
   same([...Graph.cancelledCalls([c('a', 1, { ended: true }), c('b', 3)], [2])], []);
   // Prompts come in any order; the later of several prompts also counts.
   same([...Graph.cancelledCalls([c('a', 1), c('b', 3), c('d', 9)], [8, 2])].sort(), ['a', 'b']);
+  // Logs ((ts_ms, event.sequence, id) triples) of one millisecond keep their order.
+  const l = (id, sent) => ({ ...c(id, sent[0]), sent });
+  same([...Graph.cancelledCalls([l('a', [1, 1, 1]), l('b', [2, 2, 2])], [[2, 3, 3]])], []);
+  same([...Graph.cancelledCalls([l('a', [1, 1, 1]), l('b', [2, 3, 3])], [[2, 2, 2]])], ['a']);
+  same([...Graph.cancelledCalls([l('a', [1, 1, 1]), l('b', [3, 3, 3])], [[1, 2, 2]])], ['a']);
+  same([...Graph.cancelledCalls([l('a', [1, 2, 2]), l('b', [3, 3, 3])], [[1, 1, 1]])], []);
+  // A span's time (a plain number) has no sequence: ties go as above.
+  same([...Graph.cancelledCalls([l('a', [1, 1, 1]), l('b', [2, 3, 3])], [2])], ['a']);
+  same([...Graph.cancelledCalls([l('a', [2, 1, 1]), l('b', [3, 3, 3])], [2])], []);
 });
 
 test('userPromptTimes: your prompts, logged or from spans, not agents\' messages, task notifications or subagents\' prompts', () => {
@@ -77,11 +86,15 @@ test('userPromptTimes: your prompts, logged or from spans, not agents\' messages
     prompt(3, '<agent-message from="a1234">done</agent-message>'),
     prompt(4, '<task-notification><tool-use-id>t1</tool-use-id><status>completed</status></task-notification>'),
     prompt(5, 'for the subagent', { agent_id: X }),
+    prompt(5, 'for an older subagent', { 'agent.name': 'Explore' }),
     log('api_request', { request_id: 'r1' }, { ts: T(6) }),
     log('user_prompt', { prompt_text: 'older field' }, { ts: T(7) }),
     span('claude_code.interaction', { user_prompt: '<agent-message from="a1234">x</agent-message>' }, { ts: T(8) }),
   ];
-  same(Graph.userPromptTimes(evs), [T(1), T(2), T(7)]);
+  same(Graph.userPromptTimes(evs).map(t => [].concat(t)[0]), [T(1), T(2), T(7)]);
+  // A logged prompt keeps its place among the logs of its millisecond: (ts_ms, event.sequence, id).
+  same(Graph.userPromptTimes([log('user_prompt', { prompt: 'hi' }, { ts: T(1), seq: 4, id: 77 }), log('user_prompt', { prompt: 'yo' }, { ts: T(2), id: 78 })]),
+    [[T(1), 4, 77], [T(2), 0, 78]]);
 });
 
 // ------------------------------------------------------------------ the reported session
@@ -187,6 +200,31 @@ test('a message from another agent or a task notification is not your prompt', (
     same(Object.values(l1s(s)), [WAITING, WAITING], text);
     assert.equal(opus(Graph.buildGraph(s)).inflight, 2, text);
   }
+});
+
+test('a prompt of a subagent named only by its type (agent.name, older Claude Code) is not your prompt', () => {
+  const s = session(app, [prompt(0, 'go'), body('rb1', 1), prompt(5, 'for the subagent', { 'agent.name': 'Explore' }), body('rb2', 6)]);
+  same(Object.values(l1s(s)), [WAITING, WAITING]);
+  assert.equal(opus(Graph.buildGraph(s)).inflight, 2);
+});
+
+test('logs of one millisecond keep their order: a request logged just before your prompt was sent before it', () => {
+  // Claude Code orders the logs of one millisecond by event.sequence; the inspector stores them in that order.
+  const at = (ts, seq) => ({ ts: T(ts), seq });
+  const req = (rb, ts, seq) => log('api_request_body', { request_body_id: rb, query_source: 'repl_main_thread', model: OPUS },
+    { ...at(ts, seq), summary: { model: OPUS, n_messages: 2, thread: 'create', fingerprint: 'f-' + rb } });
+  const you = (ts, seq) => log('user_prompt', { 'prompt.id': 'p' + seq, prompt: 'again' }, at(ts, seq));
+  // rb2 went out in your prompt's millisecond, but before it: nothing followed your prompt yet.
+  const before = session(app, [you(0, 1), req('rb1', 1, 2), req('rb2', 5, 3), you(5, 4)]);
+  same(Object.values(l1s(before)), [WAITING, WAITING]);
+  assert.equal(opus(Graph.buildGraph(before)).inflight, 2);
+  // Sent after it in the same millisecond, it follows your prompt.
+  const after = session(app, [you(0, 1), req('rb1', 1, 2), you(5, 3), req('rb2', 5, 4)]);
+  same(l1s(after), { 'api:rb:rb1': CANCELLED, 'api:rb:rb2': WAITING });
+  assert.equal(opus(Graph.buildGraph(after)).inflight, 1);
+  // A prompt logged after the call in the call's own millisecond came after it.
+  const same_ms = session(app, [you(0, 1), req('rb1', 1, 2), you(1, 3), req('rb2', 6, 4)]);
+  same(l1s(same_ms), { 'api:rb:rb1': CANCELLED, 'api:rb:rb2': WAITING });
 });
 
 test('a prompt known only from its interaction span counts as yours', () => {

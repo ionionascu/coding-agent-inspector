@@ -537,7 +537,7 @@ function buildSession(s) {
     // Any other event of the call ends it, except a refusal the API retried on another model.
     // A Codex request that a later request of its thread interrupted is over too.
     const logged = r.events.some(e => e.name !== 'api_request_body' && !(e.name === 'api_refusal' && truthy(e.attrs.server_fallback_hop)));
-    calls.push({ id: r.key, ts: req.ts_ms, who: Graph.canonAgent(req.attrs.agent_id) || '', qsrc: req.attrs.query_source, pos: Graph.convPos(req.summary),
+    calls.push({ id: r.key, ts: req.ts_ms, sent: evKey(req), who: Graph.canonAgent(req.attrs.agent_id) || '', qsrc: req.attrs.query_source, pos: Graph.convPos(req.summary),
       ended: logged || Codex.interrupted(req), logged, main: !req.attrs.agent_id && !req.attrs['agent.name'] && !req.rawName, model: req.attrs.model || req.summary?.model });
   }
   const gone = Graph.supersededCalls(calls);
