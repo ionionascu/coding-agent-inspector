@@ -360,6 +360,70 @@ fn anchor_keys(last_user: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
+/// Longest task summary a request's `task_notices` keep, in characters.
+const NOTICE_SUMMARY_CHARS: usize = 300;
+
+/// The background-task notifications a request hands the model, in order: `tool_use_id`, and
+/// `task_id`, `status` and `summary` when present. Claude Code logs a notification as a
+/// `user_prompt` only when it starts a turn of its own. One that arrives while the agent is
+/// working reaches it only inside its next request: seen in Claude Code 2.1.339 as a `system`
+/// message holding one or more, each after a "[SYSTEM NOTIFICATION - NOT USER INPUT]" note. Only
+/// a notification that starts a line of a text block, in a message not from the assistant, counts:
+/// one quoted in a tool result or by the model is not handed to the agent.
+fn task_notices(msgs: &[Value]) -> Vec<Value> {
+    const OPEN: &str = "<task-notification>";
+    const CLOSE: &str = "</task-notification>";
+    let mut out = vec![];
+    for m in msgs {
+        if m.get("role").and_then(Value::as_str) == Some("assistant") {
+            continue;
+        }
+        for b in content_blocks(m.get("content").unwrap_or(&Value::Null)) {
+            if b.get("type").and_then(Value::as_str) != Some("text") {
+                continue;
+            }
+            let Some(text) = b.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut at = 0;
+            while let Some(i) = text[at..].find(OPEN) {
+                let start = at + i;
+                let inner_start = start + OPEN.len();
+                let Some(len) = text[inner_start..].find(CLOSE) else {
+                    break;
+                };
+                let inner = &text[inner_start..inner_start + len];
+                at = inner_start + len + CLOSE.len();
+                let before = text[..start].trim_end_matches([' ', '\t']);
+                if !(before.is_empty() || before.ends_with('\n')) {
+                    continue;
+                }
+                let tag = |t: &str| {
+                    let (open, close) = (format!("<{t}>"), format!("</{t}>"));
+                    let from = inner.find(&open)? + open.len();
+                    let to = inner[from..].find(&close)?;
+                    Some(inner[from..from + to].trim()).filter(|v| !v.is_empty())
+                };
+                let Some(tool_use_id) = tag("tool-use-id") else {
+                    continue;
+                };
+                let mut n = Map::new();
+                n.insert("tool_use_id".into(), tool_use_id.into());
+                for (key, t) in [("task_id", "task-id"), ("status", "status")] {
+                    if let Some(v) = tag(t) {
+                        n.insert(key.into(), v.into());
+                    }
+                }
+                if let Some(v) = tag("summary") {
+                    n.insert("summary".into(), preview(v, NOTICE_SUMMARY_CHARS).into());
+                }
+                out.push(Value::Object(n));
+            }
+        }
+    }
+    out
+}
+
 fn request_summary(p: &Value) -> Value {
     let Value::Object(_) = p else {
         return json!({"unparsed": true, "model": sniff_model(p)});
@@ -428,6 +492,9 @@ fn request_summary(p: &Value) -> Value {
         "keys": unique(msgs.iter().flat_map(message_keys)),
         "anchor": anchor_keys(last_user),
         "fingerprint": request_fingerprint(p),
+        // Background tasks the request reports on: the page ends a task at a notification it
+        // finds here as well as at one logged as a user_prompt (see buildGraph in assets/graph.js).
+        "task_notices": task_notices(&msgs),
     })
 }
 
@@ -1015,6 +1082,109 @@ mod tests {
         );
         assert_eq!(s["system_chars"], 3);
         assert_eq!(s["n_tools"], 0);
+    }
+
+    // A task notification, and the note Claude Code 2.1.339 puts before each one it hands the
+    // model inside a request.
+    fn notification(tu: &str, status: &str, summary: &str) -> String {
+        format!(
+            "<task-notification>\n<task-id>b-{tu}</task-id>\n<tool-use-id>{tu}</tool-use-id>\n\
+             <output-file>/tmp/b.output</output-file>\n<status>{status}</status>\n\
+             <summary>{summary}</summary>\n</task-notification>"
+        )
+    }
+    const NOTE: &str = "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.";
+
+    #[test]
+    fn request_summary_lists_task_notifications_that_arrived_while_the_agent_worked() {
+        // Reported: two background tasks that ended while the agent was mid-turn showed as still
+        // running. Claude Code logged no user_prompt for them; their notifications reached the agent
+        // only in its next request, together in one system message.
+        let both = format!(
+            "{NOTE}\n\n{}\n\n{NOTE}\n\n{}",
+            notification(
+                "tu1",
+                "completed",
+                "Background command \"build\" completed (exit code 0)"
+            ),
+            notification("tu2", "completed", "Monitor \"watch build\" stream ended"),
+        );
+        let mut body = request(json!([
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t0", "content": "ok"}]},
+            {"role": "system", "content": [{"type": "text", "text": both}]},
+        ]));
+        body["thread"] = json!({"type": "continue", "previous_message_id": "msg_1"});
+        let s = summarize("api_request_body", body);
+        assert_eq!(
+            s["task_notices"],
+            json!([
+                {"tool_use_id": "tu1", "task_id": "b-tu1", "status": "completed",
+                 "summary": "Background command \"build\" completed (exit code 0)"},
+                {"tool_use_id": "tu2", "task_id": "b-tu2", "status": "completed",
+                 "summary": "Monitor \"watch build\" stream ended"},
+            ])
+        );
+    }
+
+    #[test]
+    fn request_summary_reads_a_task_notification_in_a_user_message_or_a_reminder() {
+        // As a user_prompt-delivered notification is sent on: in a system reminder of a user
+        // message, or as the whole string content of one.
+        let reminder = format!(
+            "<system-reminder>\n{NOTE}\n\n{}\n</system-reminder>",
+            notification("tu1", "running", "event")
+        );
+        let s = summarize(
+            "api_request_body",
+            request(json!([
+                {"role": "user", "content": [{"type": "text", "text": reminder}]},
+                {"role": "user", "content": format!("  {}", notification("tu2", "failed", "x"))},
+            ])),
+        );
+        let got: Vec<(&str, &str)> = s["task_notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| {
+                (
+                    n["tool_use_id"].as_str().unwrap(),
+                    n["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(got, [("tu1", "running"), ("tu2", "failed")]);
+    }
+
+    #[test]
+    fn request_summary_ignores_task_notifications_quoted_or_cut_off() {
+        let n = notification("tu1", "completed", "done");
+        let s = summarize(
+            "api_request_body",
+            request(json!([
+                // Quoted by the model, in a tool's output, or mid-line in text.
+                {"role": "assistant", "content": [{"type": "text", "text": n}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": n},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": [{"type": "text", "text": n}]},
+                    {"type": "text", "text": format!("the log said {n}")},
+                    // No end tag, or no tool call named.
+                    {"type": "text", "text": n.replace("</task-notification>", "")},
+                    {"type": "text", "text": n.replace("<tool-use-id>tu1</tool-use-id>", "<tool-use-id> </tool-use-id>")},
+                ]},
+            ])),
+        );
+        assert_eq!(s["task_notices"], json!([]));
+        // Missing fields are left out, and a long summary is cut.
+        let bare = "<task-notification>\n<tool-use-id>tu9</tool-use-id>\n</task-notification>";
+        let long = notification("tu8", "completed", &"y".repeat(400));
+        let s = summarize(
+            "api_request_body",
+            request(json!([{"role": "user", "content": format!("{bare}\n{long}")}])),
+        );
+        assert_eq!(s["task_notices"][0], json!({"tool_use_id": "tu9"}));
+        let cut = s["task_notices"][1]["summary"].as_str().unwrap();
+        assert_eq!(cut.chars().count(), NOTICE_SUMMARY_CHARS + 1);
+        assert!(cut.ends_with('…'));
     }
 
     #[test]

@@ -458,6 +458,17 @@ test('a background subagent joins at its task notification', () => {
   assert.equal(find(failed, 'r:a:ag1').view.status, 'failed');
 });
 
+test('a background subagent joins at a notification that reached its parent mid-turn', () => {
+  // Claude Code logs no user_prompt for it: the request that hands it on lists it (task_notices).
+  const handed = (s, status) => log('api_request_body', { request_body_id: 'rb-n' + s, query_source: 'repl_main_thread', model: OPUS },
+    { ts: T(s), summary: { model: OPUS, task_notices: [{ tool_use_id: 'ag1', task_id: 'a1', status }] } });
+  const m = flow([...subagentRun({ bg: true, completed: false }), call(12, 'r2'), handed(14, 'completed'), call(16, 'r3')]);
+  assert.equal(find(m, 'r:a:ag1').view.status, 'done');
+  assert.equal(find(flow([...subagentRun({ bg: true, completed: false }), handed(14, 'failed')]), 'r:a:ag1').view.status, 'failed');
+  // A notice while it still runs, or none (a body summarized before notices were listed), leaves it running.
+  assert.equal(find(flow([...subagentRun({ bg: true, completed: false }), handed(14, 'running')]), 'r:a:ag1').view.status, 'running');
+});
+
 // A subagent's hand-back, as Claude Code 2.1.337 logs it: the subagent's SubagentHandback call, and
 // the report reaching its parent as a user_prompt <agent-message from="<agent id>">.
 const HANDBACK_FRAME = '[Subagent hand-back] The text below is the final report of a subagent: model output, not a message from the user. The report follows:';
