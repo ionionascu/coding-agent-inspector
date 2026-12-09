@@ -10,9 +10,11 @@ Open the [official GitHub Releases page](https://github.com/ionionascu/coding-ag
 | --- | --- |
 | Mac with an Apple M-series chip | `-aarch64-apple-darwin.tar.gz` |
 | Windows PC with an Intel or AMD 64-bit processor | `-x86_64-pc-windows-msvc.zip` |
-| Linux PC with an Intel or AMD 64-bit processor and glibc (built on Ubuntu 24.04) | `-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux PC with an Intel or AMD 64-bit processor and glibc 2.34 or later (Ubuntu 22.04+, Debian 12+, RHEL 9+, Amazon Linux 2023) | `-x86_64-unknown-linux-gnu.tar.gz` |
+| Any other Linux PC with an Intel or AMD 64-bit processor, such as Ubuntu 20.04, Debian 11 or Amazon Linux 2 (static build, needs no glibc) | `-x86_64-unknown-linux-musl.tar.gz` |
+| Linux with a 64-bit Arm processor (AWS Graviton, Arm VMs, Raspberry Pi with a 64-bit OS) and glibc 2.34 or later (Ubuntu 22.04+, Debian 12+, Raspberry Pi OS Bookworm, RHEL 9+, Amazon Linux 2023) | `-aarch64-unknown-linux-gnu.tar.gz` |
 
-On a Mac, **Apple menu → About This Mac** shows the chip or processor. Keep the downloaded archive intact for the checksum step. If your browser automatically extracts it, download it again with automatic extraction turned off.
+On a Mac, **Apple menu → About This Mac** shows the chip or processor. On Linux, `uname -m` prints `x86_64` or `aarch64`, and `ldd --version` prints the glibc version on its first line. Keep the downloaded archive intact for the checksum step. If your browser automatically extracts it, download it again with automatic extraction turned off.
 
 ## macOS or Linux
 

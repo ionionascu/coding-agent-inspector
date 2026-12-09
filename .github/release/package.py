@@ -11,6 +11,52 @@ import tempfile
 
 import macos_archive
 
+# The newest glibc a -linux-gnu download may need: docs/install.md promises it runs from here on.
+GLIBC_FLOOR = (2, 34)
+PT_INTERP = 3
+
+
+def elf_segment_types(binary):
+    """The program header types of a 64-bit little-endian ELF executable."""
+    data = Path(binary).read_bytes()
+    assert data[:6] == b"\x7fELF\x02\x01", f"{binary} is not a 64-bit little-endian ELF file"
+    phoff = int.from_bytes(data[0x20:0x28], "little")
+    size = int.from_bytes(data[0x36:0x38], "little")
+    count = int.from_bytes(data[0x38:0x3A], "little")
+    return {int.from_bytes(data[phoff + i * size:phoff + i * size + 4], "little") for i in range(count)}
+
+
+def glibc_versions(binary):
+    """The glibc symbol versions the executable asks the dynamic loader for."""
+    out = subprocess.check_output(["objdump", "-p", binary], text=True)
+    return {tuple(map(int, v.split("."))) for v in re.findall(r"\bGLIBC_(\d+(?:\.\d+)+)\b", out)}
+
+
+def check_linux_binary(binary, target):
+    """A musl download must run without a loader; a glibc one on the glibc the install guide names."""
+    if target.endswith("-linux-musl"):
+        assert PT_INTERP not in elf_segment_types(binary), f"{binary} is not statically linked"
+    elif target.endswith("-linux-gnu"):
+        versions = glibc_versions(binary)
+        assert versions, f"{binary} names no glibc version"
+        newest = max(versions)
+        floor = ".".join(map(str, GLIBC_FLOOR))
+        assert newest <= GLIBC_FLOOR, f"{binary} needs glibc {'.'.join(map(str, newest))}, docs promise {floor}"
+
+
+def about_targets(config="about.toml"):
+    """The targets cargo-about resolves dependencies for when it writes THIRD-PARTY.txt."""
+    text = Path(config).read_text(encoding="utf-8")
+    match = re.search(r"^targets\s*=\s*\[(.*?)\]", text, re.S | re.M)
+    assert match, f"{config} has no targets list"
+    return re.findall(r'"([^"]+)"', match.group(1))
+
+
+def check_notices_cover(target, config="about.toml"):
+    """A download's THIRD-PARTY.txt must include the crates only its target uses."""
+    assert target in about_targets(config), \
+        f"add {target} to targets in {config} so THIRD-PARTY.txt covers its dependencies"
+
 
 def check_local_links(document):
     """Relative links and images in shipped Markdown must resolve inside the archive."""
@@ -128,13 +174,16 @@ def main(target):
     binary = name + (".exe" if windows else "")
     ext = ".cmd" if windows else ".sh"
     launchers = ["claude-with-inspector" + ext, "codex-with-inspector" + ext]
+    check_notices_cover(target)
+    built = Path("target") / target / "release" / binary
+    check_linux_binary(built, target)
     dist = Path("target/dist").resolve()
     dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="inspector download ") as tmp:
         root = Path(tmp).resolve()
         folder = root / "stage" / name
         folder.mkdir(parents=True)
-        for source in [Path("target") / target / "release" / binary, *map(Path, launchers),
+        for source in [built, *map(Path, launchers),
                        Path("LICENSE"), Path("target/notices/THIRD-PARTY.txt")]:
             shutil.copy2(source, folder)
         for document in ["README.md", "CONTRIBUTING.md", "SECURITY.md"]:
