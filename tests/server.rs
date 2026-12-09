@@ -1190,6 +1190,81 @@ fn left_out(events: &[Value], rb: &str, next: &str) -> bool {
     anchor.iter().all(|k| held.contains(k)) && !keys.iter().any(|k| held.contains(k))
 }
 
+/// Claude Code 2.1.340 sends a continue request without `thread`: the message it builds on is a
+/// top-level previous_message_id. Three such requests, the middle one's end lost (exported while
+/// the inspector was stopped): each request's summary names its own place in the conversation,
+/// so the page can tell the later call moved past the one without an end. Live and after a restart.
+#[tokio::test]
+async fn continue_requests_without_a_thread_name_their_previous_message() {
+    let dir = scratch_dir();
+    let srv = Server::start_in(dir.clone());
+    let origin = format!("http://127.0.0.1:{}", srv.ui);
+    let mut ws = ws_connect(srv.ui, Some(&origin)).await.unwrap();
+    assert_eq!(ws_next(&mut ws).await["type"], "snapshot");
+    let raw = srv.raw_dir();
+    let results = |id: &str| json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}]);
+    let mut seq = 0;
+    for (rb, prev, tool, ended) in [
+        ("rb1", "msg_0", "tu0", true),
+        ("rb2", "msg_1", "tu1", false),
+        ("rb3", "msg_2", "tu2", true),
+    ] {
+        let body = json!({"model": "m", "messages": results(tool), "previous_message_id": prev,
+            "diagnostics": {"previous_message_id": prev}, "stream": true});
+        let path = raw.join(format!("{rb}.request.json"));
+        std::fs::write(&path, body.to_string()).unwrap();
+        seq += 1;
+        let mut records = vec![log_record(
+            "s",
+            "api_request_body",
+            seq,
+            &[
+                ("body_ref", path.to_str().unwrap()),
+                ("request_body_id", rb),
+                ("query_source", "repl_main_thread"),
+            ],
+        )];
+        if ended {
+            seq += 1;
+            records.push(log_record(
+                "s",
+                "api_request",
+                seq,
+                &[
+                    ("request_id", &format!("req_{rb}")),
+                    ("query_source", "repl_main_thread"),
+                ],
+            ));
+        }
+        assert_eq!(post_json(srv.otlp, "/v1/logs", &logs(records)).status, 200);
+    }
+    let mut live = vec![];
+    while live.len() < 5 {
+        let m = ws_next(&mut ws).await;
+        live.extend(m["events"].as_array().unwrap().iter().cloned());
+    }
+    let check = |evs: &[Value]| {
+        for (rb, prev) in [("rb1", "msg_0"), ("rb2", "msg_1"), ("rb3", "msg_2")] {
+            let s = summary_of(evs, "api_request_body", rb);
+            assert_eq!(s["previous_message_id"], prev, "{rb}");
+            assert_eq!(s["thread"], "continue", "{rb}");
+            assert_eq!(s["n_messages"], 1, "{rb}");
+        }
+    };
+    check(&live);
+    check(&file_lines(&srv.events_file("s")));
+    drop(ws);
+    drop(srv);
+
+    let srv = Server::start_in(dir.clone());
+    let mut ws = ws_connect(srv.ui, None).await.unwrap();
+    let snap = ws_next(&mut ws).await;
+    check(snap["events"].as_array().unwrap());
+    drop(ws);
+    drop(srv);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The sequences behind the discarded-response rule, posted as Claude Code sends them (bodies in
 /// files): a stream cut off after its thinking block and the user's "retry" in a new thread
 /// without that response, and a /compact whose new thread turns the tool calls into text. The

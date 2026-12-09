@@ -80,7 +80,8 @@ const Flow = (() => {
         text: p, length: a.prompt_length, command: a.command_name, codex: !!e.rawName });
     }
 
-    // Model calls: those that ended (api_request, or api_error), then those still in flight. A call
+    // Model calls: those that ended (api_request, or api_error), those still in flight, and those
+    // over without an end logged (a request you cancelled, say: no tokens or cost are known). A call
     // keeps its id from when it is sent to when it ends: its request body's id when there is one,
     // else its request id (Codex logs no body id; its start already carries the request id).
     const rq2rb = new Map([...f.rb2rq].map(([rb, rq]) => [rq, rb]));
@@ -88,16 +89,16 @@ const Flow = (() => {
     for (const e of f.evs) if (e.name === 'api_response_body' && e.attrs?.request_id) resp.set(e.attrs.request_id, e.summary || {});
     // The tools a response asked for: from its body, or else the tool calls that name its request.
     for (const c of f.calls) { const rq = c.a.request_id; if (rq) { if (!asked.has(rq)) asked.set(rq, []); asked.get(rq).push(c.label || c.name); } }
-    const model = (e, who, running, id) => {
+    const model = (e, who, running, id, lost = null) => {
       const a = e.attrs || {}, q = a.query_source;
       if (isSide(q) && q !== 'compact' && !side) return;
       const rs = resp.get(a.request_id) || {};
       const start = running ? e.ts_ms : Graph.sentAt(e) ?? e.ts_ms, end = running ? Math.max(f.now, start) : Math.max(e.ts_ms, start);
       add({ kind: q === 'compact' ? 'compact' : 'model', lane: who, id, start, end, sort: start,
-        model: a.model || e.summary?.model || rs.model || '', side: isSide(q), qsrc: q, running,
+        model: a.model || e.summary?.model || rs.model || '', side: isSide(q), qsrc: q, running, noResult: !!lost, why: lost?.reason ?? null,
         failed: e.name === 'api_error', error: e.name === 'api_error' ? `${a.status_code ?? ''} ${a.error ?? ''}`.trim() || 'error' : null,
         tin: (num(a.input_tokens) || 0) + (num(a.cache_read_tokens) || 0) + (num(a.cache_creation_tokens) || 0), tout: num(a.output_tokens) || 0,
-        cost: num(a.cost_usd), dur: running ? null : end - start, text: rs.text || '', tools: rs.tool_uses ? rs.tool_uses.map(t => t.name) : asked.get(a.request_id) || [],
+        cost: num(a.cost_usd), dur: running || lost ? null : end - start, text: rs.text || '', tools: rs.tool_uses ? rs.tool_uses.map(t => t.name) : asked.get(a.request_id) || [],
         discarded: f.discarded.has(a.request_id) });
     };
     for (const { e, who } of f.ends) {
@@ -106,6 +107,7 @@ const Flow = (() => {
       model(e, who, false, 'm:' + (rq2rb.get(rq) ?? rq ?? 'ev' + e.id));
     }
     for (const b of f.inflight) { const a = b.e.attrs; model(b.e, b.who, true, 'm:' + (a.request_body_id ?? a.request_id ?? b.id)); }
+    for (const b of f.lost) { const a = b.e.attrs; model(b.e, b.who, false, 'm:' + (a.request_body_id ?? a.request_id ?? b.id), b); }
 
     // Tool calls. An Agent call starts a subagent, drawn as the subagent's lane (below), unless it
     // was rejected. A subagent's hand-back is its report, shown in its result block: its input
@@ -329,12 +331,16 @@ const Flow = (() => {
         const running = its.filter(i => i.running).length;
         const chip = b.kind === 'compact' ? 'compact' : last.side ? String(last.qsrc).replace(/_/g, ' ') : 'thinking';
         const title = b.kind === 'compact' ? `Compact conversation · ${models.join(' + ')}` : `${who} · ${models.join(' + ')}`;
-        const text = last.running ? '⏳ waiting for the response…' : last.failed ? `✗ ${last.error}` : last.text ? oneLine(last.text, 600)
-          : tools.length ? '→ ' + counted(tools) : '';
-        const cost = money(sum(its, i => i.cost), ctx), dur = sum(its, i => i.dur), discarded = its.filter(i => i.discarded).length;
-        const foot = [plural(n, 'call'), `${fmtTok(sum(its, i => i.tin))} in / ${fmtTok(sum(its, i => i.tout))} out`, cost,
-          dur ? fmtDur(dur) : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', discarded ? `${discarded} discarded` : ''].filter(Boolean).join(' · ');
-        const detail = its.map(i => `${fmtTime(i.start)} ${mark(i)} ${Graph.modelShort(i.model)} · ${fmtTok(i.tin)} in / ${fmtTok(i.tout)} out`
+        const text = last.running ? '⏳ waiting for the response…' : last.noResult ? `∅ no response logged (${last.why})` : last.failed ? `✗ ${last.error}`
+          : last.text ? oneLine(last.text, 600) : tools.length ? '→ ' + counted(tools) : '';
+        // Calls without a response logged have no tokens or cost: a block of only those shows none.
+        const lost = its.filter(i => i.noResult).length, known = lost < n;
+        const cost = known ? money(sum(its, i => i.cost), ctx) : '', dur = sum(its, i => i.dur), discarded = its.filter(i => i.discarded).length;
+        const foot = [plural(n, 'call'), known ? `${fmtTok(sum(its, i => i.tin))} in / ${fmtTok(sum(its, i => i.tout))} out` : '', cost,
+          dur ? fmtDur(dur) : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', discarded ? `${discarded} discarded` : '',
+          lost ? (known ? `${lost} without response` : 'no response logged') : ''].filter(Boolean).join(' · ');
+        const detail = its.map(i => `${fmtTime(i.start)} ${mark(i)} ${Graph.modelShort(i.model)} · `
+          + (i.noResult ? `no response logged (${i.why})` : `${fmtTok(i.tin)} in / ${fmtTok(i.tout)} out`)
           + (i.dur != null ? ` · ${fmtDur(i.dur)}` : '') + (i.failed ? ` · ${i.error}` : i.text ? ` · ${oneLine(i.text, 100)}` : i.tools.length ? ` · → ${counted(i.tools)}` : ''));
         v = { chip, title, text, foot, detail };
         break;

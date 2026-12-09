@@ -907,10 +907,11 @@ test('a model icon lists a call still waiting for its response, and a call known
   assert.match(s.rows.find(r => r.key === 'api:rb:rb3').view.l1, /waiting for response/);
 });
 
-test('a request body alone makes no model icon, and a call with no list row is left out', () => {
+test('a body an unpaired end closes makes no icon of its own, and a call with no list row is left out', () => {
+  // (A body that never ended draws its model's icon: see cancelled.test.mjs.)
   const s = session(app, [
     log('api_request', { request_id: 'r1', model: 'm' }, { ts: T(1) }),
-    // Sent long ago and never ended: not in flight, so no icon for its model.
+    // Sent long ago: the api_request with no response body is its end (the nearest open body), so it counts on m.
     log('api_request_body', { request_body_id: 'old', model: 'gone' }, { ts: T(-3600) }),
   ]);
   const g = Graph.buildGraph(s);

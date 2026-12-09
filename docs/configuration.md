@@ -79,6 +79,7 @@ The settings apply to Claude processes started after you save the file. Run plai
 
 - **Every session is captured**, in every project, with full prompts, responses, tool arguments and API bodies. Treat the data folder as private (see [SECURITY.md](../SECURITY.md)).
 - **Start the inspector first, every time.** While it isn't running, Claude Code can't deliver events and they are lost, but it still writes raw body files to the folder above (see [Limitations](limitations.md#what-is-and-isnt-captured)).
+- **These settings win over the launcher and the shell.** A key in the `env` block replaces the same variable set in the shell that starts Claude, so the launcher's `INSPECTOR_OTLP` and `INSPECTOR_DATA_DIR` have no effect on it. With the block above, every session goes to port 4318 and writes bodies to the folder it names, even when started through the launcher for a second inspector. Variables the block doesn't set, such as the optional trace settings, still come from the shell. Seen in Claude Code 2.1.340.
 - **To turn it off**, remove these keys from the `env` block and restart Claude Code.
 
 ## Configure Codex
