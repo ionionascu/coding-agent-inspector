@@ -296,6 +296,65 @@ test('a Monitor runs in the background from its call until its notification ends
   assert.equal(g.edges.get('user>main').n, 2);
 });
 
+// A request body whose summary lists the notifications it hands the agent (task_notices), as the
+// server reads them from a notification that reached the agent mid-turn (Claude Code 2.1.339).
+const tnote = (tu, status = 'completed', summary) => ({ tool_use_id: tu, task_id: 'b-' + tu, status, ...(summary ? { summary } : {}) });
+const bodyWith = (rb, ts, notices, attrs = {}) => log('api_request_body', { request_body_id: rb, query_source: 'repl_main_thread', model: 'claude-opus-5-5', ...attrs },
+  { ts, summary: { model: 'claude-opus-5-5', n_messages: 1, ...(notices ? { task_notices: notices } : {}) } });
+
+test('bodyNotices reads the notifications a request body lists, and nothing else', () => {
+  same(Graph.bodyNotices(bodyWith('rb1', T(1), [tnote('tu1', 'completed', 'Background command "make" completed'), tnote('tu2', 'running'),
+    { tool_use_id: 'tu3' }, { status: 'completed' }, { tool_use_id: '' }, null])), [
+    { toolUseId: 'tu1', taskId: 'b-tu1', status: 'completed', summary: 'Background command "make" completed', end: true },
+    { toolUseId: 'tu2', taskId: 'b-tu2', status: 'running', summary: null, end: false },
+    { toolUseId: 'tu3', taskId: null, status: null, summary: null, end: false },
+  ]);
+  // A body summarized before the server listed them, one not parsed, and any other event: none.
+  same(Graph.bodyNotices(bodyWith('rb1', T(1))), []);
+  same(Graph.bodyNotices(log('api_request_body', {}, { ts: T(1), summary: { unparsed: true } })), []);
+  same(Graph.bodyNotices(log('api_request_body', {}, { ts: T(1) })), []);
+  same(Graph.bodyNotices(log('api_response_body', {}, { ts: T(1), summary: { task_notices: [tnote('tu1')] } })), []);
+  same(Graph.bodyNotices(null), []);
+});
+
+test('a background task ends at a notification that reached its agent mid-turn, in the next request', () => {
+  // Reported: two background tasks (a Bash and the Monitor watching it) that ended while the
+  // agent was busy still showed as running. Claude Code logged no user_prompt for their
+  // notifications: they reached the agent together, inside its next request.
+  const started = [log('user_prompt', { 'prompt.id': 'p1', prompt: 'build it' }, { ts: T(0) }),
+    ...launch('b1', 'Bash', T(1), { command: 'docker run build', run_in_background: true }), ...monitor('m1', T(2))];
+  const term = g => { const e = g.edges.get('main>tool:terminal'); return { inflight: e.inflight, bg: e.bg, status: g.nodes.get('tool:terminal').status ?? null }; };
+  same(term(graph(started)), { inflight: 2, bg: 2, status: 'running' });
+  const g = graph([...started, bodyWith('rb2', T(61), [tnote('b1', 'completed', 'Background command "build" completed (exit code 0)'), tnote('m1')])]);
+  same(term(g), { inflight: 0, bg: 0, status: null });
+  const down = g.edges.get('tool:terminal>main');
+  same([down.n, down.bg, down.fails], [2, 2, 0]);
+  assert.match(down.title, /2 background tasks ended \(task notification\)/);
+  assert.match(down.title, /Bash \(background task completed after 1m00s\)/);
+  same(g.nodes.get('tool:terminal').list.map(c => [c.id, c.end?.status, c.ok]), [['b1', 'completed', true], ['m1', 'completed', true]]);
+  // A request is not a prompt of yours.
+  assert.equal(g.edges.get('user>main').n, 1);
+  // A failed task fails; a notice while a Monitor streams leaves it running.
+  const f = graph([...started, bodyWith('rb2', T(61), [tnote('b1', 'failed'), tnote('m1', 'running')])]);
+  same(f.nodes.get('tool:terminal').list.map(c => [c.id, c.ok, !!c.running]), [['b1', false, false], ['m1', true, true]]);
+});
+
+test('a request body that repeats a notification changes nothing, and never ends a subagent or an old capture', () => {
+  const started = [...launch('b1', 'Bash', T(1), { command: 'make', run_in_background: true })];
+  // Logged as a prompt first, then repeated by every request that resends the conversation.
+  const g = graph([...started, notify('b1', T(9)), bodyWith('rb2', T(10), [tnote('b1')]), bodyWith('rb3', T(40), [tnote('b1', 'failed')])]);
+  const c = g.nodes.get('tool:terminal').list[0];
+  same([c.end.e.name, c.end.status, c.ok, c.notices.length], ['user_prompt', 'completed', true, 1]);
+  // An Agent call's subagent tells how it ends (see above).
+  const a = graph([log('tool_result', { tool_use_id: 'ag1', tool_name: 'Agent', success: 'true',
+    tool_input: '{"description":"count","prompt":"count files","run_in_background":true}' }, { ts: T(1) }), bodyWith('rb2', T(9), [tnote('ag1')])]);
+  assert.equal(a.edges.has('main>tool:terminal'), false);
+  // A body summarized before the server listed notifications: the task still runs while the session does.
+  assert.equal(graph([...started, bodyWith('rb2', T(9))]).edges.get('main>tool:terminal').bg, 1);
+  // A notice naming no call of this session is ignored.
+  assert.equal(graph([...started, bodyWith('rb2', T(9), [tnote('elsewhere')])]).edges.get('main>tool:terminal').bg, 1);
+});
+
 test('a background task that failed or was killed is a failed result', () => {
   for (const st of ['failed', 'killed']) {
     const g = graph([...launch('b1', 'Bash', T(1), { command: 'make', run_in_background: true }), notify('b1', T(9), st, 'Background command "make" failed')]);

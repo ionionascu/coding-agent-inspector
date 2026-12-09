@@ -63,13 +63,16 @@ const Flow = (() => {
     // hand-back (its report, shown in its result block) or a SendMessage (an action of its sender).
     // /exit, /quit and /clear end the session (see below). An agent's report is the last message it
     // sent (logs come in time order): an earlier one was an update on the way ("still investigating").
+    // A notification that reached its agent mid-turn was logged as no prompt: its request body tells.
     const notices = new Map(), reports = new Map();
+    const notice = (tn, e) => { if (tn.toolUseId && tn.end && !notices.has(tn.toolUseId)) notices.set(tn.toolUseId, { ts: e.ts_ms, ok: /^completed$/i.test(tn.status) }); };
     let exit = null;
     for (const e of f.evs) {
+      for (const tn of Graph.bodyNotices(e)) notice(tn, e);
       if (e.name !== 'user_prompt') continue;
       const a = e.attrs || {}, p = a.prompt ?? a.prompt_text;
       const tn = Graph.taskNotice(p);
-      if (tn) { if (tn.toolUseId && tn.end && !notices.has(tn.toolUseId)) notices.set(tn.toolUseId, { ts: e.ts_ms, ok: /^completed$/i.test(tn.status) }); continue; }
+      if (tn) { notice(tn, e); continue; }
       const msg = Graph.agentMessage(p);
       if (msg) { if (msg.from && msg.text) reports.set(f.keyOf(msg.from), msg.text); continue; }
       if (EXIT_COMMANDS.has(a.command_name) && (a.command_source ?? 'builtin') === 'builtin') { exit = e; continue; }

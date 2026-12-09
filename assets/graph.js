@@ -651,12 +651,16 @@ const Graph = (() => {
   // ------------------------------------------------------------ background tasks
   // Some tool calls start work that goes on after the call returns: Monitor always, a terminal
   // command with run_in_background. The call's result only says the task started. When the task
-  // ends, Claude Code hands the agent a <task-notification> naming the call's tool_use_id, and logs
-  // it as a user_prompt. A Monitor may also notify while it still runs (one per event it streams).
+  // ends, Claude Code hands the agent a <task-notification> naming the call's tool_use_id. It logs
+  // it as a user_prompt when the notification starts a turn of its own. One that arrives while the
+  // agent is working reaches it only in its next request, and only the request body tells: the
+  // server lists it in the body's summary (task_notices; seen in Claude Code 2.1.339). A Monitor
+  // may also notify while it still runs (one per event it streams).
 
+  // Whether a notification's status says the task is over (completed, failed, killed …).
+  const endStatus = status => !!status && !/^(running|pending|queued|started|in[_ ]progress)$/i.test(status);
   // The notification a prompt carries: { toolUseId, taskId, status, summary, end }, or null for an
-  // ordinary prompt. `end`: the status says the task is over (completed, failed, killed …).
-  // Only the start of a long prompt reaches the browser, so a field cut off is null.
+  // ordinary prompt. Only the start of a long prompt reaches the browser, so a field cut off is null.
   function taskNotice(prompt) {
     const s = String(prompt ?? '').trimStart();
     if (!s.startsWith('<task-notification>')) return null;
@@ -665,8 +669,16 @@ const Graph = (() => {
       return m && (m[2] || cut) ? m[1].replace(/…$/, '').trim() : null;
     };
     const status = tag('status');
-    return { toolUseId: tag('tool-use-id'), taskId: tag('task-id'), status, summary: tag('summary', true),
-      end: !!status && !/^(running|pending|queued|started|in[_ ]progress)$/i.test(status) };
+    return { toolUseId: tag('tool-use-id'), taskId: tag('task-id'), status, summary: tag('summary', true), end: endStatus(status) };
+  }
+  // The notifications a request body hands its agent, in taskNotice's terms: [] for any other
+  // event, and for a body summarized before the server listed them.
+  function bodyNotices(e) {
+    const list = e?.name === 'api_request_body' ? e.summary?.task_notices : null;
+    if (!Array.isArray(list)) return [];
+    const str = v => typeof v === 'string' && v ? v : null;
+    return list.filter(n => str(n?.tool_use_id)).map(n => ({ toolUseId: n.tool_use_id, taskId: str(n.task_id),
+      status: str(n.status), summary: str(n.summary), end: endStatus(str(n.status)) }));
   }
 
   // ------------------------------------------------------------ messages from agents
@@ -1049,6 +1061,13 @@ const Graph = (() => {
         }
         case 'api_request_body':
           bodies.push({ e, who, aid: id, id: a.request_body_id || 'ev' + e.id });
+          // Notifications that reached the agent mid-turn, which no user_prompt logged. A request
+          // that resends the whole conversation repeats earlier ones: once a task ended, later
+          // notices of it change nothing.
+          for (const tn of bodyNotices(e)) {
+            const tc = calls.get(tn.toolUseId);
+            if (tc && !AGENT_TOOLS.has(tc.name) && !tc.notices?.some(x => x.end)) (tc.notices ||= []).push({ ...tn, e });
+          }
           break;
         case 'tool_decision': case 'tool_result': {
           const tid = a.tool_use_id || 'ev' + e.id;
@@ -2472,7 +2491,7 @@ const Graph = (() => {
   // graphEvents, canonAgent, shellEffects, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
   // supersededCalls, dismissedSuggestions, discardedCalls, discardedBodies, finishedTools, sentAt and exitedAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
-  // toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice and agentMessage are shared with the
+  // toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices and agentMessage are shared with the
   // flow view (flow.js).
-  return { ARR, render, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();
