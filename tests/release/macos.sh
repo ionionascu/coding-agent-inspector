@@ -3,13 +3,17 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 
-# Actions logs print each step's environment and mask only secrets, so a public
-# repository may take nothing but the Developer ID team from variables.
+# The maintainer signs and notarizes the macOS download locally, so the release
+# workflow must hold no Apple credentials, sign nothing and only draft a release
+# that the maintainer publishes after adding the notarized archive.
 workflow="$repo/.github/workflows/release.yml"
-# shellcheck disable=SC2016 # Match the workflow expression literally.
-grep -qxF '          APPLE_ID: ${{ secrets.APPLE_ID }}' "$workflow"
-if grep -oE '\$\{\{ *vars\.[A-Za-z0-9_]+' "$workflow" | grep -vqE 'vars\.APPLE_TEAM_ID$'; then
-  echo "release.yml must read only APPLE_TEAM_ID from variables" >&2
+if grep -nE 'secrets\.|vars\.|APPLE_|P12|codesign|notarytool|(prepare|sign)-macos' "$workflow"; then
+  echo "release.yml must not sign, notarize or read signing credentials" >&2
+  exit 1
+fi
+grep -qE '^ +gh release create .* --draft( |$)' "$workflow"
+if grep -nE '^ +"[^"]*aarch64-apple-darwin\.tar\.gz"$' "$workflow"; then
+  echo "release.yml must not upload the unsigned macOS archive" >&2
   exit 1
 fi
 
