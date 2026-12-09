@@ -164,3 +164,19 @@ test('a different request at the same place is not a retry: parallel calls stay 
   const s2 = session(app, [prompt(0, 'go'), body('rb1', 1, { fp: 'fA' }), body('rb2', 2, { n: 4 }), ...ended('rb2', 3)]);
   assert.equal(l1s(s2)['api:rb:rb1'], SUPERSEDED);
 });
+
+test('regression: a subagent named only by agent.name is another agent, not the main session, in the list as in the graph', () => {
+  // Older Claude Code names a subagent by agent.name alone, without agent_id. Its identical
+  // request does not retry the main session's call, and its later call does not supersede it.
+  const NAMED = { 'agent.name': 'Explore' };
+  const s = session(app, [
+    prompt(0, 'go'),
+    body('rb1', 1, { fp: 'f-same', q: 'q' }),
+    body('rb2', 2, { fp: 'f-same', q: 'q', ...NAMED }), ...ended('rb2', 3, { q: 'q', ...NAMED }),
+    body('rb3', 4, { n: 4, q: 'q', ...NAMED }), ...ended('rb3', 5, { q: 'q', ...NAMED }),
+  ]);
+  assert.equal(l1s(s)['api:rb:rb1'], WAITING);
+  const r = s.rows.find(x => x.key === 'api:rb:rb1');
+  same({ retried: r.retried, superseded: r.superseded }, { retried: false, superseded: false });
+  same(lost(s), []);
+});
