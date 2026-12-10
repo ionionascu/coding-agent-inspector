@@ -29,7 +29,8 @@ function busy(n) {
     for (let j = 0; j < 4; j++) {
       const tn = TOOLS[(i * 5 + j * 3) % TOOLS.length];
       ev.push(log('tool_result', { ...base, tool_use_id: 'tu' + id++, tool_name: tn, success: 'true',
-        tool_parameters: tn === 'Bash' ? '{"full_command":"cat a > b"}' : '{}' }, { ts: T(t++) }));
+        tool_parameters: tn === 'Bash' ? '{"full_command":"cat a > b"}' : '{}' },
+        { ts: T(t++), effects: tn === 'Bash' ? { read: ['a'], write: ['b'] } : undefined }));
     }
   });
   ev.push(log('assistant_response', {}, { ts: T(t++) }));
@@ -47,13 +48,13 @@ const star = () => graph([
 
 // ------------------------------------------------------------------ measuring a drawing
 
-// Tool calls for the label tests: `cmd` makes it a terminal command.
-const toolCall = (id, name, cmd) => log('tool_result', { tool_use_id: id, tool_name: name, success: 'true',
-  ...(cmd ? { tool_parameters: JSON.stringify({ full_command: cmd }) } : {}) }, { ts: T(1) });
+// Tool calls for the label tests: `cmd` makes it a terminal command, `effects` what the server read in it.
+const toolCall = (id, name, cmd, effects) => log('tool_result', { tool_use_id: id, tool_name: name, success: 'true',
+  ...(cmd ? { tool_parameters: JSON.stringify({ full_command: cmd }) } : {}) }, { ts: T(1), effects });
 // A Bash grep (a terminal arc from Terminal to Search files) and a WebFetch. Placed like this,
 // Search files sits beside the arrows between Claude Code and the Terminal, and one of their
 // labels lands on it, while no arrow runs through it: nothing else is wrong.
-const shellAndWeb = () => graph([toolCall('a', 'Bash', 'grep -rn foo src'), toolCall('b', 'WebFetch')]);
+const shellAndWeb = () => graph([toolCall('a', 'Bash', 'grep -rn foo src', { search: ['src'] }), toolCall('b', 'WebFetch')]);
 const labelOverSearch = () => P({ main: [0, 0], 'tool:terminal': [250, -420], 'tool:search': [250, -210], 'tool:web': [0, -210] });
 
 test('layoutStats counts arrows that cross and arrows through an icon', () => {
@@ -97,7 +98,8 @@ test('auto-arrange moves icons so no arrow label covers an icon', () => {
 // Search files on the right, and their labels land on each other above it. Neither covers an
 // icon and nothing else is wrong.
 test('layoutStats counts arrow labels that cover each other, and auto-arrange separates them', () => {
-  const g = graph([toolCall('c', 'Bash', 'cat release-notes.txt changelog-2026.md'), toolCall('d', 'Bash', 'grep -rn foo src/components tests/integration')]);
+  const g = graph([toolCall('c', 'Bash', 'cat release-notes.txt changelog-2026.md', { read: ['release-notes.txt', 'changelog-2026.md'] }),
+    toolCall('d', 'Bash', 'grep -rn foo src/components tests/integration', { search: ['src/components', 'tests/integration'] })]);
   const meet = P({ main: [0, 0], 'tool:terminal': [0, -210], 'tool:read': [-250, -420], 'tool:search': [250, -420] });
   assert.deepEqual({ ...Graph.layoutStats(g, meet), length: 0, cost: 0 }, { crossings: 0, through: 0, covered: 0, overlaps: 1, length: 0, cost: 0 });
   // Search files a row lower: the labels part.
@@ -108,7 +110,7 @@ test('layoutStats counts arrow labels that cover each other, and auto-arrange se
 
 test('a terminal arrow between two tool icons counts as the arc it is drawn as', () => {
   const g = graph([
-    log('tool_result', { tool_use_id: 'a', tool_name: 'Bash', success: 'true', tool_parameters: '{"full_command":"cat a.txt"}' }, { ts: T(1) }),
+    log('tool_result', { tool_use_id: 'a', tool_name: 'Bash', success: 'true', tool_parameters: '{"full_command":"cat a.txt"}' }, { ts: T(1), effects: { read: ['a.txt'] } }),
     log('tool_result', { tool_use_id: 'b', tool_name: 'WebFetch', success: 'true' }, { ts: T(2) }),
   ]);
   const at = webY => P({ main: [0, 0], 'tool:terminal': [-500, -400], 'tool:read': [500, -400], 'tool:web': [0, webY] });

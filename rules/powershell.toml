@@ -1,0 +1,164 @@
+# What a PowerShell command does to files, by cmdlet: the parameters that name files to read or
+# write, places to search and URLs to fetch. Used for Claude Code's PowerShell tool and for
+# `pwsh -Command …`. A program that is not a cmdlet here (curl.exe, git) is read with the rules
+# of rules/shell.toml. See CONTRIBUTING.md, "Teach the inspector a command".
+#
+# A cmdlet entry, [cmdlet.NAME] (lower case), takes these keys:
+#   aliases       other names for it (gc, cat, type)
+#   positional    its positional parameters, in order (lower case)
+#   roles         what each parameter names: "read", "write", "search" or "web"
+#   default_path  the target when no path is given (Get-ChildItem alone lists ".")
+#   handler       a reader written in Rust (src/effects.rs): "new-item" joins -Path and -Name
+#   examples      command lines and exactly what they should yield, checked by `cargo test`
+#
+# A list given as a, b names several files. $null and devices are never files.
+
+# Named parameters that take a value; any other -Name is a switch (-Recurse, -Force, -Raw).
+value_parameters = [
+  "path", "literalpath", "destination", "filepath", "outfile", "infile", "value", "encoding", "filter", "include",
+  "exclude", "pattern", "uri", "method", "headers", "body", "itemtype", "name", "newname", "delimiter", "tail",
+  "totalcount", "head", "first", "last", "depth", "inputobject", "width", "contenttype", "destinationpath",
+  "compressionlevel", "algorithm", "stream", "readcount", "credential", "useragent", "timeoutsec", "property",
+  "culture", "context",
+]
+
+# Other spellings of a parameter. A parameter may also be shortened to 3 letters or more when only
+# one path parameter of the cmdlet starts with them (-Pa for -Path).
+parameter_aliases = { lp = "literalpath", pspath = "literalpath", fullname = "path", dest = "destination", url = "uri" }
+
+# Aliases that also name native programs: pwsh on macOS and Linux runs the program. Without
+# PowerShell-style parameters (-Path, -Recurse) they are read as the program.
+native_aliases = ["cat", "ls", "cp", "mv", "rm", "rmdir", "mkdir", "tee", "curl", "wget", "sort"]
+
+[cmdlet.get-content]
+aliases = ["gc", "type", "cat", "import-csv", "ipcsv", "import-clixml", "get-filehash"]
+positional = ["path"]
+roles = { path = "read", literalpath = "read" }
+[[cmdlet.get-content.examples]]
+cmd = "Get-Content -Path a.txt | Set-Content b.txt"
+read = ["a.txt"]
+write = ["b.txt"]
+[[cmdlet.get-content.examples]]
+cmd = "Get-Content 'it''s.txt'"
+read = ["it's.txt"]
+[[cmdlet.get-content.examples]]
+cmd = "cat notes.md"
+read = ["notes.md"]
+
+[cmdlet.set-content]
+aliases = ["sc", "add-content", "ac"]
+positional = ["path", "value"]
+roles = { path = "write", literalpath = "write" }
+[[cmdlet.set-content.examples]]
+cmd = "Add-Content log.txt 'done'"
+write = ["log.txt"]
+
+[cmdlet.out-file]
+positional = ["filepath", "encoding"]
+roles = { filepath = "write", literalpath = "write" }
+[[cmdlet.out-file.examples]]
+cmd = "Get-Process | Out-File -FilePath procs.txt"
+write = ["procs.txt"]
+[[cmdlet.out-file.examples]]
+cmd = "Out-File -FilePath $null"
+
+[cmdlet.tee-object]
+aliases = ["tee"]
+positional = ["filepath"]
+roles = { filepath = "write", literalpath = "write" }
+[[cmdlet.tee-object.examples]]
+cmd = "Get-Date | Tee-Object -FilePath now.txt"
+write = ["now.txt"]
+
+[cmdlet.export-csv]
+aliases = ["epcsv", "export-clixml"]
+positional = ["path"]
+roles = { path = "write", literalpath = "write" }
+[[cmdlet.export-csv.examples]]
+cmd = "Get-Service | Export-Csv services.csv -NoTypeInformation"
+write = ["services.csv"]
+
+[cmdlet.new-item]
+aliases = ["ni", "mkdir", "md"]
+positional = ["path"]
+roles = { path = "write", name = "write" }
+handler = "new-item"
+[[cmdlet.new-item.examples]]
+cmd = "New-Item -Path dir -Name f.txt -ItemType File"
+write = ["dir/f.txt"]
+[[cmdlet.new-item.examples]]
+cmd = "mkdir build -Force"
+write = ["build"]
+
+[cmdlet.remove-item]
+aliases = ["rm", "del", "erase", "ri", "rd", "rmdir", "clear-content", "clc"]
+positional = ["path"]
+roles = { path = "write", literalpath = "write" }
+[[cmdlet.remove-item.examples]]
+cmd = "Remove-Item a.txt, b.txt"
+write = ["a.txt", "b.txt"]
+
+[cmdlet.copy-item]
+aliases = ["cp", "copy", "cpi"]
+positional = ["path", "destination"]
+roles = { path = "read", literalpath = "read", destination = "write" }
+[[cmdlet.copy-item.examples]]
+cmd = "Copy-Item src.txt -Destination C:\\out\\dst.txt"
+read = ["src.txt"]
+write = ["C:\\out\\dst.txt"]
+
+[cmdlet.move-item]
+aliases = ["mv", "move", "mi"]
+positional = ["path", "destination"]
+roles = { path = "write", literalpath = "write", destination = "write" }
+[[cmdlet.move-item.examples]]
+cmd = "Move-Item old.txt new.txt"
+write = ["new.txt", "old.txt"]
+
+[cmdlet.rename-item]
+aliases = ["ren", "rni"]
+positional = ["path", "newname"]
+roles = { path = "write", literalpath = "write", newname = "write" }
+[[cmdlet.rename-item.examples]]
+cmd = "Rename-Item a.txt b.txt"
+write = ["a.txt", "b.txt"]
+
+[cmdlet.select-string]
+aliases = ["sls"]
+positional = ["pattern", "path"]
+roles = { path = "search", literalpath = "search" }
+[[cmdlet.select-string.examples]]
+cmd = "Select-String -Pattern foo -Path *.log"
+search = ["*.log"]
+[[cmdlet.select-string.examples]]
+cmd = "sls TODO"
+
+[cmdlet.get-childitem]
+aliases = ["gci", "ls", "dir"]
+positional = ["path", "filter"]
+roles = { path = "search", literalpath = "search" }
+default_path = "."
+[[cmdlet.get-childitem.examples]]
+cmd = "Get-ChildItem -Recurse"
+search = ["."]
+[[cmdlet.get-childitem.examples]]
+cmd = "dir src *.cs"
+search = ["src"]
+
+[cmdlet.invoke-webrequest]
+aliases = ["iwr", "invoke-restmethod", "irm", "curl", "wget"]
+positional = ["uri"]
+roles = { uri = "web", outfile = "write", infile = "read" }
+[[cmdlet.invoke-webrequest.examples]]
+cmd = "Invoke-WebRequest https://x.example -OutFile page.html"
+web = ["https://x.example"]
+write = ["page.html"]
+
+[cmdlet.expand-archive]
+aliases = ["compress-archive"]
+positional = ["path", "destinationpath"]
+roles = { path = "read", literalpath = "read", destinationpath = "write" }
+[[cmdlet.expand-archive.examples]]
+cmd = "Expand-Archive release.zip -DestinationPath out"
+read = ["release.zip"]
+write = ["out"]

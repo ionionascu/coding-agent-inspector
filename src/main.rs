@@ -1,6 +1,9 @@
 mod codex;
+mod effects;
 mod model;
 mod otlp;
+mod rules;
+mod shell;
 mod store;
 #[cfg(test)]
 mod test_util;

@@ -66,6 +66,7 @@ class FakeElement extends FakeNode {
     node.parentNode = this;
     return node;
   }
+  replaceChild(node, old) { this.insertBefore(node, old); old.remove(); return old; }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   click() { for (const fn of this.listeners.click || []) fn({ stopPropagation() {}, target: this }); }
   // A key pressed on the element; returns whether a listener called preventDefault.
@@ -93,6 +94,9 @@ export function fakeDom() {
       getElementById: id => { if (!ids.has(id)) ids.set(id, new FakeElement('div')); return ids.get(id); },
     }),
     window: orStub({ getSelection: () => ({ toString: () => '' }) }),
+    // For the graph's render: it watches its view's size and times its own drawing.
+    ResizeObserver: class { observe() {} disconnect() {} },
+    performance: { now: () => 0 },
   };
 }
 
@@ -124,18 +128,19 @@ export function load({ now, fetch, hash = '', dom } = {}) {
 }
 
 // ------------------------------------------------------------------ event builders
-// Lite events, as the websocket delivers them.
+// Lite events, as the websocket delivers them. `effects`: what the server read in a terminal
+// command (command_effects, see src/effects.rs), sent with the event.
 let nextId = 1;
 export function reset() { nextId = 1; }
 
-export function log(name, attrs = {}, { ts = 1000, session = 's1', seq, summary, id } = {}) {
+export function log(name, attrs = {}, { ts = 1000, session = 's1', seq, summary, id, effects } = {}) {
   return { id: id ?? nextId++, kind: 'log', name, ts_ms: ts, seq: seq ?? null, session_id: session, received_ms: ts,
-    attrs: { 'session.id': session, ...attrs }, resource: {}, summary };
+    attrs: { 'session.id': session, ...attrs }, resource: {}, summary, ...(effects ? { command_effects: effects } : {}) };
 }
 
-export function span(name, attrs = {}, { ts = 1000, end, session = 's1', spanId, parent, status, id } = {}) {
+export function span(name, attrs = {}, { ts = 1000, end, session = 's1', spanId, parent, status, id, effects } = {}) {
   return { id: id ?? nextId++, kind: 'span', name, ts_ms: ts, end_ts_ms: end ?? ts + 10, session_id: session, received_ms: ts,
-    attrs: { 'session.id': session, ...attrs }, resource: {},
+    attrs: { 'session.id': session, ...attrs }, resource: {}, ...(effects ? { command_effects: effects } : {}),
     span: { trace_id: 't', span_id: spanId ?? 'sp' + nextId, parent_span_id: parent ?? '', status } };
 }
 

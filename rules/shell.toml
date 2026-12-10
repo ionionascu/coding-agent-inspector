@@ -1,0 +1,1056 @@
+# What a terminal command does to files, by program: which of its arguments it reads, writes,
+# searches or fetches. The inspector reads a command's text with these rules and draws the arrows
+# from the Terminal icon to Read files, Write / edit files, Search files and Web. A program missing
+# here is skipped (only its redirections count). See CONTRIBUTING.md, "Teach the inspector a
+# command", for how to add one.
+#
+# Shell syntax (quotes, pipes, lists, $( … ), here-documents, variables, for loops, keywords such
+# as if and do, export) is handled in src/shell.rs and src/effects.rs, not here.
+#
+# Every entry has at least one example, and `cargo test` checks each of them: a command line and
+# exactly what it should yield. A kind left out of an example must stay empty.
+#
+# ------------------------------------------------------------------------------------------------
+# A program entry, [program.NAME], takes these keys (all optional):
+#
+#   aliases           other names for the same program ("gsed" for sed)
+#   option_style      "gnu" (default: -abc clusters, --long, --long=value) or "words" (each -word is
+#                     one option, case ignored: plutil -convert, pwsh -Command)
+#   value_options     options that take a value ("-o", "--output")
+#   pair_options      options that take two values (jq --arg NAME VALUE)
+#   attached_options  options whose value can only be attached (sed -i.bak)
+#   options           what an option's value is: { "-o" = "write" }, or a part of it found by a
+#                     regular expression's first group: { "-d" = { role = "read", pattern = '^@(.+)' } }.
+#                     An option listed here takes a value. One listed in pair_options too takes
+#                     two, and the last is what it says (jq --slurpfile NAME FILE), unless `value`
+#                     names the other: { "-fprintf" = { role = "write", value = 1 } } (FILE FORMAT).
+#   options_end_at_operand  options stop at the first operand (python script.py -c …)
+#   stop_at           arguments from this one on are not the program's (jq --args)
+#
+#   operands          what the operands are: "read", "write", "search", "web" or "none" (default)
+#   ignore_operands   a regular expression: operands that match are left out (head's +5)
+#   drop_first_if     the first operand is left out when it is one of these words (yq eval)
+#   skip_operands     this many leading operands are not files (grep's pattern, chmod's mode) …
+#   skip_unless       … unless one of these options is given (grep -e PATTERN)
+#   positional        what the first operands are, in order (uniq IN OUT: ["read", "write"]);
+#                     the operands after them follow `operands`
+#   last_operand      what the last operand is (cp's destination) …
+#   last_operand_unless  … unless one of these options is given (cp -t DIR)
+#   after_dashdash    what the operands after `--` are (git checkout -- FILE)
+#   in_place          options that turn the operands into writes (sed -i); "NAME=VALUE" matches an
+#                     option with that value (awk -i inplace)
+#   no_operands       the target when the command names none of its own kind (ls alone: ".") …
+#   no_operands_needs … only with one of these options (grep -r)
+#   subcommands       entries for the program's subcommands: [program.git.subcommands.rm]
+#
+# A program that runs code:
+#   language          "shell", "powershell", or a language of rules/code.toml ("python" …)
+#   code_options      options whose value is code (python -c CODE)
+#   code_rest_options options after which all the arguments are code (pwsh -Command …)
+#   code_operands     "first" or "all": the operands are code (eval)
+#   script_options    options whose value is a script file (pwsh -File x.ps1)
+#   module_options    options whose value is a module to run (python -m pytest)
+#   script_operand    true: without code, the first operand is a script file to run ("-": stdin)
+#   Code given on stdin (a here-document or here-string) is read when there is no script. Shell and
+#   PowerShell code is read as commands; other code is searched with the patterns of
+#   rules/code.toml. A script file is a read target, and the command is listed as running code.
+#
+#   handler           a reader written in Rust (src/effects.rs) for what these keys cannot
+#                     describe; the other keys still apply. "find": the paths come first, then
+#                     an expression whose words are only options (-fprint FILE), not operands;
+#                     the command of -exec (-execdir, -ok, -okdir) is read as a command of its own
+#
+# An example: cmd, then the expected targets (read, write, search, web) and the code it runs
+# (runs: "PROGRAM SCRIPT", "PROGRAM (inline LANGUAGE)", "PROGRAM module MODULE", or "PROGRAM" for
+# a program run by its path).
+#
+# [prefix.NAME] entries are programs that run the command after them (sudo, env, timeout):
+#   value_options     their options that take a value (sudo -u USER)
+#   skip_words        words after the options that are not the command (timeout's duration)
+# ------------------------------------------------------------------------------------------------
+
+# ------------------------------------------------------------------ prefixes
+
+[prefix.sudo]
+value_options = ["-u", "-g", "-C", "-D", "-h", "-p", "-R", "-r", "-T"]
+[[prefix.sudo.examples]]
+cmd = "sudo -u bob cat secret.txt"
+read = ["secret.txt"]
+
+[prefix.env]
+value_options = ["-u", "-C", "-S"]
+[[prefix.env.examples]]
+cmd = "env -u HOME FOO=1 cat a.txt"
+read = ["a.txt"]
+
+[prefix.xargs]
+value_options = ["-I", "-i", "-n", "-P", "-L", "-d", "-E", "-s", "-a"]
+[[prefix.xargs.examples]]
+cmd = "ls | xargs -I {} cat {}"
+search = ["."]
+[[prefix.xargs.examples]]
+cmd = "xargs -n 1 rm < list.txt"
+read = ["list.txt"]
+
+[prefix.timeout]
+value_options = ["-s", "-k"]
+skip_words = 1
+[[prefix.timeout.examples]]
+cmd = "FOO=1 timeout 5 cat a.txt"
+read = ["a.txt"]
+
+[prefix.nice]
+value_options = ["-n"]
+[[prefix.nice.examples]]
+cmd = "nice -n 10 sort -o sorted.txt data.txt"
+read = ["data.txt"]
+write = ["sorted.txt"]
+
+[prefix.exec]
+value_options = ["-a"]
+[[prefix.exec.examples]]
+cmd = "exec cat a.txt"
+read = ["a.txt"]
+
+[prefix.time]
+value_options = ["-f", "-o"]
+[[prefix.time.examples]]
+cmd = "time wc -l big.log"
+read = ["big.log"]
+
+[prefix.nohup]
+[[prefix.nohup.examples]]
+cmd = "nohup tail -f app.log > /dev/null 2>&1"
+read = ["app.log"]
+
+[prefix.command]
+[[prefix.command.examples]]
+cmd = "command cat a.txt"
+read = ["a.txt"]
+
+[prefix.builtin]
+[[prefix.builtin.examples]]
+cmd = "builtin source env.sh"
+read = ["env.sh"]
+runs = ["source env.sh"]
+
+# ------------------------------------------------------------------ programs that read their operands
+
+[program.cat]
+aliases = ["less", "more", "comm", "rev"]
+operands = "read"
+[[program.cat.examples]]
+cmd = "cat a.txt b.txt > out.txt 2>&1"
+read = ["a.txt", "b.txt"]
+write = ["out.txt"]
+[[program.cat.examples]]
+cmd = "cat - < in.txt"
+read = ["in.txt"]
+
+[program.tac]
+value_options = ["-s", "--separator"]
+operands = "read"
+[[program.tac.examples]]
+cmd = "tac -s , list.csv"
+read = ["list.csv"]
+
+[program.head]
+value_options = ["-n", "-c", "--lines", "--bytes"]
+operands = "read"
+ignore_operands = '^[+-]?\d+$'
+[[program.head.examples]]
+cmd = "head -n 20 big.log | tail -5"
+read = ["big.log"]
+
+[program.tail]
+value_options = ["-n", "-c", "-s", "--lines", "--bytes", "--sleep-interval", "--pid"]
+operands = "read"
+ignore_operands = '^[+-]?\d+$'
+[[program.tail.examples]]
+cmd = "tail -n +5 notes.md"
+read = ["notes.md"]
+
+[program.bat]
+value_options = ["-l", "-r", "-H", "-m", "--language", "--line-range", "--highlight-line", "--style", "--theme", "--map-syntax", "--tabs", "--wrap", "--terminal-width", "--color", "--decorations", "--paging", "--pager"]
+operands = "read"
+[[program.bat.examples]]
+cmd = "bat -r 10:20 --style plain src/main.rs"
+read = ["src/main.rs"]
+
+[program.wc]
+options = { "--files0-from" = "read" }
+operands = "read"
+[[program.wc.examples]]
+cmd = "wc -l --files0-from=list.txt a.txt"
+read = ["a.txt", "list.txt"]
+
+[program.nl]
+value_options = ["-b", "-d", "-f", "-h", "-i", "-l", "-n", "-s", "-v", "-w"]
+operands = "read"
+[[program.nl.examples]]
+cmd = "nl -b a code.py"
+read = ["code.py"]
+
+[program.od]
+value_options = ["-A", "-j", "-N", "-t", "-w", "--address-radix", "--skip-bytes", "--read-bytes", "--format", "--width"]
+operands = "read"
+[[program.od.examples]]
+cmd = "od -A x -t x1z blob.bin"
+read = ["blob.bin"]
+
+[program.hexdump]
+value_options = ["-e", "-f", "-n", "-s"]
+operands = "read"
+[[program.hexdump.examples]]
+cmd = "hexdump -n 64 -C blob.bin"
+read = ["blob.bin"]
+
+[program.strings]
+value_options = ["-n", "-t"]
+operands = "read"
+[[program.strings.examples]]
+cmd = "strings -n 8 app.bin"
+read = ["app.bin"]
+
+[program.file]
+value_options = ["-m", "-f", "-F"]
+operands = "read"
+[[program.file.examples]]
+cmd = "file -b image.png"
+read = ["image.png"]
+
+[program.stat]
+value_options = ["-f", "-c", "-t", "--format", "--printf"]
+operands = "read"
+[[program.stat.examples]]
+cmd = "stat -f %z a.txt"
+read = ["a.txt"]
+
+[program.diff]
+value_options = ["-U", "-C", "-x", "-X", "-I", "-L", "-F", "-D", "--unified", "--context", "--exclude", "--exclude-from", "--ignore-matching-lines", "--label", "--show-function-line", "--ifdef"]
+options = { "--from-file" = "read", "--to-file" = "read" }
+operands = "read"
+[[program.diff.examples]]
+cmd = "diff -U 3 old.txt new.txt > changes.patch"
+read = ["new.txt", "old.txt"]
+write = ["changes.patch"]
+
+[program.cmp]
+value_options = ["-i", "-n"]
+operands = "read"
+[[program.cmp.examples]]
+cmd = "cmp -n 100 a.bin b.bin"
+read = ["a.bin", "b.bin"]
+
+[program.sort]
+value_options = ["-k", "-S", "-t", "-T", "--key", "--field-separator", "--buffer-size", "--temporary-directory", "--parallel", "--compress-program", "--random-source", "--batch-size", "--sort"]
+options = { "-o" = "write", "--output" = "write", "--files0-from" = "read" }
+operands = "read"
+[[program.sort.examples]]
+cmd = "sort < in.txt >> log.txt 2>/dev/null"
+read = ["in.txt"]
+write = ["log.txt"]
+[[program.sort.examples]]
+cmd = "sort -k 2 -o sorted.txt data.txt"
+read = ["data.txt"]
+write = ["sorted.txt"]
+
+[program.uniq]
+value_options = ["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars", "--group"]
+positional = ["read", "write"]
+[[program.uniq.examples]]
+cmd = "uniq in.txt out.txt"
+read = ["in.txt"]
+write = ["out.txt"]
+
+[program.cut]
+value_options = ["-d", "-f", "-c", "-b", "--delimiter", "--fields", "--characters", "--bytes", "--output-delimiter"]
+operands = "read"
+[[program.cut.examples]]
+cmd = "cut -d , -f 1 data.csv"
+read = ["data.csv"]
+
+[program.column]
+value_options = ["-s", "-c"]
+operands = "read"
+[[program.column.examples]]
+cmd = "column -t -s , data.csv"
+read = ["data.csv"]
+
+[program.paste]
+value_options = ["-d"]
+operands = "read"
+[[program.paste.examples]]
+cmd = "paste -d , a.txt b.txt"
+read = ["a.txt", "b.txt"]
+
+[program.join]
+value_options = ["-t", "-j", "-o", "-e", "-1", "-2", "-a", "-v"]
+operands = "read"
+[[program.join.examples]]
+cmd = "join -t , a.csv b.csv"
+read = ["a.csv", "b.csv"]
+
+[program.fold]
+value_options = ["-w"]
+operands = "read"
+[[program.fold.examples]]
+cmd = "fold -w 80 long.txt"
+read = ["long.txt"]
+
+[program.fmt]
+value_options = ["-w", "-p"]
+operands = "read"
+[[program.fmt.examples]]
+cmd = "fmt -w 72 notes.txt"
+read = ["notes.txt"]
+
+[program.base64]
+value_options = ["-w", "-b"]
+options = { "-o" = "write", "--output" = "write" }
+operands = "read"
+[[program.base64.examples]]
+cmd = "base64 -o key.b64 key.bin"
+read = ["key.bin"]
+write = ["key.b64"]
+
+[program.md5]
+aliases = ["md5sum", "sha1sum", "sha256sum"]
+value_options = ["-s"]
+operands = "read"
+[[program.md5.examples]]
+cmd = "sha256sum dist/app.tar.gz"
+read = ["dist/app.tar.gz"]
+
+[program.shasum]
+value_options = ["-a"]
+operands = "read"
+[[program.shasum.examples]]
+cmd = "shasum -a 256 app.zip"
+read = ["app.zip"]
+
+[program.xxd]
+value_options = ["-l", "-s", "-c", "-g", "-o", "-n"]
+positional = ["read", "write"]
+[[program.xxd.examples]]
+cmd = "xxd -l 32 blob.bin dump.hex"
+read = ["blob.bin"]
+write = ["dump.hex"]
+
+[program.iconv]
+value_options = ["-f", "-t", "--from-code", "--to-code"]
+options = { "-o" = "write", "--output" = "write" }
+operands = "read"
+[[program.iconv.examples]]
+cmd = "iconv -f latin1 -t utf-8 -o out.txt in.txt"
+read = ["in.txt"]
+write = ["out.txt"]
+
+[program.plutil]
+option_style = "words"
+value_options = ["-convert", "-e", "-insert", "-replace", "-remove"]
+pair_options = ["-extract"]
+options = { "-o" = "write" }
+operands = "read"
+[[program.plutil.examples]]
+cmd = "plutil -convert xml1 -o out.plist in.plist"
+read = ["in.plist"]
+write = ["out.plist"]
+[[program.plutil.examples]]
+cmd = "plutil -extract CFBundleVersion raw Info.plist"
+read = ["Info.plist"]
+
+# ------------------------------------------------------------------ programs whose first operand is a script
+
+[program.sed]
+aliases = ["gsed"]
+value_options = ["-e", "-l", "--expression", "--line-length"]
+attached_options = ["-i"]
+options = { "-f" = "read", "--file" = "read" }
+operands = "read"
+ignore_operands = '^$'   # the backup suffix of macOS sed -i ''
+skip_operands = 1
+skip_unless = ["-e", "-f", "--expression", "--file"]
+in_place = ["-i", "--in-place"]
+[[program.sed.examples]]
+cmd = "sed -i '' 's/a/b/' src/x.js"
+write = ["src/x.js"]
+[[program.sed.examples]]
+cmd = "sed -n '1,5p' notes.md"
+read = ["notes.md"]
+[[program.sed.examples]]
+cmd = "sed -f edits.sed -e 's/x/y/' in.txt"
+read = ["edits.sed", "in.txt"]
+
+[program.awk]
+aliases = ["gawk"]
+value_options = ["-v", "-F", "-i", "--assign", "--field-separator", "--include", "--load"]
+options = { "-f" = "read", "--file" = "read" }
+operands = "read"
+ignore_operands = '^[A-Za-z_]\w*='   # var=value operands
+skip_operands = 1
+skip_unless = ["-f", "--file"]
+in_place = ["-i=inplace", "--include=inplace"]
+[[program.awk.examples]]
+cmd = "awk -F, '{print $1}' data.csv"
+read = ["data.csv"]
+[[program.awk.examples]]
+cmd = "gawk -i inplace '{print}' n=1 data.txt"
+write = ["data.txt"]
+
+[program.jq]
+value_options = ["-L", "--indent"]
+pair_options = ["--arg", "--argjson", "--slurpfile", "--rawfile"]
+options = { "-f" = "read", "--from-file" = "read", "--slurpfile" = "read", "--rawfile" = "read" }
+operands = "read"
+stop_at = ["--args", "--jsonargs"]
+skip_operands = 1
+skip_unless = ["-f", "--from-file"]
+[[program.jq.examples]]
+cmd = "jq -r '.name' package.json"
+read = ["package.json"]
+[[program.jq.examples]]
+cmd = "jq --arg name v --slurpfile cfg conf.json '.x' in.json"
+read = ["conf.json", "in.json"]
+[[program.jq.examples]]
+cmd = "jq -n --args '$ARGS' a b"
+
+[program.yq]
+value_options = ["-o", "-I", "-p", "--output-format", "--input-format", "--indent"]
+options = { "--from-file" = "read" }
+operands = "read"
+drop_first_if = ["e", "eval", "ea", "eval-all"]
+skip_operands = 1
+skip_unless = ["--from-file"]
+in_place = ["-i", "--inplace"]
+[[program.yq.examples]]
+cmd = "yq -i '.a = 1' cfg.yaml"
+write = ["cfg.yaml"]
+[[program.yq.examples]]
+cmd = "yq eval .a cfg.yaml"
+read = ["cfg.yaml"]
+
+# ------------------------------------------------------------------ programs that search
+
+[program.grep]
+aliases = ["egrep", "fgrep"]
+value_options = ["-e", "-m", "-A", "-B", "-C", "-d", "-D", "--regexp", "--max-count", "--after-context", "--before-context", "--context", "--include", "--exclude", "--exclude-dir", "--include-dir", "--binary-files", "--devices", "--directories", "--label", "--exclude-from"]
+options = { "-f" = "read", "--file" = "read" }
+operands = "search"
+skip_operands = 1
+skip_unless = ["-e", "-f", "--regexp", "--file"]
+no_operands = "."
+no_operands_needs = ["-r", "-R", "--recursive", "--dereference-recursive"]
+[[program.grep.examples]]
+cmd = "grep -rn TODO src lib"
+search = ["lib", "src"]
+[[program.grep.examples]]
+cmd = "grep -r TODO"
+search = ["."]
+[[program.grep.examples]]
+cmd = "grep --file=patterns.txt -r ."
+read = ["patterns.txt"]
+search = ["."]
+[[program.grep.examples]]
+cmd = "git log | grep fix"
+
+[program.rg]
+value_options = ["-e", "-m", "-A", "-B", "-C", "-g", "-t", "-T", "-j", "-M", "-E", "-r", "-d", "--regexp", "--max-count", "--after-context", "--before-context", "--context", "--include", "--exclude", "--exclude-dir", "--include-dir", "--binary-files", "--devices", "--directories", "--label", "--exclude-from", "--glob", "--iglob", "--type", "--type-not", "--threads", "--max-columns", "--encoding", "--replace", "--max-depth", "--max-filesize", "--type-add", "--pre", "--ignore-file", "--sort", "--sortr"]
+options = { "-f" = "read", "--file" = "read" }
+operands = "search"
+skip_operands = 1
+skip_unless = ["-e", "-f", "--regexp", "--file", "--files"]
+no_operands = "."
+[[program.rg.examples]]
+cmd = "rg -t js foo"
+search = ["."]
+[[program.rg.examples]]
+cmd = "rg --files src"
+search = ["src"]
+
+[program.ag]
+value_options = ["-A", "-B", "-C", "-G", "-g", "-m", "--after", "--before", "--context", "--ignore", "--ignore-dir", "--file-search-regex", "--max-count", "--depth"]
+operands = "search"
+skip_operands = 1
+no_operands = "."
+[[program.ag.examples]]
+cmd = "ag -G '\\.rs$' unwrap"
+search = ["."]
+
+[program.ack]
+value_options = ["-A", "-B", "-C", "-m", "--after-context", "--before-context", "--context", "--type", "--max-count", "--ignore-dir", "--ignore-file"]
+operands = "search"
+skip_operands = 1
+no_operands = "."
+[[program.ack.examples]]
+cmd = "ack --type=perl sub lib"
+search = ["lib"]
+
+[program.find]
+handler = "find"
+option_style = "words"
+operands = "search"
+no_operands = "."
+# The tests that take an argument: it goes with them (-name '-exec' is a name).
+value_options = ["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-regextype", "-lname", "-ilname", "-type", "-xtype", "-size", "-perm", "-user", "-group", "-uid", "-gid", "-links", "-inum", "-samefile", "-newer", "-anewer", "-cnewer", "-newermt", "-newerct", "-newerat", "-newermm", "-mtime", "-atime", "-ctime", "-mmin", "-amin", "-cmin", "-used", "-maxdepth", "-mindepth", "-fstype", "-context", "-printf", "-files0-from"]
+pair_options = ["-fprintf"]
+[program.find.options]
+"-fprint" = "write"
+"-fprint0" = "write"
+"-fprintf" = { role = "write", value = 1 }   # -fprintf FILE FORMAT
+"-fls" = "write"
+[[program.find.examples]]
+cmd = "find . -name \"*.rs\" -fprint list.txt"
+search = ["."]
+write = ["list.txt"]
+[[program.find.examples]]
+cmd = "find -type f"
+search = ["."]
+[[program.find.examples]]
+cmd = "find -L src docs \\( -name a -o -name b \\) -exec cat {} \\;"
+search = ["docs", "src"]
+[[program.find.examples]]
+# Both of -fprintf's arguments go with it: '-exec' here is its format.
+cmd = "find . -fprintf first.txt '-exec' -fprint second.txt"
+search = ["."]
+write = ["first.txt", "second.txt"]
+[[program.find.examples]]
+# -exec here is the name looked for, not an action.
+cmd = "find . -name '-exec' -fprintf found.txt '%p\\n'"
+search = ["."]
+write = ["found.txt"]
+[[program.find.examples]]
+# The command of -exec is its own (cp's destination is written); its words are not find's options.
+cmd = "find . -name '*.log' -exec cp {} backup/ \\; -exec echo -fprint note.txt \\;"
+search = ["."]
+write = ["backup/"]
+
+[program.ls]
+value_options = ["-I", "-w", "-T", "--color", "--sort", "--time-style", "--format", "--hide", "--ignore", "--width"]
+operands = "search"
+no_operands = "."
+[[program.ls.examples]]
+cmd = "ls -la src docs"
+search = ["docs", "src"]
+[[program.ls.examples]]
+cmd = "ls"
+search = ["."]
+
+[program.tree]
+value_options = ["-L", "-I", "-P", "--filelimit", "--sort"]
+options = { "-o" = "write" }
+operands = "search"
+no_operands = "."
+[[program.tree.examples]]
+cmd = "tree -o tree.txt"
+search = ["."]
+write = ["tree.txt"]
+
+[program.du]
+value_options = ["-d", "-B", "-t", "-X", "--max-depth", "--exclude", "--block-size", "--threshold"]
+operands = "search"
+no_operands = "."
+[[program.du.examples]]
+cmd = "du -sh node_modules"
+search = ["node_modules"]
+
+[program.fd]
+value_options = ["-e", "-t", "-E", "-d", "-x", "-X", "-S", "-j", "-c", "--extension", "--type", "--exclude", "--max-depth", "--min-depth", "--exact-depth", "--exec", "--exec-batch", "--size", "--changed-within", "--changed-before", "--owner", "--color", "--threads", "--max-results", "--ignore-file", "--path-separator"]
+options = { "--base-directory" = "search", "--search-path" = "search" }
+operands = "search"
+skip_operands = 1   # fd PATTERN [PATH…]
+no_operands = "."
+[[program.fd.examples]]
+cmd = "fd -e rs pattern src"
+search = ["src"]
+[[program.fd.examples]]
+cmd = "fd --search-path lib test"
+search = ["lib"]
+
+[program.mdfind]
+option_style = "words"
+value_options = ["-name", "-s", "-attr"]
+options = { "-onlyin" = "search" }
+skip_operands = 1   # the query
+operands = "search"
+no_operands = "/"
+[[program.mdfind.examples]]
+cmd = "mdfind -onlyin ~/Documents report"
+search = ["~/Documents"]
+[[program.mdfind.examples]]
+cmd = "mdfind -name invoice"
+search = ["/"]
+
+[program.locate]
+value_options = ["-d", "-l", "--database", "--limit"]
+skip_operands = 1   # the pattern
+operands = "search"
+no_operands = "/"
+[[program.locate.examples]]
+cmd = "locate -l 5 settings.json"
+search = ["/"]
+
+# ------------------------------------------------------------------ programs that write
+
+[program.tee]
+operands = "write"
+[[program.tee.examples]]
+cmd = "tee -a out.log < in.log"
+read = ["in.log"]
+write = ["out.log"]
+
+[program.touch]
+value_options = ["-t", "-d", "--date"]
+options = { "-r" = "read", "--reference" = "read" }
+operands = "write"
+[[program.touch.examples]]
+cmd = "touch -r ref.txt new.txt"
+read = ["ref.txt"]
+write = ["new.txt"]
+
+[program.mkdir]
+value_options = ["-m", "--mode"]
+operands = "write"
+[[program.mkdir.examples]]
+cmd = "mkdir -p -m 755 build/out"
+write = ["build/out"]
+
+[program.rm]
+aliases = ["rmdir", "unlink", "shred"]
+operands = "write"
+[[program.rm.examples]]
+cmd = "rm -rf build dist"
+write = ["build", "dist"]
+
+[program.truncate]
+value_options = ["-s", "--size"]
+options = { "-r" = "read", "--reference" = "read" }
+operands = "write"
+[[program.truncate.examples]]
+cmd = "truncate -s 0 app.log"
+write = ["app.log"]
+
+[program.chmod]
+value_options = ["--reference"]
+operands = "write"
+skip_operands = 1   # the mode
+skip_unless = ["--reference"]
+[[program.chmod.examples]]
+cmd = "chmod +x run.sh"
+write = ["run.sh"]
+[[program.chmod.examples]]
+cmd = "chmod --reference=a.sh b.sh"
+write = ["b.sh"]
+
+[program.chown]
+aliases = ["chgrp"]
+value_options = ["--reference", "--from"]
+operands = "write"
+skip_operands = 1   # the owner
+skip_unless = ["--reference"]
+[[program.chown.examples]]
+cmd = "chown -R bob:staff www"
+write = ["www"]
+
+[program.mv]
+value_options = ["-S", "--suffix"]
+options = { "-t" = "write", "--target-directory" = "write" }
+operands = "write"
+[[program.mv.examples]]
+cmd = "mv -t dir x y"
+write = ["dir", "x", "y"]
+[[program.mv.examples]]
+cmd = "mv old.txt new.txt"
+write = ["new.txt", "old.txt"]
+
+# ------------------------------------------------------------------ programs that copy: the last operand is written
+
+[program.cp]
+aliases = ["ln"]
+value_options = ["-S", "--suffix"]
+options = { "-t" = "write", "--target-directory" = "write" }
+operands = "read"
+last_operand = "write"
+last_operand_unless = ["-t", "--target-directory"]
+[[program.cp.examples]]
+cmd = "cp -r a b dest/"
+read = ["a", "b"]
+write = ["dest/"]
+[[program.cp.examples]]
+cmd = "cp -t out a.txt"
+read = ["a.txt"]
+write = ["out"]
+
+[program.install]
+value_options = ["-S", "-m", "-o", "-g", "-C", "--suffix", "--mode", "--owner", "--group"]
+options = { "-t" = "write", "--target-directory" = "write" }
+operands = "read"
+last_operand = "write"
+last_operand_unless = ["-t", "--target-directory"]
+[[program.install.examples]]
+cmd = "install -m 755 app /usr/local/bin/app"
+read = ["app"]
+write = ["/usr/local/bin/app"]
+
+[program.rsync]
+value_options = ["-e", "-B", "-f", "-T", "--rsh", "--exclude", "--include", "--exclude-from", "--include-from", "--filter", "--files-from", "--rsync-path", "--timeout", "--chmod", "--chown", "--log-file", "--partial-dir", "--temp-dir", "--backup-dir", "--compare-dest", "--link-dest", "--copy-dest", "--password-file", "--port", "--bwlimit"]
+options = { "-t" = "write", "--target-directory" = "write" }
+operands = "read"
+last_operand = "write"
+[[program.rsync.examples]]
+cmd = "rsync -av --exclude .git src/ backup/"
+read = ["src/"]
+write = ["backup/"]
+
+[program.unzip]
+value_options = ["-x", "-P"]
+options = { "-d" = "write" }   # the folder it extracts to
+positional = ["read"]          # the archive; the operands after it name files inside it
+[[program.unzip.examples]]
+cmd = "unzip -o release.zip -d out"
+read = ["release.zip"]
+write = ["out"]
+[[program.unzip.examples]]
+cmd = "unzip -l release.zip README.md"
+read = ["release.zip"]
+
+# ------------------------------------------------------------------ programs that fetch URLs
+# A web operand is one URL: the first operand that starts with http:// or https://, else the first
+# that is not an HTTP method (http POST example.com).
+
+[program.curl]
+value_options = ["-H", "-X", "-A", "-b", "-e", "-m", "-r", "-w", "-x", "-E", "-C", "-u", "-U", "-Y", "-y", "-z", "-Q", "-P", "-t", "--data-raw", "--header", "--request", "--user-agent", "--cookie", "--referer", "--form-string", "--max-time", "--range", "--write-out", "--proxy", "--cert", "--continue-at", "--user", "--connect-timeout", "--retry", "--retry-delay", "--retry-max-time", "--cacert", "--capath", "--key", "--key-type", "--cert-type", "--resolve", "--connect-to", "--interface", "--output-dir", "--limit-rate", "--max-filesize", "--oauth2-bearer", "--proxy-user", "--unix-socket", "--aws-sigv4", "--variable"]
+operands = "web"
+[program.curl.options]
+"-o" = "write"
+"--output" = "write"
+"-c" = "write"
+"--cookie-jar" = "write"
+"-D" = "write"
+"--dump-header" = "write"
+"--stderr" = "write"
+"--trace" = "write"
+"--trace-ascii" = "write"
+"--libcurl" = "write"
+"-T" = "read"
+"--upload-file" = "read"
+"-K" = "read"
+"--config" = "read"
+"-d" = { role = "read", pattern = '^@(.+)' }   # -d @file
+"--data" = { role = "read", pattern = '^@(.+)' }
+"--data-binary" = { role = "read", pattern = '^@(.+)' }
+"--data-ascii" = { role = "read", pattern = '^@(.+)' }
+"--json" = { role = "read", pattern = '^@(.+)' }
+"--data-urlencode" = { role = "read", pattern = '^[^=]*@(.+)' }   # [name]@file
+"-F" = { role = "read", pattern = '=[@<]([^;]+)' }   # name=@file;type=…
+"--form" = { role = "read", pattern = '=[@<]([^;]+)' }
+"--url" = "web"
+[[program.curl.examples]]
+cmd = "curl -sS -o page.html https://example.com/x"
+web = ["https://example.com/x"]
+write = ["page.html"]
+[[program.curl.examples]]
+cmd = "curl -d @body.json -X POST https://api.example.com"
+read = ["body.json"]
+web = ["https://api.example.com"]
+[[program.curl.examples]]
+cmd = "curl -F 'file=@report.pdf;type=application/pdf' https://up.example.com"
+read = ["report.pdf"]
+web = ["https://up.example.com"]
+[[program.curl.examples]]
+cmd = "curl -O https://one.example/a.zip -O https://two.example/b.zip"
+web = ["https://one.example/a.zip", "https://two.example/b.zip"]
+
+[program.wget]
+value_options = ["-P", "-U", "-t", "-T", "-e", "-Q", "-w", "-l", "-A", "-R", "--directory-prefix", "--user-agent", "--tries", "--timeout", "--header", "--post-data", "--body-data", "--execute", "--quota", "--wait", "--level", "--accept", "--reject", "--user", "--password", "--method"]
+operands = "web"
+[program.wget.options]
+"-O" = "write"
+"--output-document" = "write"
+"-o" = "write"
+"--output-file" = "write"
+"-a" = "write"
+"--append-output" = "write"
+"--save-cookies" = "write"
+"-i" = "read"
+"--input-file" = "read"
+"--post-file" = "read"
+"--body-file" = "read"
+"--load-cookies" = "read"
+[[program.wget.examples]]
+cmd = "wget -O page.html -i urls.txt https://example.com"
+read = ["urls.txt"]
+web = ["https://example.com"]
+write = ["page.html"]
+
+[program.http]
+# http [METHOD] URL [ITEM …]: the items (name=value, Header:value) are not targets.
+aliases = ["https", "xh"]
+value_options = ["-a", "-A", "--auth", "--auth-type", "--session", "--session-read-only", "--verify", "--cert", "--cert-key", "--timeout"]
+options = { "-o" = "write", "--output" = "write" }
+drop_first_if = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+positional = ["web"]
+[[program.http.examples]]
+cmd = "http POST api.example.com/items name=x"
+web = ["api.example.com/items"]
+[[program.http.examples]]
+cmd = "xh -o out.json https://api.example.com"
+web = ["https://api.example.com"]
+write = ["out.json"]
+
+# ------------------------------------------------------------------ git
+
+[program.git]
+value_options = ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"]
+options_end_at_operand = true
+[[program.git.examples]]
+cmd = "git -C repo rm -r --cached old"
+write = ["old"]
+[[program.git.examples]]
+cmd = "git status"
+
+[program.git.subcommands.add]
+value_options = ["--chmod", "--pathspec-from-file"]
+operands = "read"
+[[program.git.subcommands.add.examples]]
+cmd = "git add -A src README.md"
+read = ["README.md", "src"]
+
+[program.git.subcommands.rm]
+operands = "write"
+[[program.git.subcommands.rm.examples]]
+cmd = "git rm -f old.txt"
+write = ["old.txt"]
+
+[program.git.subcommands.mv]
+operands = "write"
+[[program.git.subcommands.mv.examples]]
+cmd = "git mv a.txt b.txt"
+write = ["a.txt", "b.txt"]
+
+[program.git.subcommands.restore]
+value_options = ["-s", "--source"]
+operands = "write"
+[[program.git.subcommands.restore.examples]]
+cmd = "git restore -s HEAD~1 a.txt"
+write = ["a.txt"]
+
+[program.git.subcommands.checkout]
+value_options = ["-b", "-B", "--orphan"]
+after_dashdash = "write"
+[[program.git.subcommands.checkout.examples]]
+cmd = "git checkout -- a.txt"
+write = ["a.txt"]
+[[program.git.subcommands.checkout.examples]]
+cmd = "git checkout main"
+
+[program.git.subcommands.diff]
+after_dashdash = "read"
+[[program.git.subcommands.diff.examples]]
+cmd = "git diff HEAD~1 -- src/main.rs"
+read = ["src/main.rs"]
+
+[program.git.subcommands.log]
+value_options = ["-n", "--max-count", "--since", "--until", "--author", "--grep", "--format", "--pretty"]
+after_dashdash = "read"
+[[program.git.subcommands.log.examples]]
+cmd = "git log -n 5 --format=%h -- src/lib.rs"
+read = ["src/lib.rs"]
+
+[program.git.subcommands.blame]
+value_options = ["-L"]
+last_operand = "read"
+[[program.git.subcommands.blame.examples]]
+cmd = "git blame -L 10,20 HEAD src/main.rs"
+read = ["src/main.rs"]
+
+[program.git.subcommands.grep]
+value_options = ["-e", "-m", "-A", "-B", "-C", "--max-count", "--after-context", "--before-context", "--context"]
+options = { "-f" = "read" }
+operands = "search"
+skip_operands = 1
+skip_unless = ["-e", "-f"]
+after_dashdash = "search"
+no_operands = "."
+[[program.git.subcommands.grep.examples]]
+cmd = "git grep -n fixme -- src"
+search = ["src"]
+[[program.git.subcommands.grep.examples]]
+cmd = "git grep -f patterns.txt"
+read = ["patterns.txt"]
+search = ["."]
+
+[program.git.subcommands.ls-files]
+operands = "search"
+no_operands = "."
+[[program.git.subcommands.ls-files.examples]]
+cmd = "git ls-files src"
+search = ["src"]
+
+[program.git.subcommands.clone]
+value_options = ["-b", "--branch", "--depth", "-o", "--origin"]
+positional = ["web", "write"]
+[[program.git.subcommands.clone.examples]]
+cmd = "git clone --depth 1 https://github.com/example/repo.git work"
+web = ["https://github.com/example/repo.git"]
+write = ["work"]
+
+[program.git.subcommands.apply]
+operands = "read"
+[[program.git.subcommands.apply.examples]]
+cmd = "git apply fix.patch"
+read = ["fix.patch"]
+
+# ------------------------------------------------------------------ programs that run code
+
+[program.bash]
+aliases = ["sh", "zsh", "dash", "ksh", "mksh", "ash"]
+language = "shell"
+value_options = ["-o", "-O", "--rcfile", "--init-file"]
+code_options = ["-c"]
+script_operand = true
+options_end_at_operand = true
+[[program.bash.examples]]
+cmd = "bash -c 'cat a.txt > b.txt'"
+read = ["a.txt"]
+write = ["b.txt"]
+runs = ["bash (inline shell)"]
+[[program.bash.examples]]
+cmd = "sh -lc \"grep -r foo src\""
+search = ["src"]
+runs = ["sh (inline shell)"]
+[[program.bash.examples]]
+cmd = "bash deploy.sh --fast"
+read = ["deploy.sh"]
+runs = ["bash deploy.sh"]
+[[program.bash.examples]]
+cmd = "bash -s <<'EOF'\ncp a.txt b.txt\nEOF"
+read = ["a.txt"]
+write = ["b.txt"]
+runs = ["bash (inline shell)"]
+
+[program.eval]
+language = "shell"
+code_operands = "all"
+[[program.eval.examples]]
+cmd = "eval \"cat x.txt\""
+read = ["x.txt"]
+runs = ["eval (inline shell)"]
+[[program.eval.examples]]
+cmd = "eval rm -f old.log"
+write = ["old.log"]
+runs = ["eval (inline shell)"]
+
+[program.source]
+aliases = ["."]
+language = "shell"
+script_operand = true
+[[program.source.examples]]
+cmd = "source .venv/bin/activate && pytest"
+read = [".venv/bin/activate"]
+runs = ["source .venv/bin/activate"]
+[[program.source.examples]]
+cmd = ". ./env.sh"
+read = ["./env.sh"]
+runs = [". ./env.sh"]
+
+[program.pwsh]
+aliases = ["powershell"]
+option_style = "words"
+language = "powershell"
+value_options = ["-executionpolicy", "-ex", "-workingdirectory", "-wd", "-outputformat", "-of", "-inputformat", "-if", "-configurationname", "-settingsfile", "-encodedcommand", "-ec"]
+code_rest_options = ["-command", "-c"]
+script_options = ["-file", "-f"]
+script_operand = true
+options_end_at_operand = true
+[[program.pwsh.examples]]
+cmd = "pwsh -NoProfile -Command \"Get-Content a.txt | Set-Content b.txt\""
+read = ["a.txt"]
+write = ["b.txt"]
+runs = ["pwsh (inline powershell)"]
+[[program.pwsh.examples]]
+cmd = "powershell.exe -ExecutionPolicy Bypass -File build.ps1"
+read = ["build.ps1"]
+runs = ["powershell.exe build.ps1"]
+
+[program.python]
+aliases = ["python3", "python2", "pypy", "pypy3"]
+language = "python"
+value_options = ["-W", "-X", "-Q"]
+code_options = ["-c"]
+module_options = ["-m"]
+script_operand = true
+options_end_at_operand = true
+[[program.python.examples]]
+cmd = "python3 script.py in.csv out.csv"
+read = ["script.py"]
+runs = ["python3 script.py"]
+[[program.python.examples]]
+cmd = "python3 -m pytest tests/"
+runs = ["python3 module pytest"]
+[[program.python.examples]]
+cmd = "python3.12 -u tool.py -c x"
+read = ["tool.py"]
+runs = ["python3.12 tool.py"]
+
+[program.node]
+aliases = ["nodejs", "tsx", "ts-node"]
+language = "javascript"
+value_options = ["-r", "--require", "--import", "--loader", "--input-type"]
+code_options = ["-e", "-p", "--eval", "--print"]
+script_operand = true
+options_end_at_operand = true
+[[program.node.examples]]
+cmd = "node build.js --prod"
+read = ["build.js"]
+runs = ["node build.js"]
+[[program.node.examples]]
+cmd = "node -e \"console.log(1)\""
+runs = ["node (inline javascript)"]
+
+[program.deno]
+[[program.deno.examples]]
+cmd = "deno fmt"
+[program.deno.subcommands.run]
+language = "javascript"
+script_operand = true
+options_end_at_operand = true
+[[program.deno.subcommands.run.examples]]
+cmd = "deno run --allow-read main.ts"
+read = ["main.ts"]
+runs = ["deno main.ts"]
+[program.deno.subcommands.eval]
+language = "javascript"
+code_operands = "first"
+[[program.deno.subcommands.eval.examples]]
+cmd = "deno eval \"await Deno.readTextFile('a.txt')\""
+read = ["a.txt"]
+runs = ["deno (inline javascript)"]
+
+[program.ruby]
+language = "ruby"
+value_options = ["-I", "-r", "-C", "-E"]
+code_options = ["-e"]
+script_operand = true
+options_end_at_operand = true
+[[program.ruby.examples]]
+cmd = "ruby -Ilib bin/tool.rb"
+read = ["bin/tool.rb"]
+runs = ["ruby bin/tool.rb"]
+
+[program.perl]
+language = "perl"
+attached_options = ["-i", "-I", "-M", "-m", "-l", "-0", "-C", "-x"]
+code_options = ["-e", "-E"]
+in_place = ["-i"]
+operands = "read"
+script_operand = true
+options_end_at_operand = true
+[[program.perl.examples]]
+cmd = "perl -pi -e 's/foo/bar/g' a.txt b.txt"
+write = ["a.txt", "b.txt"]
+runs = ["perl (inline perl)"]
+[[program.perl.examples]]
+cmd = "perl -ne 'print if /x/' log.txt"
+read = ["log.txt"]
+runs = ["perl (inline perl)"]

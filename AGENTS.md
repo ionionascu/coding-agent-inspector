@@ -49,6 +49,12 @@ Prioritize the model, request data and prompt on requests, and content, tool cal
 - **Background task end.** A `<task-notification>` naming the call's `tool_use_id` ends a background task (a terminal command with `run_in_background`, a Monitor, a background subagent in the flow). Claude Code logs it as a `user_prompt` only when it starts a turn. One that arrives mid-turn reaches the agent only in its next request: read it from the request body (its summary's `task_notices`, from non-assistant text where it starts a line, never from tool results). The first notification with an end status wins; repeats in later requests change nothing. A task its agent stops (a successful `TaskStop`) gets no notification (seen in Claude Code 2.1.340): the stop ends it, as stopped, not failed. `TaskStop` names the task id, which only the launch's result tells: read it from the request body (its summary's `task_launches`, from a successful tool result's line that starts with the launch wording); the first call named for an id wins. When no body names the id, end the agent's only background task running at the stop; with several, end none.
 - **Logs and spans.** Fill missing tool fields from spans. When a logged `tool_decision` lacks a logged `tool_result`, take the result from the ended `claude_code.tool` span and its `claude_code.tool.execution` child. The logged decision and `tool_parameters` take precedence.
 
+## Terminal command targets
+
+- The server reads what a terminal command names (files read or written, places searched, URLs, code run) from its whole text, with the rules in `rules/shell.toml`, `rules/powershell.toml` and `rules/code.toml` (`src/rules.rs`, `src/effects.rs`, `src/shell.rs`). It sends the result with each event that carries the command (`command_effects` in `Event::lite_json`) and never stores it, so stored sessions are read again with the current rules. The page draws the Terminal icon's arrows from it and never reads command text itself.
+- Keep program knowledge in the rules files, where contributors can change it without Rust: a new kind of argument is a new key there, and only what no key can describe is a `handler` in Rust, for that part alone: the program's other keys still apply. Keep shell syntax in Rust. Reading a command must stay bounded: the server reads it while it takes in the batch, so every loop, expansion and nesting it follows has a limit, and work grows in proportion to what it builds. A command that reaches a limit is not read at all, never in part: it is listed in `runs` as unread.
+- Every rules entry, subcommands included, has at least one example, and `cargo test` checks all of them. Report a target only when the text names it. Read inline code only with patterns for literal names, and list the code a command runs (script, module, inline code) in `runs`.
+
 ## Codex
 
 - Map Codex's events (`codex.*`) onto the Claude Code vocabulary in `assets/codex.js`, so the rows, details and graph treat both agents alike. Keep the original name and attributes for the Overview and Raw JSON tabs. Leave Claude Code events untouched.
@@ -63,13 +69,14 @@ Prioritize the model, request data and prompt on requests, and content, tool cal
 
 ## Development and tests
 
-Rebuild after editing the embedded UI in `assets/index.html`, `assets/graph.js` (graph route `#/graph/<session id>`) or `assets/flow.js` (flow route `#/flow/<session id>`). For manual checks, run a separate instance on unused ports with a scratch directory, e.g. `--ui-port 17171 --otlp-port 14419 --data-dir <tmp>`. Leave existing instances and captures alone.
+Rebuild after editing the embedded UI in `assets/index.html`, `assets/graph.js` (graph route `#/graph/<session id>`) or `assets/flow.js` (flow route `#/flow/<session id>`), or the rules in `rules/*.toml`. For manual checks, run a separate instance on unused ports with a scratch directory, e.g. `--ui-port 17171 --otlp-port 14419 --data-dir <tmp>`. Leave existing instances and captures alone.
 
 Every change ships with tests. Cover each product requirement and invariant, including normal, edge and error paths for new behavior. Start bug fixes with a failing regression test. Verify each new test detects its intended breakage by reverting the fix or disabling the relevant check once. Preserve existing assertions unless the requirement changes.
 
 | Test location | What to exercise |
 | --- | --- |
-| End of each `src/*.rs` in `#[cfg(test)] mod tests` | Decoding, summaries, storage, paths and header checks. Use `src/test_util.rs` for scratch folders. |
+| End of each `src/*.rs` in `#[cfg(test)] mod tests` | Decoding, summaries, storage, paths and header checks, and shell syntax. Use `src/test_util.rs` for scratch folders. |
+| `examples` in `rules/*.toml` | What a command names, per program, cmdlet or language: one example at least for each entry, checked by `cargo test`. |
 | `tests/server.rs` | Reproduce reported backend scenarios with real OTLP POSTs. Use the binary and real WebSockets for HTTP, disk and process behavior, including retries, restarts and shutdown. |
 | `tests/js/*.test.mjs` | Cover new page logic with Node’s built-in runner and `tests/js/harness.mjs`. Keep row builders and graph functions callable from the harness and export needed functions from `Graph`. |
 | `tests/e2e/browser.test.mjs` | Verify UI changes in headless Chrome through the DevTools protocol. Automate checks for live updates, row order and toggles, routes, SVG rendering and DOM handlers. |

@@ -6,7 +6,7 @@ authors = ["Ion Ionascu"]
 description = "A local, live inspector for coding agent sessions. This alpha preview supports Claude Code and Codex."
 repository = "https://github.com/ionionascu/coding-agent-inspector"
 license = "MIT"
-include = ["src/*.rs", "assets/index.html", "assets/graph.js", "assets/flow.js", "assets/codex.js", "claude-with-inspector.sh", "claude-with-inspector.cmd", "codex-with-inspector.sh", "codex-with-inspector.cmd", "Cargo.lock", "README.md", "LICENSE"]
+include = ["src/*.rs", "rules/*.toml", "assets/index.html", "assets/graph.js", "assets/flow.js", "assets/codex.js", "claude-with-inspector.sh", "claude-with-inspector.cmd", "codex-with-inspector.sh", "codex-with-inspector.cmd", "Cargo.lock", "README.md", "LICENSE"]
 
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"] }
@@ -17,9 +17,11 @@ futures-util = "0.3.34"
 hex = "0.4.3"
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "logs", "trace", "metrics"] }
 prost = "0.14.6"
+regex = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["full"] }
+toml = "1"
 
 [dev-dependencies]
 tokio-tungstenite = "0.30.0"

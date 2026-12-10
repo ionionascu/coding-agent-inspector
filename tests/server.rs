@@ -1447,3 +1447,88 @@ async fn discarded_response_keys_are_saved_and_survive_a_restart() {
     drop(srv);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The page draws a terminal command's arrows from what the server read in the whole command
+/// (`command_effects`), also when the event reaches it cut off, for Claude Code and Codex alike.
+/// It is computed when events are sent, never stored, so a restart reads stored commands with
+/// the running inspector's rules.
+#[tokio::test]
+async fn terminal_commands_are_sent_with_what_they_name() {
+    let dir = scratch_dir();
+    // Longer than the preview the page gets: the target comes after the cut.
+    let long = format!("echo {} && sed -i 's/a/b/' late.txt", "x".repeat(800));
+    let params = json!({ "full_command": long }).to_string();
+    {
+        let srv = Server::start_in(dir.clone());
+        let origin = format!("http://127.0.0.1:{}", srv.ui);
+        let mut ws = ws_connect(srv.ui, Some(&origin)).await.unwrap();
+        ws_next(&mut ws).await;
+        let b = logs(vec![
+            log_record(
+                "sess-t",
+                "tool_result",
+                1,
+                &[
+                    ("tool_name", "Bash"),
+                    ("tool_use_id", "t1"),
+                    ("tool_parameters", &params),
+                ],
+            ),
+            log_record(
+                "sess-t",
+                "tool_result",
+                2,
+                &[
+                    ("tool_name", "Read"),
+                    ("tool_use_id", "t2"),
+                    ("tool_parameters", "{\"file_path\":\"a.txt\"}"),
+                ],
+            ),
+        ]);
+        assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+        let live = ws_next(&mut ws).await;
+        let bash = &live["events"][0];
+        assert_eq!(bash["truncated"], true);
+        assert_eq!(bash["command_effects"], json!({"write": ["late.txt"]}));
+        assert!(
+            live["events"][1].get("command_effects").is_none(),
+            "not a terminal command"
+        );
+
+        let b = codex_logs(vec![codex_record(
+            "codex.tool_result",
+            1_764_583_200_000_000_001,
+            &[
+                ("conversation.id", "conv-t"),
+                ("tool_name", "exec_command"),
+                ("call_id", "c1"),
+                (
+                    "arguments",
+                    "{\"cmd\":[\"bash\",\"-lc\",\"python3 - <<'EOF'\\nopen('out.json', 'w')\\nEOF\"]}",
+                ),
+                ("output", "ok"),
+            ],
+        )]);
+        assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+        let live = ws_next(&mut ws).await;
+        assert_eq!(
+            live["events"][0]["command_effects"],
+            json!({"write": ["out.json"], "runs": [{"program": "python3", "language": "python", "inline": true}]})
+        );
+        // Not on disk: read anew each time the event is sent.
+        let stored = file_lines(&srv.events_file("sess-t"));
+        assert!(stored.iter().all(|e| e.get("command_effects").is_none()));
+    }
+    let srv = Server::start_in(dir.clone());
+    let mut ws = ws_connect(srv.ui, None).await.unwrap();
+    let snap = ws_next(&mut ws).await;
+    let bash = snap["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["attrs"]["tool_use_id"] == "t1")
+        .expect("the Bash call after the restart");
+    assert_eq!(bash["command_effects"], json!({"write": ["late.txt"]}));
+    drop(srv);
+    let _ = std::fs::remove_dir_all(dir);
+}

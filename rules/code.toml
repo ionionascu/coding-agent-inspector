@@ -1,0 +1,182 @@
+# Files and URLs named in code that a terminal command runs inline: `python3 -c CODE`,
+# `node -e CODE`, a here-document fed to `python3 -`, `perl -e CODE` … The language of each
+# program is set in rules/shell.toml. Code in a script file (python3 tool.py) is not seen.
+#
+# These are patterns, not a reading of the program: they find the usual calls with a literal file
+# name (open('a.txt', 'w'), fs.writeFileSync('out.json', …)). A name built at run time, or a call
+# of another library, is missed. The target counts only when the literal is a whole argument:
+# what follows it must end the argument or the line (`,` `)` `]` `}` `;`) or be a word (Ruby's
+# `do`), not an operator that builds a longer name ('dir/' + name, '{}.txt'.format(n)). Inside the
+# parentheses of a call, a line break ends nothing: what follows it is checked. See
+# CONTRIBUTING.md, "Teach the inspector a command".
+#
+# A language entry, [LANGUAGE], lists regular expressions (Rust's regex syntax) by what the file
+# is to the code: read, write, search (a folder listed or a pattern globbed) and web (a URL). The
+# target is the first group of the expression that matched. Two shorthands:
+#   @FILE@  a string literal; its text is the target ('a.txt', "a.txt", `a.txt`, f'{d}/a.txt')
+#   @STR@   a string literal whose text is not a target
+# Write expressions in '''…''' so backslashes stay as written.
+#
+# Every language has examples (whole command lines, with the targets and the code they run),
+# checked by `cargo test`.
+
+[python]
+read = [
+  '''\bopen\(\s*@FILE@\s*\)''',
+  '''\bopen\(\s*@FILE@\s*,\s*(?:mode\s*=\s*)?['"][rbt]*['"]''',
+  '''\bopen\(\s*@FILE@\s*,\s*(?:encoding|newline|errors)\s*=''',
+  '''Path\(\s*@FILE@\s*\)\s*\.\s*(?:read_text|read_bytes|open\(\s*\))''',
+  '''\b(?:pd|pandas)\.read_(?:csv|json|excel|parquet|table|feather|pickle)\(\s*@FILE@''',
+  '''\bshutil\.(?:copy|copy2|copyfile|copytree)\(\s*@FILE@''',
+  '''\b(?:np|numpy)\.(?:load|loadtxt|genfromtxt)\(\s*@FILE@''',
+]
+write = [
+  '''\bopen\(\s*@FILE@\s*,\s*(?:mode\s*=\s*)?['"][rbt]*[wax+][rbtwax+]*['"]''',
+  '''Path\(\s*@FILE@\s*\)\s*\.\s*(?:write_text|write_bytes|touch|mkdir|unlink|rmdir|rename|replace)\b''',
+  '''\bos\.(?:remove|unlink|rmdir|removedirs|makedirs|mkdir|rename|replace)\(\s*@FILE@''',
+  '''\bos\.(?:rename|replace)\(\s*@STR@\s*,\s*@FILE@''',
+  '''\bshutil\.(?:copy|copy2|copyfile|copytree|move)\(\s*@STR@\s*,\s*@FILE@''',
+  '''\bshutil\.(?:rmtree|move)\(\s*@FILE@''',
+  '''\.to_(?:csv|json|excel|parquet|feather|pickle)\(\s*@FILE@''',
+  '''\b(?:np|numpy)\.(?:save|savetxt)\(\s*@FILE@''',
+  '''\burlretrieve\(\s*@STR@\s*,\s*@FILE@''',
+]
+search = [
+  '''\bos\.(?:listdir|scandir|walk)\(\s*@FILE@''',
+  '''\bglob\.i?glob\(\s*@FILE@''',
+  '''Path\(\s*@FILE@\s*\)\s*\.\s*(?:glob|rglob|iterdir)\(''',
+]
+web = [
+  '''\b(?:requests|httpx)\.(?:get|post|put|patch|delete|head)\(\s*['"](https?://[^'"\s]+)['"]''',
+  '''\b(?:urlopen|urlretrieve)\(\s*['"](https?://[^'"\s]+)['"]''',
+]
+[[python.examples]]
+cmd = '''python3 -c "open('out.txt','w').write(open('in.txt').read())"'''
+read = ["in.txt"]
+write = ["out.txt"]
+runs = ["python3 (inline python)"]
+[[python.examples]]
+cmd = '''python3 - <<'EOF'
+import json, os
+from pathlib import Path
+json.dump({}, open('cfg.json', 'w'))
+text = Path("notes.md").read_text()
+for f in os.listdir('data'):
+    pass
+EOF'''
+read = ["notes.md"]
+write = ["cfg.json"]
+search = ["data"]
+runs = ["python3 (inline python)"]
+[[python.examples]]
+cmd = '''python3 <<< "import requests; requests.get('https://api.example.com/x')"'''
+web = ["https://api.example.com/x"]
+runs = ["python3 (inline python)"]
+[[python.examples]]
+cmd = '''python -c "import shutil; shutil.copy('a.txt', 'b.txt'); shutil.rmtree('tmp')"'''
+read = ["a.txt"]
+write = ["b.txt", "tmp"]
+runs = ["python (inline python)"]
+[[python.examples]]
+cmd = '''python3 -c "print(1)"'''
+runs = ["python3 (inline python)"]
+[[python.examples]]
+# A name built at run time: its literal parts are not files.
+cmd = '''python3 -c "open('out_' + n + '.txt', 'w'); open('{}.csv'.format(n))"'''
+runs = ["python3 (inline python)"]
+
+[javascript]
+read = [
+  '''\b(?:readFileSync|readFile|readTextFile|readTextFileSync|createReadStream|readJson|readJsonSync)\(\s*@FILE@''',
+  '''\b(?:copyFileSync|copyFile|cpSync)\(\s*@FILE@''',
+  '''\brequire\(\s*['"](\.{1,2}/[^'"\n]+)['"]''',
+]
+write = [
+  '''\b(?:writeFileSync|writeFile|writeTextFile|writeTextFileSync|appendFileSync|appendFile|createWriteStream|mkdirSync|mkdir|rmSync|rm|unlinkSync|unlink|rmdirSync|rmdir|remove|removeSync|truncateSync|truncate|outputFile|outputFileSync|writeJson|writeJsonSync)\(\s*@FILE@''',
+  '''\b(?:copyFileSync|copyFile|cpSync|renameSync|rename|moveSync|move)\(\s*@STR@\s*,\s*@FILE@''',
+  '''\b(?:renameSync|rename|moveSync|move)\(\s*@FILE@''',
+]
+search = [
+  '''\b(?:readdirSync|readdir|opendirSync|opendir|readDir|globSync|glob)\(\s*@FILE@''',
+]
+web = [
+  '''\bfetch\(\s*['"`](https?://[^'"`\s]+)['"`]''',
+  '''\b(?:https?|axios)\.(?:get|post|put|patch|delete|request)\(\s*['"`](https?://[^'"`\s]+)['"`]''',
+]
+[[javascript.examples]]
+cmd = '''node -e "const fs = require('fs'); fs.writeFileSync('out.json', fs.readFileSync('in.json'))"'''
+read = ["in.json"]
+write = ["out.json"]
+runs = ["node (inline javascript)"]
+[[javascript.examples]]
+cmd = '''node -e "fetch('https://example.com/data').then(r => r.text())"'''
+web = ["https://example.com/data"]
+runs = ["node (inline javascript)"]
+[[javascript.examples]]
+# A name built at run time: its literal part is not a file.
+cmd = '''node -e "fs.readFileSync('dir/' + name); fetch('https://api.example.com/' + id)"'''
+runs = ["node (inline javascript)"]
+[[javascript.examples]]
+cmd = '''node -p "require('./package.json').version"'''
+read = ["./package.json"]
+runs = ["node (inline javascript)"]
+[[javascript.examples]]
+cmd = '''node - <<'EOF'
+const fs = require('node:fs');
+for (const f of fs.readdirSync('src')) fs.renameSync(`src/${f}`, `lib/${f}`);
+EOF'''
+search = ["src"]
+write = ["lib/${f}", "src/${f}"]
+runs = ["node (inline javascript)"]
+
+[ruby]
+read = [
+  '''\b(?:File|IO)\.(?:read|readlines|foreach|binread)(?:\(\s*|\s+)@FILE@''',
+  '''\bFile\.(?:open|new)(?:\(\s*|\s+)@FILE@\s*(?:\)|$|,\s*['"]rb?['"]|\s+do\b)''',
+  '''\b(?:YAML|JSON|CSV)\.(?:load_file|read|foreach)(?:\(\s*|\s+)@FILE@''',
+]
+write = [
+  '''\bFile\.(?:write|binwrite|delete|unlink)(?:\(\s*|\s+)@FILE@''',
+  '''\bFile\.(?:open|new)(?:\(\s*|\s+)@FILE@\s*,\s*['"](?:[wa]b?\+?|r\+b?|rb\+)['"]''',
+  '''\bFileUtils\.(?:rm|rm_r|rm_rf|rm_f|mkdir|mkdir_p|touch|mv|remove)(?:\(\s*|\s+)@FILE@''',
+  '''\bFileUtils\.(?:cp|cp_r|mv|copy)(?:\(\s*|\s+)@STR@\s*,\s*@FILE@''',
+]
+search = [
+  '''\bDir\.(?:glob|entries|children|each_child|foreach)(?:\(\s*|\s+)@FILE@''',
+  '''\bDir\[\s*@FILE@''',
+]
+web = [
+  '''\b(?:URI\.open|URI|Net::HTTP\.get)\(\s*['"](https?://[^'"\s]+)['"]''',
+]
+[[ruby.examples]]
+cmd = '''ruby -e "File.write('out.txt', File.read('in.txt').upcase)"'''
+read = ["in.txt"]
+write = ["out.txt"]
+runs = ["ruby (inline ruby)"]
+[[ruby.examples]]
+cmd = '''ruby -e "Dir.glob('**/*.rb').each { |f| puts f }"'''
+search = ["**/*.rb"]
+runs = ["ruby (inline ruby)"]
+
+[perl]
+read = [
+  '''\bopen\s*\(?\s*(?:my\s+)?[$\w]+\s*,\s*['"]<['"]\s*,\s*@FILE@''',
+  '''\bopen\s*\(?\s*(?:my\s+)?[$\w]+\s*,\s*['"]<\s*([^'">\n]+)['"]''',
+]
+write = [
+  '''\bopen\s*\(?\s*(?:my\s+)?[$\w]+\s*,\s*['"](?:>|>>|\+<|\+>)['"]\s*,\s*@FILE@''',
+  '''\bopen\s*\(?\s*(?:my\s+)?[$\w]+\s*,\s*['"](?:>>?|\+<|\+>)\s*([^'"<>\n]+)['"]''',
+  '''\b(?:unlink|mkdir|rmdir)\s*\(?\s*@FILE@''',
+]
+search = [
+  '''\bopendir\s*\(?\s*(?:my\s+)?[$\w]+\s*,\s*@FILE@''',
+  '''\bglob\s*\(?\s*@FILE@''',
+]
+web = [
+  '''\b(?:get|getstore|mirror)\(\s*['"](https?://[^'"\s]+)['"]''',
+]
+[[perl.examples]]
+cmd = '''perl -e 'open(my $in, "<", "in.txt"); open(OUT, ">out.txt");' '''
+read = ["in.txt"]
+write = ["out.txt"]
+runs = ["perl (inline perl)"]
