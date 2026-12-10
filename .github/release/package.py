@@ -14,6 +14,7 @@ import macos_archive
 # The newest glibc a -linux-gnu download may need: docs/install.md promises it runs from here on.
 GLIBC_FLOOR = (2, 34)
 PT_INTERP = 3
+IMAGE_SUFFIXES = {".png", ".gif", ".jpg", ".jpeg", ".svg", ".webp"}
 
 
 def elf_segment_types(binary):
@@ -72,15 +73,31 @@ def check_local_links(document):
     assert not missing, f"{document.name} links missing from the archive: {missing}"
 
 
-def ship_markdown(name, folder, repository, version):
-    """Copy a Markdown file into the archive, pointing links to files it doesn't ship at the tagged repository."""
+def ship_markdown(name, folder, repository, version, shipped):
+    """Copy a Markdown file into the archive, pointing links to files it doesn't ship at the tagged repository.
+
+    Images link to their raw bytes so they still render, folders to their tree view, other files to their page.
+    """
     text = Path(name).read_text(encoding="utf-8")
-    raw = f"{repository}/raw/refs/tags/v{version}/"
-    blob = f"{repository}/blob/v{version}/"
-    for prefix in ["](", 'src="', 'href="']:
-        text = text.replace(prefix + "docs/images/", prefix + raw + "docs/images/")
-        text = text.replace(prefix + "docs/", prefix + blob + "docs/")
-    text = text.replace("](AGENTS.md)", f"]({blob}AGENTS.md)")
+
+    def point(match):
+        prefix, target, end = match.groups()
+        if target.startswith("#") or re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I):
+            return match.group(0)
+        path = target.split("#", 1)[0]
+        if path in shipped:
+            return match.group(0)
+        assert Path(path).exists(), f"{name} links to {path}, which the repository doesn't have"
+        if Path(path).suffix.lower() in IMAGE_SUFFIXES:
+            view = "raw/refs/tags"
+        elif Path(path).is_dir():
+            view = "tree"
+        else:
+            view = "blob"
+        return f"{prefix}{repository}/{view}/v{version}/{target}{end}"
+
+    text = re.sub(r"(\]\()([^)\s]+)(\))", point, text)
+    text = re.sub(r'((?:src|href)=")([^"]+)(")', point, text)
     (folder / name).write_text(text, encoding="utf-8")
 
 
@@ -183,11 +200,13 @@ def main(target):
         root = Path(tmp).resolve()
         folder = root / "stage" / name
         folder.mkdir(parents=True)
-        for source in [built, *map(Path, launchers),
-                       Path("LICENSE"), Path("target/notices/THIRD-PARTY.txt")]:
+        files = [built, *map(Path, launchers), Path("LICENSE"), Path("target/notices/THIRD-PARTY.txt")]
+        documents = ["README.md", "CONTRIBUTING.md", "SECURITY.md"]
+        shipped = {source.name for source in files} | set(documents)
+        for source in files:
             shutil.copy2(source, folder)
-        for document in ["README.md", "CONTRIBUTING.md", "SECURITY.md"]:
-            ship_markdown(document, folder, repository, version)
+        for document in documents:
+            ship_markdown(document, folder, repository, version, shipped)
         base_name = dist / f"{name}-v{version}-{target}"
         if target.endswith("-apple-darwin"):
             archive = macos_archive.make_archive(folder, base_name)
