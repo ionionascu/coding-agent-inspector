@@ -443,6 +443,31 @@ test('a background command the agent stopped itself (TaskStop) no longer runs in
   assert.deepEqual(page.errors, []);
 });
 
+test('terminal commands draw arrows to what the server read in them, and the Terminal icon lists the code they ran', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now(), sid = 'sess-shell-targets';
+  // Longer than the preview the page gets: the file it writes comes after the cut.
+  const long = `echo ${'x'.repeat(800)} && sed -i 's/a/b/' late-target.txt`;
+  const tool = (tu, ts, cmd) => [
+    rec(sid, 'tool_decision', ts, { tool_use_id: tu, request_id: 'q1', tool_name: 'Bash', decision: 'accept', source: 'config', tool_parameters: JSON.stringify({ full_command: cmd }) }),
+    rec(sid, 'tool_result', ts + 100, { tool_use_id: tu, request_id: 'q1', tool_name: 'Bash', success: 'true', duration_ms: 100, tool_parameters: JSON.stringify({ full_command: cmd }) }),
+  ];
+  await post(rec(sid, 'user_prompt', now - 9000, { prompt: 'targets' }),
+    rec(sid, 'api_request', now - 8000, { request_id: 'q1', model: 'claude-opus-5-5', query_source: 'repl_main_thread', duration_ms: 500 }),
+    ...tool('s1', now - 7000, long));
+  await page.evaluate(`location.hash = '#/graph/${sid}'`);
+  const label = text => `[...document.querySelectorAll('#graphView .elbl .l1')].some(l => l.textContent.includes(${JSON.stringify(text)}))`;
+  await waitFor(`!document.getElementById('graphView').hidden && !!document.querySelector('#gNodes > g[data-key="tool:write"]') && ${label('write target')}`, 'the write target arrow');
+  // Live: a command that runs inline Python adds its targets and its run.
+  await post(...tool('s2', now - 5000, `python3 -c "open('report.csv', 'w').write(open('data.json').read())"`));
+  await waitFor(`!!document.querySelector('#gNodes > g[data-key="tool:read"]') && ${label('read target')}`, 'the read target arrow');
+  await clickIcon('tool:terminal');
+  const panel = `document.getElementById('gPanel')`;
+  await waitFor(`!${panel}.hidden && ${panel}.textContent.includes('Code run by commands')`, 'the code run section');
+  const text = await page.evaluate(`${panel}.textContent`);
+  for (const t of ['late-target.txt', 'report.csv', 'data.json', 'python3 (inline python)']) assert.ok(text.includes(t), t);
+  assert.deepEqual(page.errors, []);
+});
+
 test('after /exit or /clear the session is no longer active and nothing it started still runs', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const now = Date.now(), sid = 'sess-exit';
   // A background command whose end notification never came, and a tool call whose result never came.

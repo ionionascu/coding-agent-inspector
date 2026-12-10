@@ -223,13 +223,16 @@ impl Event {
     }
 
     /// A light version for the browser list: no raw body, long strings truncated. A Codex tool
-    /// result cut this way gets a summary of what the page needs from the whole event.
+    /// result cut this way gets a summary of what the page needs from the whole event. An event
+    /// of a terminal command gets what the whole command names (`command_effects`), read with
+    /// the running inspector's rules.
     pub fn lite_json(&self) -> Value {
         let has_payload = self.payload.is_some() || self.payload_ref.is_some();
         let summary = self
             .summary
             .clone()
             .or_else(|| crate::codex::tool_summary(self));
+        let effects = crate::effects::event_effects(self);
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         let mut truncated = false;
         if let Value::Object(o) = &mut v {
@@ -242,6 +245,9 @@ impl Event {
             o.insert("truncated".into(), Value::Bool(truncated));
             if let Some(s) = summary {
                 o.insert("summary".into(), s);
+            }
+            if let Some(fx) = effects {
+                o.insert("command_effects".into(), fx);
             }
         }
         v

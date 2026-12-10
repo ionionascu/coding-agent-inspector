@@ -136,391 +136,19 @@ const Graph = (() => {
   }
 
   // ------------------------------------------------------------ terminal commands
-  // Claude Code logs the text of a terminal command, not the files it touched, so the view reads
-  // the command: its redirections and the files it hands to well-known programs (cat, sed -i, tee,
-  // cp, grep, curl …) or PowerShell cmdlets (Get-Content, Set-Content …). What it finds is only a
-  // target named in the text: a branch that did not run or a command that failed still names it.
-  // Whatever a script or program opens by itself (python x.py, make, git) is not visible.
-  // Variables, globs and command substitutions are kept as written.
-
-  // The index of the `)` closing the `(` just before src[i], skipping quoted text (src.length if none).
-  function closeParen(src, i, esc) {
-    let depth = 1;
-    while (i < src.length) {
-      const c = src[i];
-      if (c === esc) i += 2;
-      else if (c === "'") { const j = src.indexOf("'", i + 1); i = j < 0 ? src.length : j + 1; }
-      else if (c === '"') { i++; while (i < src.length && src[i] !== '"') i += src[i] === esc ? 2 : 1; i++; }
-      else if (c === '(') { depth++; i++; }
-      else if (c === ')') { if (--depth === 0) return i; i++; }
-      else i++;
-    }
-    return src.length;
-  }
-
-  // The simple commands of a command line: [{ words, redirs: [{ op, target }] }]. Quotes and
-  // escapes are removed, comments and here-document bodies skipped; pipes, lists, subshells and
-  // blocks only separate commands. A command substitution, quoted or not, adds the commands inside
-  // it, and stays in its word as written. `ps` reads PowerShell instead of a POSIX shell: the
-  // backtick escapes, a backslash is a path separator, `{ }` are script blocks.
-  function shellCommands(src, ps = false) {
-    const cmds = [], heredocs = [], esc = ps ? '`' : '\\';
-    let cur = { words: [], redirs: [] }, word = null, redir = null;
-    const endWord = () => {
-      if (word == null) return;
-      if (!redir) cur.words.push(word);
-      else if (redir === '<<' || redir === '<<-') heredocs.push({ delim: word, tabs: redir === '<<-' });
-      else if (redir !== '<<<') cur.redirs.push({ op: redir, target: word });
-      word = null; redir = null;
-    };
-    const endCmd = () => { endWord(); redir = null; if (cur.words.length || cur.redirs.length) cmds.push(cur); cur = { words: [], redirs: [] }; };
-    const n = src.length;
-    // $( … ) at src[j] (also $(( … )), arithmetic, which holds no command): returns the index after it.
-    const subst = j => {
-      const end = closeParen(src, j + 2, esc);
-      if (src[j + 2] !== '(') cmds.push(...shellCommands(src.slice(j + 2, end), ps));
-      word = (word ?? '') + src.slice(j, end + 1);
-      return end + 1;
-    };
-    // `…` at src[j] (POSIX shells only).
-    const backtick = j => {
-      let k = j + 1;
-      while (k < n && src[k] !== '`') k += src[k] === '\\' ? 2 : 1;
-      cmds.push(...shellCommands(src.slice(j + 1, k).replace(/\\([$`\\])/g, '$1'), ps));
-      word = (word ?? '') + src.slice(j, k + 1);
-      return k + 1;
-    };
-    let i = 0;
-    while (i < n) {
-      const c = src[i];
-      if (c === esc) { if (src[i + 1] !== '\n' && src[i + 1] !== '\r') word = (word ?? '') + (src[i + 1] ?? ''); i += src[i + 1] === '\r' && src[i + 2] === '\n' ? 3 : 2; }
-      else if (c === "'") {
-        word ??= '';
-        let j = i + 1;
-        for (;;) {
-          let k = src.indexOf("'", j); if (k < 0) k = n;
-          word += src.slice(j, k); j = k + 1;
-          if (ps && src[j] === "'") { word += "'"; j++; } else break;   // '' is a quote in PowerShell
-        }
-        i = j;
-      } else if (c === '"') {
-        word ??= '';
-        let j = i + 1;
-        while (j < n && src[j] !== '"') {
-          if (src[j] === esc && j + 1 < n) {
-            const d = src[j + 1];
-            if (d === '\n') { /* line continuation */ } else if (ps || '$`"\\'.includes(d)) word += d; else word += src[j] + d;
-            j += 2;
-          } else if (src[j] === '$' && src[j + 1] === '(') j = subst(j);
-          else if (!ps && src[j] === '`') j = backtick(j);
-          else word += src[j++];
-        }
-        i = j + 1;
-      } else if (ps && c === '@' && (src[i + 1] === '"' || src[i + 1] === "'") && /^\r?\n/.test(src.slice(i + 2, i + 4))) {
-        // A here-string: a value, never a file.
-        const end = src.indexOf('\n' + src[i + 1] + '@', i + 2);
-        word = (word ?? '') + '@here-string'; i = end < 0 ? n : end + 3;
-      } else if (c === '\n') {
-        endCmd(); i++;
-        for (const h of heredocs.splice(0)) {
-          while (i < n) {
-            let j = src.indexOf('\n', i); if (j < 0) j = n;
-            const line = src.slice(i, j); i = j + 1;
-            if ((h.tabs ? line.replace(/^\t+/, '') : line).trim() === h.delim) break;
-          }
-        }
-      } else if (c === ' ' || c === '\t' || c === '\r') { endWord(); i++; }
-      else if (ps && c === '<' && src[i + 1] === '#') { const j = src.indexOf('#>', i + 2); i = j < 0 ? n : j + 2; }
-      else if (c === '#' && word == null) { while (i < n && src[i] !== '\n') i++; }
-      else if (c === '$' && src[i + 1] === '(') i = subst(i);
-      else if (!ps && c === '`') i = backtick(i);
-      else if (!ps && c === '&' && src[i + 1] === '>') { endWord(); i += 2; redir = '>'; if (src[i] === '>') i++; }
-      else if (';|&()'.includes(c) || ps && '{}'.includes(c)) { endCmd(); i++; }
-      else if (c === '>' || c === '<' && !ps) {
-        if (word != null && /^(\d+|\*)$/.test(word)) word = null; else endWord();   // the fd number of 2>file (*> in PowerShell)
-        let op = c; i++;
-        if (c === '<' && src[i] === '<') { op = '<<'; i++; if (src[i] === '<') { op = '<<<'; i++; } else if (src[i] === '-') { op = '<<-'; i++; } }
-        else if (c === '>' && (src[i] === '>' || src[i] === '|')) { if (src[i] === '>') op = '>>'; i++; }
-        else if (c === '<' && src[i] === '>') { op = '<>'; i++; }
-        if (src[i] === '&') { i++; while (i < n && /[\d-]/.test(src[i])) i++; continue; }   // 2>&1: no file
-        while (src[i] === ' ' || src[i] === '\t') i++;
-        redir = op;
-      } else { word = (word ?? '') + c; i++; }
-    }
-    endCmd();
-    return cmds;
-  }
-
-  // Splits a program's arguments into options and operands. `spec` names the options that take a
-  // value: `s` short letters, `l` long names, `two` long names with two values (jq --arg NAME V),
-  // `opt` short letters whose value can only be attached (sed -i.bak). opts: [[name, value…]].
-  function parseArgs(args, spec = {}) {
-    const so = spec.s || '', lo = new Set((spec.l || '').split(' ')), l2 = new Set((spec.two || '').split(' '));
-    const opts = [], ops = [];
-    let dd = false;
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i];
-      if (dd || a.length < 2 || a[0] !== '-') ops.push(a);
-      else if (a === '--') dd = true;
-      else if (a.startsWith('--')) {
-        const eq = a.indexOf('='), name = eq < 0 ? a.slice(2) : a.slice(2, eq);
-        if (eq >= 0) opts.push([name, a.slice(eq + 1)]);
-        else if (l2.has(name)) { opts.push([name, args[i + 1], args[i + 2]]); i += 2; }
-        else if (lo.has(name)) opts.push([name, args[++i]]);
-        else opts.push([name]);
-      } else {
-        for (let j = 1; j < a.length; j++) {   // -abc, -n5, -o file
-          const ch = a[j];
-          if (so.includes(ch)) { opts.push([ch, j + 1 < a.length ? a.slice(j + 1) : args[++i]]); break; }
-          if (spec.opt?.includes(ch)) { opts.push([ch, a.slice(j + 1)]); break; }
-          opts.push([ch]);
-        }
-      }
-    }
-    const has = (...names) => opts.some(o => names.includes(o[0]));
-    const vals = (...names) => opts.filter(o => names.includes(o[0])).map(o => o[1]).filter(v => v != null);
-    return { opts, ops, has, vals };
-  }
-
-  const SH_READ = new Set('cat tac head tail less more bat wc nl od xxd hexdump strings file stat diff cmp sort uniq cut column paste comm join fold fmt rev base64 md5 md5sum shasum sha1sum sha256sum iconv plutil source .'.split(' '));
-  const SH_SCRIPT = new Set('sed gsed awk gawk jq yq'.split(' '));   // first operand is a program, not a file
-  const SH_GREP = new Set('grep egrep fgrep rg ag ack'.split(' '));
-  const SH_LIST = new Set('find ls tree fd du mdfind locate'.split(' '));
-  const SH_WRITE = new Set('tee touch mkdir rm rmdir mv truncate chmod chown'.split(' '));
-  const SH_COPY = new Set('cp ln install rsync'.split(' '));   // the last operand is written, the others read
-  const SH_WEB = new Set('curl wget http https xh'.split(' '));
-  const SH_PREFIX = new Set('sudo env time nohup nice exec command builtin xargs timeout then do else elif if while until ! { }'.split(' '));
-  const SH_SKIP = new Set('for case select function'.split(' '));
-  // Options of a prefix command that take a value (xargs -I {} cat {}).
-  const PREFIX_OPTS = { sudo: 'ugCDhpRrT', env: 'uCS', xargs: 'IinPLdEsa', timeout: 'sk', nice: 'n', exec: 'a', time: 'fo' };
-  // The options that take a value, per program (see parseArgs).
-  const GREP_OPTS = 'regexp file max-count after-context before-context context include exclude exclude-dir include-dir binary-files devices directories label exclude-from';
-  const SH_OPTS = {
-    sed: { s: 'efl', l: 'expression file line-length', opt: 'i' },
-    awk: { s: 'fvFi', l: 'file assign field-separator include load' },
-    jq: { s: 'fL', l: 'from-file indent', two: 'arg argjson slurpfile rawfile' },
-    yq: { s: 'oIp', l: 'output-format input-format indent from-file' },
-    sort: { s: 'okStT', l: 'output key field-separator buffer-size temporary-directory files0-from parallel compress-program random-source batch-size sort' },
-    head: { s: 'nc', l: 'lines bytes' }, tail: { s: 'ncs', l: 'lines bytes sleep-interval pid' }, tac: { s: 's', l: 'separator' },
-    cut: { s: 'dfcb', l: 'delimiter fields characters bytes output-delimiter' },
-    bat: { s: 'lrHm', l: 'language line-range highlight-line style theme map-syntax tabs wrap terminal-width color decorations paging pager' },
-    wc: { l: 'files0-from' }, nl: { s: 'bdfhilnsvw' }, od: { s: 'AjNtw', l: 'address-radix skip-bytes read-bytes format width' },
-    xxd: { s: 'lscgon' }, hexdump: { s: 'efns' }, strings: { s: 'nt' }, stat: { s: 'fct', l: 'format printf' }, file: { s: 'mfF' },
-    diff: { s: 'UCxXILFD', l: 'unified context exclude exclude-from ignore-matching-lines label from-file to-file show-function-line ifdef' },
-    cmp: { s: 'in' }, uniq: { s: 'fsw', l: 'skip-fields skip-chars check-chars group' }, column: { s: 'sc' }, paste: { s: 'd' },
-    join: { s: 'tjoe12av' }, fold: { s: 'w' }, fmt: { s: 'wp' }, base64: { s: 'wbo' }, md5: { s: 's' }, shasum: { s: 'a' },
-    iconv: { s: 'fto', l: 'from-code to-code output' },
-    grep: { s: 'efmABCdD', l: GREP_OPTS },
-    rg: { s: 'efmABCgtTjMErd', l: GREP_OPTS + ' glob iglob type type-not threads max-columns encoding replace max-depth max-filesize type-add pre ignore-file sort sortr' },
-    ag: { s: 'ABCGgm', l: 'after before context ignore ignore-dir file-search-regex max-count depth' },
-    ack: { s: 'ABCm', l: 'after-context before-context context type max-count ignore-dir ignore-file' },
-    fd: { s: 'etEdxXSjc', l: 'extension type exclude max-depth min-depth exact-depth exec exec-batch size changed-within changed-before owner base-directory search-path color threads max-results ignore-file path-separator' },
-    ls: { s: 'IwT', l: 'color sort time-style format hide ignore width' }, tree: { s: 'LIPo', l: 'filelimit sort' },
-    du: { s: 'dBtX', l: 'max-depth exclude block-size threshold' },
-    touch: { s: 'trd', l: 'reference date' }, mkdir: { s: 'm', l: 'mode' }, truncate: { s: 'sr', l: 'size reference' },
-    chmod: { l: 'reference' }, chown: { l: 'reference from' },
-    mv: { s: 'tS', l: 'target-directory suffix' }, cp: { s: 'tS', l: 'target-directory suffix' }, ln: { s: 'tS', l: 'target-directory suffix' },
-    install: { s: 'tSmogC', l: 'target-directory suffix mode owner group' },
-    rsync: { s: 'eBfT', l: 'rsh exclude include exclude-from include-from filter files-from rsync-path timeout chmod chown log-file partial-dir temp-dir backup-dir compare-dest link-dest copy-dest password-file port bwlimit' },
-    curl: { s: 'odHXAbceFTKmrwxECuUYyzQPtD', l: 'output data data-binary data-raw data-urlencode data-ascii json header request user-agent cookie cookie-jar referer form form-string upload-file config max-time range write-out proxy cert continue-at user url connect-timeout retry retry-delay retry-max-time dump-header cacert capath key key-type cert-type resolve connect-to interface output-dir limit-rate max-filesize oauth2-bearer proxy-user stderr trace trace-ascii unix-socket aws-sigv4 variable libcurl' },
-    wget: { s: 'OoaiPUtTeQwlAR', l: 'output-document output-file append-output input-file directory-prefix user-agent tries timeout header post-data post-file body-file body-data load-cookies save-cookies execute quota wait level accept reject user password method' },
-    http: { s: 'aoA', l: 'auth output auth-type session session-read-only verify cert cert-key timeout' },
-  };
-  for (const [alias, of] of [['gsed', 'sed'], ['gawk', 'awk'], ['egrep', 'grep'], ['fgrep', 'grep'], ['https', 'http'], ['xh', 'http'],
-    ['md5sum', 'md5'], ['sha1sum', 'md5'], ['sha256sum', 'md5'], ['less', 'cat'], ['more', 'cat']]) SH_OPTS[alias] ||= SH_OPTS[of];
-  const isDev = f => /^\/dev\//.test(f);
-
-  // What one simple command does to files, added to fx. `name` is the program's base name.
-  function programEffects(name, args, fx) {
-    const add = (set, list) => { for (const f of list) if (f != null && f !== '' && f !== '-' && f !== '{}' && !isDev(f)) set.add(f); };   // {}: xargs -I {}
-    if (name === 'find') {   // find [PATH…] EXPRESSION
-      let end = args.findIndex(a => /^[-!(]/.test(a));
-      if (end < 0) end = args.length;
-      const paths = args.slice(0, end);
-      if (paths.length) add(fx.search, paths); else fx.search.add('.');
-      const out = args.findIndex(a => /^-f(print|print0|printf|ls)$/.test(a));   // find … -fprint FILE
-      if (out >= 0) add(fx.write, [args[out + 1]]);
-      return;
-    }
-    if (name === 'plutil') {   // plutil's options are whole words: -convert xml1 -o out.plist in.plist
-      const counts = { convert: 1, o: 1, e: 1, extract: 2, insert: 1, replace: 1, remove: 1, r: 0, s: 0, p: 0, lint: 0, help: 0 };
-      const ops = [];
-      for (let i = 0; i < args.length; i++) {
-        const m = /^-(\w+)$/.exec(args[i]);
-        if (!m) { ops.push(args[i]); continue; }
-        if (m[1] === 'o') add(fx.write, [args[i + 1]]);
-        i += counts[m[1]] ?? 0;
-      }
-      add(fx.read, ops);
-      return;
-    }
-    if (name === 'jq') {   // after --args / --jsonargs the operands are values, not files
-      const k = args.findIndex(a => a === '--args' || a === '--jsonargs');
-      if (k >= 0) args = args.slice(0, k);
-    }
-    const p = parseArgs(args, SH_OPTS[name]);
-    let { ops } = p;
-    const { has, vals } = p;
-    if (name === 'head' || name === 'tail') ops = ops.filter(a => !/^[+-]?\d+$/.test(a));
-    if (SH_SCRIPT.has(name)) {
-      if (name === 'yq' && /^(e|eval|ea|eval-all)$/.test(ops[0] || '')) ops = ops.slice(1);
-      let fromFile, inPlace = false;
-      if (name === 'sed' || name === 'gsed') {
-        fromFile = vals('f', 'file'); inPlace = has('i', 'in-place');
-        ops = ops.filter(a => a !== '');   // '' : the backup suffix of macOS sed -i ''
-        if (!has('e', 'expression') && !fromFile.length) ops = ops.slice(1);
-      } else if (name === 'awk' || name === 'gawk') {
-        fromFile = vals('f', 'file'); inPlace = vals('i', 'include').includes('inplace');
-        ops = (fromFile.length ? ops : ops.slice(1)).filter(a => !/^[A-Za-z_]\w*=/.test(a));   // var=value operands
-      } else if (name === 'jq') {
-        fromFile = vals('f', 'from-file');
-        add(fx.read, p.opts.filter(o => o[0] === 'slurpfile' || o[0] === 'rawfile').map(o => o[2]));
-        ops = fromFile.length ? ops : ops.slice(1);
-      } else {   // yq
-        fromFile = vals('from-file'); inPlace = has('i', 'inplace');
-        ops = fromFile.length ? ops : ops.slice(1);
-      }
-      add(fx.read, fromFile);
-      add(inPlace ? fx.write : fx.read, ops);
-    } else if (SH_GREP.has(name)) {
-      add(fx.read, vals('f', 'file').filter(() => name !== 'ag'));   // a file of patterns
-      const files = ops.slice(has('e', 'f', 'regexp', 'file', 'files') ? 0 : 1);
-      if (files.length) add(fx.search, files);
-      else if (!/grep$/.test(name) || has('r', 'R', 'recursive', 'dereference-recursive')) fx.search.add('.');
-    } else if (SH_LIST.has(name)) {
-      const paths = name === 'fd' ? [...ops.slice(1), ...vals('base-directory', 'search-path')] : ops;   // fd PATTERN [PATH…]
-      if (paths.length) add(fx.search, paths); else fx.search.add('.');
-      if (name === 'tree') add(fx.write, vals('o'));
-    } else if (SH_WRITE.has(name)) {
-      if (name === 'chmod' || name === 'chown') add(fx.write, has('reference') ? ops : ops.slice(1));
-      else add(fx.write, ops);
-      add(fx.write, vals('t', 'target-directory').filter(() => name === 'mv'));
-      add(fx.read, vals('r', 'reference').filter(() => name === 'touch' || name === 'truncate'));
-    } else if (SH_COPY.has(name)) {
-      const dir = vals('t', 'target-directory');
-      if (dir.length) { add(fx.read, ops); add(fx.write, dir); }
-      else if (ops.length) { add(fx.read, ops.slice(0, -1)); add(fx.write, [ops[ops.length - 1]]); }
-    } else if (SH_WEB.has(name)) {
-      const urls = [...vals('url'), ...ops];
-      const url = urls.find(a => /^https?:\/\//.test(a)) || urls.find(a => !/^[A-Z]+$/.test(a));   // httpie: [METHOD] URL
-      if (url != null) fx.web.add(url);
-      if (name === 'wget') {
-        add(fx.write, vals('O', 'output-document', 'o', 'output-file', 'a', 'append-output', 'save-cookies'));
-        add(fx.read, vals('i', 'input-file', 'post-file', 'body-file', 'load-cookies'));
-      } else if (name === 'curl') {
-        add(fx.write, vals('o', 'output', 'c', 'cookie-jar', 'D', 'dump-header', 'stderr', 'trace', 'trace-ascii', 'libcurl'));
-        add(fx.read, vals('T', 'upload-file', 'K', 'config'));
-        add(fx.read, vals('d', 'data', 'data-binary', 'data-ascii', 'json').map(v => /^@(.+)/.exec(v)?.[1]));   // -d @file
-        add(fx.read, vals('data-urlencode').map(v => /^[^=]*@(.+)/.exec(v)?.[1]));   // [name]@file
-        add(fx.read, vals('F', 'form').map(v => /=[@<]([^;]+)/.exec(v)?.[1]));
-      } else add(fx.write, vals('o', 'output'));
-    } else if (SH_READ.has(name)) {
-      if (name === 'uniq' || name === 'xxd') { add(fx.read, ops.slice(0, 1)); add(fx.write, ops.slice(1, 2)); }   // [INPUT [OUTPUT]]
-      else add(fx.read, ops);
-      add(fx.read, vals('files0-from', 'from-file', 'to-file'));
-      if (name === 'sort' || name === 'iconv' || name === 'base64') add(fx.write, vals('o', 'output'));
-    }
-  }
-
-  // PowerShell cmdlets and their usual aliases: their positional parameters in order, and what
-  // each path parameter does (read, write, search or web).
-  const PS_CMDLETS = new Map();
-  for (const [names, pos, roles] of [
-    ['get-content gc type cat import-csv ipcsv import-clixml get-filehash', ['path'], { path: 'read', literalpath: 'read' }],
-    ['set-content sc add-content ac', ['path', 'value'], { path: 'write', literalpath: 'write' }],
-    ['out-file', ['filepath', 'encoding'], { filepath: 'write', literalpath: 'write' }],
-    ['tee-object tee', ['filepath'], { filepath: 'write', literalpath: 'write' }],
-    ['export-csv epcsv export-clixml', ['path'], { path: 'write', literalpath: 'write' }],
-    ['new-item ni mkdir md', ['path'], { path: 'write', name: 'write' }],
-    ['remove-item rm del erase ri rd rmdir clear-content clc', ['path'], { path: 'write', literalpath: 'write' }],
-    ['copy-item cp copy cpi', ['path', 'destination'], { path: 'read', literalpath: 'read', destination: 'write' }],
-    ['move-item mv move mi', ['path', 'destination'], { path: 'write', literalpath: 'write', destination: 'write' }],
-    ['rename-item ren rni', ['path', 'newname'], { path: 'write', literalpath: 'write', newname: 'write' }],
-    ['select-string sls', ['pattern', 'path'], { path: 'search', literalpath: 'search' }],
-    ['get-childitem gci ls dir', ['path', 'filter'], { path: 'search', literalpath: 'search' }],
-    ['invoke-webrequest iwr invoke-restmethod irm curl wget', ['uri'], { uri: 'web', outfile: 'write', infile: 'read' }],
-    ['expand-archive compress-archive', ['path', 'destinationpath'], { path: 'read', literalpath: 'read', destinationpath: 'write' }],
-  ]) for (const nm of names.split(' ')) PS_CMDLETS.set(nm, { pos, roles });
-  // Named parameters that take a value; any other -Name is a switch (-Recurse, -Force, -Raw).
-  const PS_VALUE = new Set(('path literalpath destination filepath outfile infile value encoding filter include exclude pattern uri method headers body '
-    + 'itemtype name newname delimiter tail totalcount head first last depth inputobject width contenttype destinationpath compressionlevel '
-    + 'algorithm stream readcount credential useragent timeoutsec property culture context').split(' '));
-  const PS_ALIAS = { lp: 'literalpath', pspath: 'literalpath', fullname: 'path', dest: 'destination', url: 'uri' };
-  // Unix-named aliases also name native programs (pwsh on macOS and Linux runs the program);
-  // without PowerShell-style parameters (-Path, -Recurse) they are read as the program.
-  const PS_UNIX = new Set('cat ls cp mv rm rmdir mkdir tee curl wget sort'.split(' '));
-
-  function cmdletEffects(name, args, fx) {
-    const def = PS_CMDLETS.get(name);
-    const add = (role, v) => {
-      if (v == null || !role) return;
-      for (const f of String(v).split(',').map(s => s.trim())) {
-        if (f && f !== '-' && !/^\$null$/i.test(f) && !isDev(f)) fx[role].add(f);
-      }
-    };
-    // A list given as a, b or a ,b arrives as several words: join them back.
-    const words = [];
-    for (const a of args) {
-      if (words.length && (words[words.length - 1].endsWith(',') || a.startsWith(','))) words[words.length - 1] += a;
-      else words.push(a);
-    }
-    const named = new Map(), pos = [];
-    for (let i = 0; i < words.length; i++) {
-      const m = /^-([A-Za-z][\w-]*)(?::(.*))?$/.exec(words[i]);
-      if (!m) { pos.push(words[i]); continue; }
-      let p = m[1].toLowerCase();
-      p = PS_ALIAS[p] || p;
-      if (!PS_VALUE.has(p) && !def.roles[p] && p.length >= 3) {   // an abbreviation of a path parameter
-        const full = Object.keys(def.roles).filter(r => r.startsWith(p));
-        if (full.length === 1) p = full[0];
-      }
-      if (m[2] != null) named.set(p, m[2]);
-      else if (PS_VALUE.has(p) || def.roles[p]) named.set(p, words[++i]);
-    }
-    const free = def.pos.filter(p => !named.has(p));
-    pos.forEach((v, k) => { if (free[k] && !named.has(free[k])) named.set(free[k], v); });
-    if (name.startsWith('new-item') || name === 'ni' || name === 'mkdir' || name === 'md') {
-      const dir = named.get('path'), nm = named.get('name');
-      add('write', nm != null ? (dir ? String(dir).replace(/[\\/]$/, '') + '/' : '') + nm : dir);
-      return;
-    }
-    for (const [p, v] of named) add(def.roles[p], v);
-    if (def.roles.path === 'search' && name !== 'select-string' && name !== 'sls' && !named.has('path') && !named.has('literalpath')) fx.search.add('.');
-  }
-
-  // What one command line does to files: { read, write, search, web }, each a Set of the file names
-  // it names ('.' when it searches the current folder without naming one).
-  function shellEffects(cmdline, ps = false) {
-    const fx = { read: new Set(), write: new Set(), search: new Set(), web: new Set() };
-    for (const { words, redirs } of shellCommands(String(cmdline || ''), ps)) {
-      for (const r of redirs) {
-        if (!r.target || isDev(r.target) || ps && /^\$null$/i.test(r.target)) continue;
-        (r.op === '<' ? fx.read : fx.write).add(r.target);
-      }
-      let k = 0;
-      while (k < words.length) {
-        const w = words[k];
-        if (/^[A-Za-z_]\w*=/.test(w) && !ps) { k++; continue; }
-        if (!SH_PREFIX.has(w) || ps) break;
-        k++;
-        const so = PREFIX_OPTS[w] || '';
-        while (k < words.length && /^-./.test(words[k])) { const o = words[k++]; if (o.length === 2 && so.includes(o[1])) k++; }
-        if (w === 'timeout' && k < words.length) k++;   // the duration
-      }
-      if (k >= words.length) continue;
-      const args = words.slice(k + 1);
-      if (ps) {
-        let nm = words[k].split('\\').pop().toLowerCase();
-        if (nm.endsWith('.exe')) nm = nm.slice(0, -4);
-        if (PS_CMDLETS.has(nm) && (!PS_UNIX.has(nm) || args.some(a => /^-[A-Z][a-z]/.test(a)))) { cmdletEffects(nm, args, fx); continue; }
-        programEffects(nm.split('/').pop(), args, fx);
-        continue;
-      }
-      const name = words[k].split('/').pop();
-      if (!SH_SKIP.has(name)) programEffects(name, args, fx);
-    }
-    return fx;
-  }
+  // Claude Code and Codex log the text of a terminal command, not the files it touched. The server
+  // reads the text with the rules in rules/*.toml (see src/effects.rs) and sends what it names
+  // with each event of the command (`command_effects`): the files it reads or writes, the places
+  // it searches, the URLs it fetches and the code it runs. It reads the whole command, also when
+  // the event reaches the page cut off. These are targets named in the text: a branch that did not
+  // run or a command that failed still names them.
+  // What a call's command names: { read, write, search, web: [names], runs: [{ program, … }] }, or null.
+  const commandEffects = c => c.result?.command_effects ?? c.decision?.command_effects ?? null;
+  // Code a command runs, in words: "python3 tool.py", "node (inline javascript)".
+  // A command too long or complex for the server to read (`unread`) is listed as code it runs.
+  const runText = r => r.unread ? `${r.program} command (not read: too long or complex)`
+    : r.script != null ? `${r.program} ${r.script}` : r.module != null ? `${r.program} (module ${r.module})`
+    : r.inline ? `${r.program} (inline ${r.language || 'code'})` : r.program;
 
   // ------------------------------------------------------------ trace spans
   const API_DONE = new Set(['api_request', 'api_error', 'api_refusal', 'api_retries_exhausted']);
@@ -580,7 +208,7 @@ const Graph = (() => {
     }
     const out = logs.slice();
     // `truncated` and `has_payload` stay, so the full span can still be fetched (fetchFull).
-    const add = (sp, name, ts, attrs) => out.push({ id: sp.id, kind: 'log', name, ts_ms: ts, attrs, fromSpan: true, truncated: sp.truncated, has_payload: sp.has_payload });
+    const add = (sp, name, ts, attrs) => out.push({ id: sp.id, kind: 'log', name, ts_ms: ts, attrs, fromSpan: true, truncated: sp.truncated, has_payload: sp.has_payload, command_effects: sp.command_effects });
     for (const sp of spans) {
       const a = sp.attrs || {}, end = sp.end_ts_ms ?? sp.ts_ms;
       if (sp.name === 'claude_code.llm_request') {
@@ -1440,22 +1068,26 @@ const Graph = (() => {
       else addToolCall(c);
     }
 
-    // ---- what terminal commands name as their targets, read from their text: an arrow from the
-    // Terminal icon to Read files, Write / edit files, Search files or Web, one count per command.
-    // A command without a result yet is drawn apart (dashed): it has not done anything so far.
+    // ---- what terminal commands name as their targets, read from their text by the server
+    // (command_effects): an arrow from the Terminal icon to Read files, Write / edit files, Search
+    // files or Web, one count per command. A command without a result yet is drawn apart (dashed):
+    // it has not done anything so far. The code a command runs (a script, inline code) is listed
+    // on the Terminal icon.
     const SHELL_TO = [['read', 'Read'], ['write', 'Write'], ['search', 'Grep'], ['web', 'WebFetch']];
     for (const c of calls.values()) {
       if (c.rejected || !GROUP_OF.has(c.name) || GROUP_OF.get(c.name).key !== 'tool:terminal') continue;
-      const cmd = terminalCommand(c);
-      if (!cmd) continue;
-      const fx = shellEffects(cmd, c.name === 'PowerShell');
+      const fx = commandEffects(c);
+      if (!fx) continue;
+      const cmd = String(cmdOf(c.a) ?? '');
       const from = GROUP_OF.get(c.name).key;
+      const runs = (fx.runs || []).map(runText);
+      if (runs.length) { const t = node(from, () => ({})); (t.runs ||= []).push({ c, cmd, runs }); }
       for (const [kind, tool] of SHELL_TO) {
-        if (!fx[kind].size) continue;
+        if (!fx[kind]?.length) continue;
         const grp = GROUP_OF.get(tool);
         const n = node(grp.key, () => ({ kind: 'tool', label: grp.label, icon: grp.icon, names: new Map() }));
         n.first = Math.min(n.first, c.ts);
-        const item = { c, cmd: String(cmd), files: [...fx[kind]], kind };
+        const item = { c, cmd, files: [...fx[kind]], kind, runs };
         (n.shell ||= []).push(item);
         const t = node(from, () => ({}));
         (t.shellOut ||= []).push(item);
@@ -1583,10 +1215,11 @@ const Graph = (() => {
           const k = SHELL_KIND[e.kind];
           const done = e.calls.filter(x => !x.c.running), running = e.calls.filter(x => x.c.running);
           const files = [...new Set(done.flatMap(x => x.files))].filter(Boolean);
-          const lines = list => list.slice(-12).reverse().map(x => `${fmtTime(x.c.ts)}${shellStatus(x.c)} ${x.files.join(', ') || '?'}\n    $ ${short(x.cmd, 90)}`).join('\n')
+          const lines = list => list.slice(-12).reverse().map(x => `${fmtTime(x.c.ts)}${shellStatus(x.c)} ${x.files.join(', ') || '?'}\n    $ ${short(x.cmd, 90)}`
+            + (x.runs.length ? `\n    runs ${short(x.runs.join(', '), 90)}` : '')).join('\n')
             + (list.length > 12 ? `\n… ${list.length - 12} more (click the icon)` : '');
-          const note = 'inferred from the command text: a command may not have reached its target (a branch not taken, an earlier failure),'
-            + ' and programs or scripts that open files themselves are not seen';
+          const note = 'inferred from the command text: a command may not have reached its target (a branch not taken, an earlier failure);'
+            + ' the files a script opens are not seen, and inline code is read only for the usual file calls';
           e.solid = done.length > 0;
           e.l1 = `${k.label} · ${plural(done.length, 'cmd')}`;
           e.l2 = files.length ? short(files.slice(0, 2).map(f => f.split('/').pop() || f).join(', '), 28) + (files.length > 2 ? ` +${files.length - 2}` : '') : '';
@@ -2493,8 +2126,20 @@ const Graph = (() => {
     const rows = list.slice(-max).reverse().map(x => el('div', { class: 'gcall' },
       el('div', null, el('span', { class: 'time', text: fmtTime(x.c.ts) }), shellStatus(x.c), ' ', el('span', { class: 'mono', text: x.files.join(', ') || '?' }),
         x.c.who !== MAIN ? el('span', { class: 'muted', text: ' · ' + nodeName(x.c.who) }) : null),
-      el('div', { class: 'muted mono', text: '$ ' + oneLine(x.cmd, 200) })));
+      el('div', { class: 'muted mono', text: '$ ' + oneLine(x.cmd, 200) }),
+      x.runs.length ? el('div', { class: 'muted', text: 'runs ' + oneLine(x.runs.join(', '), 200) }) : null));
     return [el('h4', { text: (list.length > max ? `Latest ${max} of ${list.length}` : `${list.length}`) + ' via terminal commands (read from the command text)' }), ...rows];
+  }
+
+  // The code terminal commands ran (scripts, modules, inline code), newest first.
+  function runList(list, max = 40) {
+    const rows = list.slice(-max).reverse().map(x => el('div', { class: 'gcall' },
+      el('div', null, el('span', { class: 'time', text: fmtTime(x.c.ts) }), shellStatus(x.c), ' ', el('span', { class: 'mono', text: x.runs.join(', ') }),
+        x.c.who !== MAIN ? el('span', { class: 'muted', text: ' · ' + nodeName(x.c.who) }) : null),
+      el('div', { class: 'muted mono', text: '$ ' + oneLine(x.cmd, 200) })));
+    return [el('h4', { text: `Code run by commands (${list.length > max ? `latest ${max} of ${list.length}` : list.length})` }),
+      el('div', { class: 'muted', text: 'Scripts and inline code that commands ran. The files a script opens are not seen. Inline shell code (bash -c …) is read as commands; other inline code is searched for the usual file calls (open(…), fs.writeFileSync(…) and the like). What they name shows above. A command too long or complex to read is listed here and names nothing.' }),
+      ...rows];
   }
 
   // What the open panel shows depends on: the icon, its session's events, the full events read so
@@ -2548,16 +2193,16 @@ const Graph = (() => {
         // Per file: what the terminal commands did to it.
         const files = new Map();
         for (const x of n.shellOut) for (const f of x.files) {
-          if (!f) continue;
           const r = files.get(f) || { read: 0, write: 0, search: 0, web: 0 };
           r[x.kind]++; files.set(f, r);
         }
         const cols = Object.entries(SHELL_KIND).map(([k, v]) => [k, v.label]).filter(([k]) => n.shellOut.some(x => x.kind === k));
         body.push(el('h4', { text: `Files and URLs named in commands (${files.size})` }),
-          el('div', { class: 'muted', text: 'Targets named in the command text (redirections and the files given to cat, sed, tee, cp, grep, curl, Get-Content and the like), counted per command. A command may not have reached its target: a branch not taken, a failure.' }),
+          el('div', { class: 'muted', text: 'Targets named in the command text (redirections, the files given to cat, sed, tee, cp, grep, curl, Get-Content and the like, and the files named in inline code), counted per command. The programs the inspector knows are listed in its rules/*.toml files. A command may not have reached its target: a branch not taken, a failure.' }),
           table(['file', ...cols.map(([, h]) => h)], [...files].slice(0, 200).map(([f, r]) =>
             [el('span', { class: 'path', text: f }), ...cols.map(([k]) => r[k] ? String(r[k]) : '')])));
       }
+      if (n.runs?.length) body.push(...runList(n.runs));
       if (n.shell?.length) body.push(...shellList(n.shell));
       if (n.list.length || !n.shell?.length) body.push(...callList(n.list));
     } else if (n.kind === 'user') {
@@ -2641,11 +2286,11 @@ const Graph = (() => {
     renderPanel();
   }
 
-  // graphEvents, canonAgent, shellEffects, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
+  // select, graphEvents, canonAgent, commandEffects, runText, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
   // supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls,
   // discardedBodies, finishedTools, sentAt and exitedAt are shared with the list view.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
   // toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices and agentMessage are shared with the
   // flow view (flow.js).
-  return { ARR, render, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, shellEffects, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, select, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, commandEffects, runText, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

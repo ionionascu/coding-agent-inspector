@@ -138,7 +138,8 @@ test('subagent status: done after subagent_completed, running again when resumed
 test('a logged decision without a logged result is settled by its ended span; the logged parameters win', () => {
   const g = graph([
     log('tool_decision', { tool_use_id: 'tu1', tool_name: 'Bash', decision: 'accept', tool_parameters: '{"full_command":"cat a.txt > b.txt","description":"logged"}' }, { ts: T(1) }),
-    span('claude_code.tool', { tool_use_id: 'tu1', tool_name: 'Bash', full_command: 'cat a.txt > b.txt' }, { ts: T(1), end: T(2), spanId: 'p' }),
+    span('claude_code.tool', { tool_use_id: 'tu1', tool_name: 'Bash', full_command: 'cat a.txt > b.txt' },
+      { ts: T(1), end: T(2), spanId: 'p', effects: { read: ['a.txt'], write: ['b.txt'] } }),
     span('claude_code.tool.execution', { tool_use_id: 'tu1', success: false, error: 'exit 1', duration_ms: 5 }, { ts: T(1), end: T(2), parent: 'p' }),
   ]);
   const up = g.edges.get('main>tool:terminal'), down = g.edges.get('tool:terminal>main');
@@ -150,7 +151,7 @@ test('a logged decision without a logged result is settled by its ended span; th
   assert.equal(c.ok, false);
   assert.equal(c.a.error, 'exit 1');
   assert.match(c.a.tool_parameters, /"description":"logged"/);
-  // What the command names: Terminal -> Read files and Write / edit files.
+  // What the command names, as the server read it in the span: Terminal -> Read files and Write / edit files.
   same(g.edges.get('tool:terminal>tool:read').calls[0].files, ['a.txt']);
   same(g.edges.get('tool:terminal>tool:write').calls[0].files, ['b.txt']);
 });
@@ -1212,59 +1213,6 @@ test('modelShort', () => {
 
 // ------------------------------------------------------------------ terminal commands
 
-const fx = (cmd, ps = false) => {
-  const r = Graph.shellEffects(cmd, ps);
-  return Object.fromEntries(Object.entries(r).map(([k, v]) => [k, [...v].sort()]).filter(([, v]) => v.length));
-};
-
-test('shellEffects reads redirections and well-known programs', () => {
-  same(fx('cat a.txt b.txt > out.txt 2>&1'), { read: ['a.txt', 'b.txt'], write: ['out.txt'] });
-  same(fx('sort < in.txt >> log.txt 2>/dev/null'), { read: ['in.txt'], write: ['log.txt'] });
-  same(fx("sed -i '' 's/a/b/' src/x.js"), { write: ['src/x.js'] });
-  same(fx("sed -n '1,5p' notes.md"), { read: ['notes.md'] });
-  same(fx('grep -rn TODO src lib'), { search: ['lib', 'src'] });
-  same(fx('grep -r TODO'), { search: ['.'] });
-  same(fx('rg -t js foo'), { search: ['.'] });
-  same(fx('find . -name "*.rs" -fprint list.txt'), { search: ['.'], write: ['list.txt'] });
-  same(fx('cp -r a b dest/'), { read: ['a', 'b'], write: ['dest/'] });
-  same(fx('mv -t dir x y'), { write: ['dir', 'x', 'y'] });
-  same(fx('curl -sS -o page.html https://example.com/x'), { web: ['https://example.com/x'], write: ['page.html'] });
-  same(fx('curl -d @body.json -X POST https://api.example.com'), { read: ['body.json'], web: ['https://api.example.com'] });
-  same(fx('head -n 20 big.log | tail -5'), { read: ['big.log'] });
-  same(fx("jq -r '.name' package.json"), { read: ['package.json'] });
-  same(fx("awk -F, '{print $1}' data.csv"), { read: ['data.csv'] });
-  same(fx('chmod +x run.sh'), { write: ['run.sh'] });
-  same(fx('touch -r ref.txt new.txt'), { read: ['ref.txt'], write: ['new.txt'] });
-  same(fx('tee -a out.log < in.log'), { read: ['in.log'], write: ['out.log'] });
-});
-
-test('shellEffects follows prefixes, lists, substitutions, quotes and heredocs', () => {
-  same(fx('cd repo && sudo -u bob cat secret.txt; echo done'), { read: ['secret.txt'] });
-  same(fx('FOO=1 timeout 5 cat a.txt'), { read: ['a.txt'] });
-  same(fx('echo "$(cat inner.txt)" > "my file.txt"'), { read: ['inner.txt'], write: ['my file.txt'] });
-  same(fx('echo `cat old.txt`'), { read: ['old.txt'] });
-  same(fx("cat > script.sh <<'EOF'\ncat not-a-file.txt\nEOF\nchmod +x script.sh"), { write: ['script.sh'] });
-  same(fx('ls | xargs -I {} cat {}'), { search: ['.'] });
-  same(fx('# just a comment'), {});
-  same(fx('for f in *.txt; do wc -l "$f"; done'), { read: ['$f'] });
-  same(fx('echo a \\\n  > out.txt'), { write: ['out.txt'] });
-  same(fx(null), {});
-});
-
-test('shellEffects reads PowerShell cmdlets', () => {
-  same(fx('Get-Content -Path a.txt | Set-Content b.txt', true), { read: ['a.txt'], write: ['b.txt'] });
-  same(fx('Copy-Item src.txt -Destination C:\\out\\dst.txt', true), { read: ['src.txt'], write: ['C:\\out\\dst.txt'] });
-  same(fx('Get-ChildItem -Recurse', true), { search: ['.'] });
-  same(fx('Select-String -Pattern foo -Path *.log', true), { search: ['*.log'] });
-  same(fx('Invoke-WebRequest https://x.example -OutFile page.html', true), { web: ['https://x.example'], write: ['page.html'] });
-  same(fx('New-Item -Path dir -Name f.txt -ItemType File', true), { write: ['dir/f.txt'] });
-  same(fx('Remove-Item a.txt, b.txt', true), { write: ['a.txt', 'b.txt'] });
-  same(fx('Out-File -FilePath $null', true), {});
-  same(fx('"x" > out.txt 2> $null', true), { write: ['out.txt'] });
-  // A Unix-named alias without PowerShell parameters is the native program.
-  same(fx('cat notes.md', true), { read: ['notes.md'] });
-});
-
 // ------------------------------------------------------------------ values cut off by the websocket preview
 
 test('a cut-off tool_input still yields the fields that arrived whole', () => {
@@ -1276,28 +1224,194 @@ test('a cut-off tool_input still yields the fields that arrived whole', () => {
   assert.equal(g.nodes.get('agent:call:ag1').prompt, 'Investigate the fla…');
 });
 
-test('a cut-off terminal command is read from its full stored event once fetched', async () => {
-  const full = 'cat a.txt && cat b.txt > out.txt';
+test('terminal arrows come from what the server read in the whole command, also when the page got it cut off', () => {
   const fetched = [];
-  const app2 = load({ now: NOW, fetch: url => {
-    fetched.push(url);
-    return Promise.resolve({ ok: true, json: () => Promise.resolve({ id: 1, attrs: { tool_parameters: JSON.stringify({ full_command: full }) } }) });
-  } });
+  const app2 = load({ now: NOW, fetch: url => { fetched.push(url); return new Promise(() => {}); } });
   const dec = log('tool_decision', { tool_use_id: 't', tool_name: 'Bash', decision: 'accept',
-    tool_parameters: '{"full_command":"cat a.txt && cat b.t…' }, { ts: T(0), id: 1 });
+    tool_parameters: '{"full_command":"cat a.txt && cat b.t…' }, { ts: T(0), id: 1, effects: { read: ['a.txt', 'b.txt'], write: ['out.txt'] } });
   dec.truncated = true;
   const res = log('tool_result', { tool_use_id: 't', tool_name: 'Bash', success: 'true' }, { ts: T(1), id: 2 });
   const s = { id: 's1', events: [dec, res], dirty: true };
   app2.buildSession(s);
-  // Until the full text arrives, the preview is not read (it would name "b.t").
-  let g = app2.Graph.buildGraph(s);
-  assert.ok(!g.edges.has('tool:terminal>tool:read'));
-  same(fetched, ['/api/events/1']);
-  await new Promise(r => setImmediate(r));
-  g = app2.Graph.buildGraph(s);
+  // At once: no waiting for the stored event, the preview is never read for targets.
+  const g = app2.Graph.buildGraph(s);
   same(g.edges.get('tool:terminal>tool:read').calls[0].files, ['a.txt', 'b.txt']);
   same(g.edges.get('tool:terminal>tool:write').calls[0].files, ['out.txt']);
-  assert.equal(fetched.length, 1, 'fetched once');
+  assert.equal(g.edges.get('tool:terminal>tool:read').calls[0].cmd, 'cat a.txt && cat b.t…', 'shown as previewed');
+  same(fetched, [], 'nothing fetched to draw the arrows');
+});
+
+test('the result\'s effects win over the decision\'s; a command the server read nothing in draws no arrow', () => {
+  const g = graph([
+    log('tool_decision', { tool_use_id: 'a', tool_name: 'Bash', decision: 'accept' }, { ts: T(0), effects: { read: ['old.txt'] } }),
+    log('tool_result', { tool_use_id: 'a', tool_name: 'Bash', success: 'true' }, { ts: T(1), effects: { read: ['new.txt'] } }),
+    log('tool_result', { tool_use_id: 'b', tool_name: 'Bash', success: 'true', tool_parameters: '{"full_command":"cat c.txt"}' }, { ts: T(2) }),
+    // A rejected command did nothing; a tool that is not a terminal is not read.
+    log('tool_decision', { tool_use_id: 'c', tool_name: 'Bash', decision: 'reject' }, { ts: T(3), effects: { write: ['x'] } }),
+    log('tool_result', { tool_use_id: 'd', tool_name: 'Read', success: 'true' }, { ts: T(4), effects: { write: ['y'] } }),
+  ]);
+  same(g.edges.get('tool:terminal>tool:read').calls.map(x => x.files), [['new.txt']]);
+  assert.ok(!g.edges.has('tool:terminal>tool:write'));
+  same(Graph.commandEffects({ decision: { command_effects: { web: ['u'] } } }), { web: ['u'] });
+  assert.equal(Graph.commandEffects({}), null);
+});
+
+test('an icon\'s details panel shows what terminal commands named and the code they ran', () => {
+  const dom = fakeDom();
+  const dapp = load({ now: NOW, dom });
+  const s = session(dapp, [
+    log('user_prompt', { prompt: 'build it' }, { ts: T(0) }),
+    log('api_request', { request_id: 'q', model: 'claude-opus-5-5', input_tokens: 10, output_tokens: 5, cost_usd: 0.01 }, { ts: T(1) }),
+    log('tool_result', { tool_use_id: 'p', tool_name: 'Bash', success: 'true', tool_parameters: '{"full_command":"python3 tool.py > out.txt"}' },
+      { ts: T(2), effects: { read: ['tool.py'], write: ['out.txt'], runs: [{ program: 'python3', language: 'python', script: 'tool.py' }] } }),
+    log('tool_result', { tool_use_id: 'r', tool_name: 'Read', success: 'true', tool_parameters: '{"file_path":"a.txt"}' }, { ts: T(3) }),
+  ]);
+  dapp.S.sessions.set(s.id, s);
+  dapp.Graph.render([s], s.id);
+  const panel = dom.document.getElementById('gPanel');
+  const open = key => { dapp.Graph.select(key); return panel.textContent; };
+  let text = open('tool:terminal');
+  assert.equal(panel.hidden, false);
+  assert.match(text, /^Terminal×/);
+  assert.match(text, /Files and URLs named in commands \(2\)/);
+  assert.match(text, /rules\/\*\.toml/);
+  assert.match(text, /tool\.py1out\.txt1/, 'one read, one write');
+  assert.match(text, /Code run by commands \(1\)/);
+  assert.match(text, /Inline shell code \(bash -c …\) is read as commands; other inline code is searched/);
+  assert.match(text, /A command too long or complex to read is listed here and names nothing\./);
+  assert.match(text, /python3 tool\.py\$ python3 tool\.py > out\.txt/);
+  // The Write icon lists the command that named its file, and the code it ran.
+  text = open('tool:write');
+  assert.match(text, /1 via terminal commands \(read from the command text\)/);
+  assert.match(text, /out\.txt\$ python3 tool\.py > out\.txtruns python3 tool\.py/);
+  // Read files: its own call, and the command.
+  text = open('tool:read');
+  assert.match(text, /tool\.py\$ python3 tool\.py/);
+  assert.match(text, /Calls \(1\)/);
+  assert.match(open('model:claude-opus-5-5'), /Callers/);
+  assert.match(open('main'), /Tools/);
+  assert.match(open('user'), /^You×Prompts \(1\)\d\d:\d\d:\d\d build it$/);
+  dapp.Graph.select(null);
+  assert.equal(panel.hidden, true);
+});
+
+test('the graph renders a busy session, again as it changes, and its panels page long lists', () => {
+  const dom = fakeDom();
+  const dapp = load({ now: NOW, dom });
+  const bash = (tu, ts, cmd, extra = {}, o = {}) => log('tool_result', { tool_use_id: tu, tool_name: 'Bash', success: 'true',
+    tool_parameters: JSON.stringify({ full_command: cmd }), ...extra }, { ts, ...o });
+  const evs = [
+    log('user_prompt', { prompt: '<REDACTED>', prompt_length: 12 }, { ts: T(0) }),
+    log('user_prompt', { prompt_text: 'second ask' }, { ts: T(0.5) }),
+    log('api_request', { request_id: 'q', model: 'claude-opus-5-5', input_tokens: 10, output_tokens: 5, cost_usd: 0.01 }, { ts: T(1) }),
+    log('tool_decision', { tool_use_id: 'ag1', tool_name: 'Agent', decision: 'accept', tool_input: '{"subagent_type":"Explore","description":"look around","prompt":"Investigate the flaky test"}' }, { ts: T(1.5) }),
+    log('api_request', { agent_id: X, request_id: 'x1', model: 'claude-haiku-5-5', cost_usd: 0.001 }, { ts: T(2) }),
+    // The subagent's commands, one of them failed, one rejected, one still running.
+    bash('sx1', T(60), 'node -e 1 > sub.txt', { agent_id: X }, { effects: { write: ['sub.txt'], runs: [{ program: 'node', language: 'javascript', inline: true }] } }),
+    bash('sx2', T(61), 'cat missing.txt', { agent_id: X, success: 'false', error: 'exit 1' }, { effects: { read: ['missing.txt'] } }),
+    log('tool_decision', { agent_id: X, tool_use_id: 'sx3', tool_name: 'Bash', decision: 'reject', tool_parameters: '{"full_command":"rm -rf /"}' }, { ts: T(62) }),
+    log('tool_decision', { tool_use_id: 'run1', tool_name: 'Bash', decision: 'accept', tool_parameters: '{"full_command":"sleep 100 > slow.txt"}' }, { ts: T(63), effects: { write: ['slow.txt'] } }),
+    // Still running, and the only command that searches: its arrow is only the dashed one.
+    log('tool_decision', { tool_use_id: 'run2', tool_name: 'Bash', decision: 'accept', tool_parameters: '{"full_command":"grep -r x src"}' }, { ts: T(63.5), effects: { search: ['src'] } }),
+    log('tool_result', { tool_use_id: 'rd1', tool_name: 'Read', success: 'true' }, { ts: T(64) }),
+    log('tool_result', { agent_id: X, tool_use_id: 'rd2', tool_name: 'Read', success: 'true' }, { ts: T(65) }),
+    // A subagent with no Agent call seen, finished.
+    log('api_request', { agent_id: Y, request_id: 'y1', model: 'claude-haiku-5-5' }, { ts: T(66) }),
+    log('subagent_completed', { agent_id: Y, agent_type: 'general', total_tool_uses: 3, duration_ms: 4000 }, { ts: T(67) }),
+    // A subagent whose Agent call failed.
+    log('tool_decision', { tool_use_id: 'ag2', tool_name: 'Agent', decision: 'accept', tool_input: '{"subagent_type":"Plan","description":"plan it","prompt":"p"}' }, { ts: T(68) }),
+    log('api_request', { agent_id: Z, request_id: 'z1', model: 'claude-haiku-5-5' }, { ts: T(68.2) }),
+    log('tool_result', { tool_use_id: 'ag2', tool_name: 'Agent', success: 'false', error: 'boom' }, { ts: T(68.5) }),
+    // A prompt logged without its text.
+    log('user_prompt', { prompt_length: 5 }, { ts: T(69) }),
+    // A background command whose end notification has no summary.
+    ...launch('bg1', 'Bash', T(69.2), { command: 'make', run_in_background: true }), notify('bg1', T(69.6), 'completed', ''),
+    // More commands than a panel lists at once.
+    ...Array.from({ length: 45 }, (_, i) => bash('many' + i, T(10 + i), `python3 job${i}.py > out${i}.txt`, {},
+      { effects: { read: [`job${i}.py`], write: [`out${i}.txt`], runs: [{ program: 'python3', language: 'python', script: `job${i}.py` }] } })),
+  ];
+  const s = session(dapp, evs);
+  s.title = 'Busy session';
+  dapp.S.sessions.set(s.id, s);
+  dapp.Graph.render([s], s.id);
+  assert.equal(dom.document.getElementById('gTitle').textContent, 'Busy session');
+  const panel = dom.document.getElementById('gPanel');
+  const open = key => { dapp.Graph.select(key); return panel.textContent; };
+  assert.match(open(`agent:${Y}`), /tool uses \(subagent_completed\)3/);
+  const search = dapp.Graph.buildGraph(s).edges.get('tool:terminal>tool:search');
+  assert.equal(search.solid, false);
+  assert.equal(search.pl1, '⏳ 1 running');
+  let text = open('tool:terminal');
+  assert.match(text, /Latest 40 of 51 calls/);
+  assert.match(text, /Bash ✓makebackground task completed after 400ms\d/, 'no summary to add');
+  assert.match(text, /Code run by commands \(latest 40 of 46\)/);
+  assert.match(text, / · /, 'a subagent\'s command names its agent');
+  text = open('tool:write');
+  assert.match(text, /Latest 40 of 4\d via terminal commands/);
+  text = open('tool:read');
+  assert.match(text, /Callers/, 'called by two agents');
+  text = open(`agent:${X}`);
+  assert.match(text, /Prompt \(from the Agent tool call\)Investigate the flaky test/);
+  assert.match(open('main'), /Subagents started/);
+  assert.match(open('user'), /\(hidden, 5 chars\).*second ask.*\(hidden, 12 chars\)/, 'newest first');
+  assert.equal(dapp.Graph.buildGraph(s).nodes.get(`agent:${Z}`).status, 'failed');
+  assert.match(open(`agent:${Z}`), /statusfailed/);
+  // A panel's key for an icon without calls, before its session is known.
+  assert.equal(dapp.Graph.panelKey('main', {}, null).split('|').slice(0, 2).join('|'), 'main|0');
+  // Drawn again: a new event, an icon that went away, the same panel open.
+  dapp.Graph.select('tool:terminal');
+  s.events.push(bash('late', T(70), 'touch late.txt', {}, { effects: { write: ['late.txt'] } }),
+    log('tool_result', { tool_use_id: 'wf', tool_name: 'WebFetch', success: 'true' }, { ts: T(71) }));
+  s.dirty = true;
+  dapp.buildSession(s);
+  dapp.Graph.render([s], s.id);
+  assert.match(panel.textContent, /late\.txt/);
+  // Nothing changed: the open panel is left as it is.
+  const kids = panel.children[1];
+  dapp.Graph.render([s], s.id);
+  assert.equal(panel.children[1], kids);
+  // A session that is gone, before and after the sessions loaded.
+  dapp.Graph.render([s], 'nope');
+  assert.equal(dom.document.getElementById('gEmpty').textContent, 'Loading…');
+  dapp.S.loaded = true;
+  dapp.Graph.render([s], 'nope');
+  assert.match(dom.document.getElementById('gEmpty').textContent, /No session with this id/);
+  // A Codex session: its own mark, a GPT model, no prompts logged.
+  const cs = session(dapp, [log('api_request', { request_id: 'c1', model: 'gpt-6.2-astra' }, { ts: T(1), session: 'cx1' })]);
+  cs.events.forEach(e => { e.resource = { 'service.name': 'codex_exec' }; });
+  cs.dirty = true;
+  dapp.buildSession(cs);
+  dapp.S.sessions.set(cs.id, cs);
+  dapp.Graph.render([s, cs], cs.id);
+  assert.equal(dom.document.getElementById('gTitle').textContent, 'Session cx1');
+  assert.match(open('main'), /prompts0/);
+});
+
+test('the code a command runs is listed on the Terminal icon and its arrows', () => {
+  const g = graph([
+    log('tool_result', { tool_use_id: 'p', tool_name: 'Bash', success: 'true', tool_parameters: '{"full_command":"python3 tool.py > out.txt"}' },
+      { ts: T(1), effects: { read: ['tool.py'], write: ['out.txt'], runs: [{ program: 'python3', language: 'python', script: 'tool.py' }] } }),
+    log('tool_result', { tool_use_id: 'q', tool_name: 'Bash', success: 'true', tool_parameters: '{"full_command":"node -e 1"}' },
+      { ts: T(2), effects: { runs: [{ program: 'node', language: 'javascript', inline: true }] } }),
+  ]);
+  const t = g.nodes.get('tool:terminal');
+  same(t.runs.map(x => x.runs), [['python3 tool.py'], ['node (inline javascript)']]);
+  const w = g.edges.get('tool:terminal>tool:write');
+  assert.match(w.title, /runs python3 tool\.py/);
+  assert.match(w.title, /inline code is read only for the usual file calls/);
+  // A command that only runs code draws no arrow.
+  assert.equal(g.edges.get('tool:terminal>tool:read').calls.length, 1);
+  assert.equal(Graph.runText({ program: 'python3', module: 'pytest' }), 'python3 (module pytest)');
+  assert.equal(Graph.runText({ program: 'php', inline: true }), 'php (inline code)');
+  assert.equal(Graph.runText({ program: './deploy.sh' }), './deploy.sh');
+  // A command the server did not read: listed as code run, with no arrow.
+  const u = graph([
+    log('tool_result', { tool_use_id: 'u', tool_name: 'Bash', success: 'true', tool_parameters: '{"full_command":"for a in …"}' },
+      { ts: T(1), effects: { runs: [{ program: 'shell', language: 'shell', inline: true, unread: true }] } }),
+  ]);
+  same(u.nodes.get('tool:terminal').runs.map(x => x.runs), [['shell command (not read: too long or complex)']]);
+  same([...u.edges.values()].filter(e => e.cls === 'shell'), []);
+  assert.equal(g.edges.get('tool:terminal>tool:write').cls, 'shell', 'what the filter looks for');
 });
 
 test('SendMessage to the parent rides on the result arrow; to an unknown name it is an ordinary tool call', () => {
@@ -1316,25 +1430,3 @@ test('SendMessage to the parent rides on the result arrow; to an unknown name it
   assert.equal(g.edges.get(`main>agent:${X}`).msgs, 1);
 });
 
-test('shellEffects: more programs and quoting', () => {
-  same(fx("jq --arg name v --slurpfile cfg conf.json '.x' in.json"), { read: ['conf.json', 'in.json'] });
-  same(fx('jq -n --args \'$ARGS\' a b'), {});
-  same(fx("yq -i '.a = 1' cfg.yaml"), { write: ['cfg.yaml'] });
-  same(fx('yq eval .a cfg.yaml'), { read: ['cfg.yaml'] });
-  same(fx('plutil -convert xml1 -o out.plist in.plist'), { read: ['in.plist'], write: ['out.plist'] });
-  same(fx('wget -O page.html -i urls.txt https://example.com'), { read: ['urls.txt'], web: ['https://example.com'], write: ['page.html'] });
-  same(fx('grep --file=patterns.txt -r .'), { read: ['patterns.txt'], search: ['.'] });
-  same(fx('echo "a \\"q\\" \\n" > "x\\$y.txt"'), { write: ['x$y.txt'] });
-  same(fx('echo $((1 + 2)) > n.txt'), { write: ['n.txt'] });
-  same(fx('uniq in.txt out.txt'), { read: ['in.txt'], write: ['out.txt'] });
-  same(fx('fd -e rs pattern src'), { search: ['src'] });
-  same(fx('tree -o tree.txt'), { search: ['.'], write: ['tree.txt'] });
-  same(fx('git status'), {});
-});
-
-test('shellEffects: PowerShell here-strings, comments and abbreviated parameters', () => {
-  same(fx("$s = @'\nnot > a file\n'@\nSet-Content -Pa notes.txt -Value $s", true), { write: ['notes.txt'] });
-  same(fx('<# block\ncomment #> Get-Content `\n  a.txt', true), { read: ['a.txt'] });
-  same(fx("Get-Content 'it''s.txt'", true), { read: ["it's.txt"] });
-  same(fx('C:\\tools\\curl.exe -o out.bin https://x.example', true), { web: ['https://x.example'], write: ['out.bin'] });
-});

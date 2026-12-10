@@ -13,10 +13,11 @@ let ids = 1;
 beforeEach(() => { reset(); ids = 1000; });
 
 // A Codex event, filed (as the server files it) under its thread's conversation id.
-function cx(name, attrs = {}, { ts = T(0), thread = 'root', id } = {}) {
+// `effects`: what the server read in a terminal command (command_effects, see src/effects.rs).
+function cx(name, attrs = {}, { ts = T(0), thread = 'root', id, effects } = {}) {
   return { id: id ?? ids++, kind: 'log', name, ts_ms: ts, seq: null, session_id: thread, received_ms: ts,
     attrs: { 'event.name': name, 'conversation.id': thread, model: 'gpt-6.2-astra', slug: 'gpt-6.2-astra', originator: 'codex_exec', ...attrs },
-    resource: { 'service.name': 'codex_exec', 'service.version': '0.174.0' } };
+    resource: { 'service.name': 'codex_exec', 'service.version': '0.174.0' }, ...(effects ? { command_effects: effects } : {}) };
 }
 const send = (ts, o) => cx('codex.websocket_request', { duration_ms: '0', success: 'true' }, { ts, ...o });
 const done = (ts, a = {}, o) => cx('codex.sse_event', { 'event.kind': 'response.completed', input_token_count: '17712', cached_token_count: 7168,
@@ -270,7 +271,8 @@ test('tool groups and previews: patches, MCP tools, code-mode scripts, subagent 
 
 test('terminal commands name their targets, as Claude Code\'s do', () => {
   const app = load({ now: NOW });
-  const s = build(app, [result(T(1), 'e1', 'exec_command', '{"cmd":"grep -n beta a.txt > out.log"}', 'Process exited with code 0\n')]);
+  const s = build(app, [result(T(1), 'e1', 'exec_command', '{"cmd":"grep -n beta a.txt > out.log"}', 'Process exited with code 0\n', {},
+    { effects: { search: ['a.txt'], write: ['out.log'] } })]);
   const g = app.Graph.buildGraph(s);
   eq(g.edges.get('tool:terminal>tool:search').calls[0].files, ['a.txt']);
   eq(g.edges.get('tool:terminal>tool:write').calls[0].files, ['out.log']);
@@ -542,7 +544,8 @@ function lite(full, summary) {
 test('a long tool call keeps its command, files and result size in the list and the diagram', async () => {
   const cmd = `cat <<'EOF' > notes.txt\n${'x'.repeat(700)}\nEOF\nwc -l notes.txt`;
   const output = 'Process exited with code 0\nOutput:\n' + 'y'.repeat(3000);
-  const full = result(T(5), 'e1', 'exec_command', JSON.stringify({ cmd }), output, {}, { id: 77 });
+  // The server reads the whole command, past the cut, and sends what it names with the cut event.
+  const full = result(T(5), 'e1', 'exec_command', JSON.stringify({ cmd }), output, {}, { id: 77, effects: { read: ['notes.txt'], write: ['notes.txt'] } });
   const patch = `*** Begin Patch\n*** Update File: a.rs\n${'+z\n'.repeat(400)}*** Add File: late.rs\n+1\n*** End Patch`;
   const fullPatch = result(T(6), 'p1', 'apply_patch', patch, 'Success.', {}, { id: 78 });
   const events = [
@@ -557,9 +560,7 @@ test('a long tool call keeps its command, files and result size in the list and 
   assert.equal(v.l2, '✓ success · 3.0kB result', 'the size of the whole output');
   assert.equal(p.l1, 'a.rs');
   eq(JSON.parse(s.cevents[1].attrs.tool_parameters).files, ['a.rs', 'late.rs'], 'a file named past the cut');
-  // The diagram reads the whole command from the stored event, as it does for Claude Code.
-  app.Graph.buildGraph(s);
-  await new Promise(r => setTimeout(r, 0));
+  // The diagram draws what the server read in the whole command, as it does for Claude Code.
   const g = app.Graph.buildGraph(s);
   eq(g.edges.get('tool:terminal>tool:write').calls[0].files, ['notes.txt']);
   eq(g.edges.get('tool:terminal>tool:read').calls[0].files, ['notes.txt']);
