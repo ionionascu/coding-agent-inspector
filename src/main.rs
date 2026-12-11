@@ -1,5 +1,6 @@
 mod codex;
 mod effects;
+mod explain;
 mod model;
 mod otlp;
 mod rules;
@@ -65,6 +66,10 @@ struct Args {
     /// to a LAN address. 127.0.0.1, localhost and [::1] are always accepted.
     #[arg(long = "allow-host")]
     allow_host: Vec<String>,
+    /// Model that explains terminal commands in the flow view. The feature is on only when the
+    /// INSPECTOR_ANTHROPIC_API_KEY environment variable holds an Anthropic API key.
+    #[arg(long, env = "INSPECTOR_EXPLAIN_MODEL", default_value = explain::DEFAULT_MODEL)]
+    explain_model: String,
 }
 
 struct AppState {
@@ -76,6 +81,8 @@ struct AppState {
     ui_origins: HashSet<String>,
     /// Sessions of Codex agent-to-agent messages (see codex.rs).
     messages: codex::Messages,
+    /// Explains terminal commands (see explain.rs); None without an API key.
+    explainer: Option<Arc<explain::Explainer>>,
 }
 
 type St = State<Arc<AppState>>;
@@ -94,6 +101,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw_dir = raw_dir.canonicalize()?;
     let store = Store::open(data_dir.join("events"))?;
 
+    let explainer = explain::Explainer::new(
+        std::env::var(explain::KEY_VAR).ok(),
+        &args.explain_model,
+        std::env::var(explain::BASE_URL_VAR).ok(),
+    )?
+    .map(Arc::new);
+
     let otlp_endpoint = format!("http://{}:{}", args.host, args.otlp_port);
     let ui_hosts = Arc::new(allowed_hosts(&args, args.ui_port));
     let otlp_hosts = Arc::new(allowed_hosts(&args, args.otlp_port));
@@ -105,6 +119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         otlp_endpoint: otlp_endpoint.clone(),
         ui_origins,
         messages: store.with_events(|evs| codex::Messages::new(evs.iter().map(|e| &**e))),
+        explainer: explainer.clone(),
     });
 
     let ui = Router::new()
@@ -139,6 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/ws", get(ws_handler))
         .route("/api/events/{id}", get(get_event))
         .route("/api/info", get(info))
+        .route("/api/explain", post(explain_handler))
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(ui_hosts, check_host));
 
@@ -167,6 +183,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("  web UI   : http://{ui_addr}");
     println!("  OTLP     : {otlp_endpoint}  (http/protobuf or http/json)");
+    match &explainer {
+        Some(x) => println!("  explain  : on, with {} (flow view)", x.model),
+        None => println!(
+            "  explain  : off (set {} to explain terminal commands)",
+            explain::KEY_VAR
+        ),
+    }
     println!();
     println!(
         "Run Claude Code with these environment variables (e.g. in your shell or ~/.claude/settings.json \"env\"):"
@@ -357,7 +380,82 @@ async fn info(State(st): St) -> Json<Value> {
         "env": env,
         "codex": codex,
         "codex_toml": codex_toml(&st.otlp_endpoint),
+        "explain": st.explainer.as_ref().map(|x| json!({"model": x.model})),
     }))
+}
+
+/// The raw API body of an event: inline, or read from its file in the raw-bodies folder.
+async fn full_payload(ev: Arc<Event>, raw_dir: PathBuf) -> Option<Value> {
+    if let Some(p) = &ev.payload {
+        return Some(p.clone());
+    }
+    let candidate = stored_candidate(ev.payload_ref.as_deref()?, &raw_dir).ok()?;
+    read_body_file(&candidate, &raw_dir, 1)
+        .await
+        .ok()
+        .map(|(_, v)| v)
+}
+
+/// Explains terminal commands of the flow view (see explain.rs). Each question spends the API
+/// key, so a browser request from another origin (which browsers always mark with Origin on a
+/// POST) is refused, as is one with no Origin at all. That keeps other web pages out, but it is
+/// no authentication: a program on this computer can send any Origin. What it can ask is
+/// bounded instead: a question names stored events of one session, bound to their calls, and
+/// holds no text of the caller's (see `explain::questions`).
+async fn explain_handler(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
+    let origin_ok = headers
+        .get(header::ORIGIN)
+        .and_then(|o| o.to_str().ok())
+        .is_some_and(|o| st.ui_origins.contains(&o.to_ascii_lowercase()));
+    if !origin_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "refused: not from the inspector's page"})),
+        )
+            .into_response();
+    }
+    let json_body = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|c| c.to_str().ok())
+        .is_some_and(|c| {
+            c.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        });
+    if !json_body {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({"error": "expected application/json"})),
+        )
+            .into_response();
+    }
+    let Some(x) = st.explainer.clone() else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": format!("explanations are off: start the inspector with {} set", explain::KEY_VAR)}))).into_response();
+    };
+    let ask: explain::Ask = match serde_json::from_slice(&body) {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("bad request: {e}")})),
+            )
+                .into_response();
+        }
+    };
+    let raw_dir = st.raw_dir.clone();
+    let read = move |e: Arc<Event>| -> futures_util::future::BoxFuture<'static, Option<Value>> {
+        Box::pin(full_payload(e, raw_dir.clone()))
+    };
+    let qs = match explain::questions(&ask, &st.store, &read).await {
+        Ok(qs) => qs,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    };
+    match x.explain_all(&qs).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
+    }
 }
 
 async fn get_event(State(st): St, AxPath(id): AxPath<u64>) -> Response {
@@ -1221,6 +1319,34 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("not found")
+        );
+    }
+
+    #[tokio::test]
+    async fn full_payload_reads_inline_bodies_and_body_files() {
+        let raw = raw_dir();
+        let mut inline = body_event("api_request_body", json!({}));
+        inline.payload = Some(json!({"inline": true}));
+        assert_eq!(
+            full_payload(Arc::new(inline), raw.raw.clone()).await,
+            Some(json!({"inline": true}))
+        );
+        std::fs::write(raw.raw.join("b.json"), r#"{"file":true}"#).unwrap();
+        let mut file = body_event("api_request_body", json!({}));
+        file.payload_ref = Some("b.json".into());
+        assert_eq!(
+            full_payload(Arc::new(file.clone()), raw.raw.clone()).await,
+            Some(json!({"file": true}))
+        );
+        file.payload_ref = Some("../b.json".into());
+        assert_eq!(full_payload(Arc::new(file), raw.raw.clone()).await, None);
+        assert_eq!(
+            full_payload(
+                Arc::new(body_event("api_request_body", json!({}))),
+                raw.raw.clone()
+            )
+            .await,
+            None
         );
     }
 

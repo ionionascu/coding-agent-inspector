@@ -1207,8 +1207,20 @@ test('modelShort', () => {
   assert.equal(Graph.modelShort('claude-sonnet-4-5-20250929'), 'Sonnet 4.5');
   assert.equal(Graph.modelShort('us.anthropic.claude-haiku-5-5-v1:0'), 'Haiku 5.5');
   assert.equal(Graph.modelShort('claude-fable-5-2'), 'Fable 5.2');
+  assert.equal(Graph.modelShort('claude-mythos-5-2'), 'Mythos 5.2');
+  assert.equal(Graph.modelShort('claude-mythos-5-1[1m]'), 'Mythos 5.1');
   assert.equal(Graph.modelShort('gpt-x'), 'gpt-x');
   assert.equal(Graph.modelShort(''), 'unknown model');
+});
+
+test('modelColor gives each Claude family its own colour, and an unknown model grey', () => {
+  assert.equal(Graph.modelColor('claude-opus-5-5'), 'var(--purple)');
+  assert.equal(Graph.modelColor('claude-sonnet-5-5'), 'var(--blue)');
+  assert.equal(Graph.modelColor('claude-haiku-5-5'), 'var(--green)');
+  assert.equal(Graph.modelColor('claude-fable-5-2'), 'var(--yellow)');
+  assert.equal(Graph.modelColor('claude-mythos-5-2'), 'var(--cyan)');
+  assert.equal(Graph.modelColor('some-other-model'), 'var(--muted)');
+  assert.equal(Graph.modelMark(Graph.modelShort('claude-mythos-5-2')), 'M');
 });
 
 // ------------------------------------------------------------------ terminal commands

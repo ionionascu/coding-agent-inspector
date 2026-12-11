@@ -5,9 +5,9 @@
 
 By **Ion Ionascu** · [GitHub](https://github.com/ionionascu) · [LinkedIn](https://www.linkedin.com/in/ionionascu/)
 
-See what your coding agent is doing, live in your browser: every prompt you type, every call it makes to a model, every tool it runs and every subagent it starts, with their tokens and cost. It works with **Claude Code** and **Codex**, and runs entirely on your own computer.
+See what your coding agent is doing, live in your browser: every prompt you type, every call it makes to a model, every tool it runs and every subagent it starts, with their tokens and cost. Give it an Anthropic API key, and it can also ask Claude what a terminal command the agent ran does, and whether it looks harmful. It works with **Claude Code** and **Codex**, and runs entirely on your own computer.
 
-![Demo: a Claude Code session that starts two subagents in parallel streams into the inspector live, row by row, then is shown as a graph of the agent, its model, tools and subagents, and as a flow from top to bottom.](docs/images/demo.gif)
+![Demo: a Claude Code session that starts two subagents in parallel streams into the inspector live and builds a graph of the agent, its model, tools and subagents. Then its flow, from top to bottom, where Claude Haiku explains the command that ran the tests, and its list of rows.](docs/images/demo.gif)
 
 ## Quick start
 
@@ -25,12 +25,15 @@ Give Claude a prompt and its session appears in the page. For Codex, run `~/codi
 
 <table>
   <tr>
-    <td valign="top"><a href="docs/images/session-graph.png"><img src="docs/images/session-graph.png" width="400" alt="Session graph of a Claude Code session: Claude Code, its calls to Opus 5.5, its tools, and a general-purpose subagent that wrote the tests."></a><br><sub><b>Graph:</b> who talks to whom, with tokens and calls on every arrow.</sub></td>
+    <td valign="top"><a href="docs/images/session-graph.png"><img src="docs/images/session-graph.png" width="400" alt="Session graph of a Claude Code session: Claude Code, its calls to Opus 5.5, its tools, and three general-purpose subagents that each reviewed one file."></a><br><sub><b>Graph:</b> who talks to whom, with tokens and calls on every arrow.</sub></td>
     <td valign="top"><a href="docs/images/session-flow.png"><img src="docs/images/session-flow.png" width="400" alt="Session flow, top to bottom: three general-purpose subagents in their own lanes beside Claude Code, joining at one result block."></a><br><sub><b>Flow:</b> what happened when, with parallel subagents in lanes side by side.</sub></td>
   </tr>
   <tr>
-    <td valign="top"><a href="docs/images/session-list.png"><img src="docs/images/session-list.png" width="400" alt="Session list with Claude Code and Codex sessions, one Codex session expanded to show its model calls, subagent and shell commands."></a><br><sub><b>Session list:</b> every prompt, model call and tool call, with tokens, cost and duration.</sub></td>
+    <td valign="top"><a href="docs/images/session-list.png"><img src="docs/images/session-list.png" width="400" alt="Session list with Claude Code and Codex sessions, the Codex session expanded to show its model calls, subagent and shell commands."></a><br><sub><b>Session list:</b> every prompt, model call and tool call, with tokens, cost and duration.</sub></td>
     <td valign="top"><a href="docs/images/session-graph-codex.png"><img src="docs/images/session-graph-codex.png" width="400" alt="Session graph of a Codex session: Codex, its GPT model, its tools and a boundary_review subagent."></a><br><sub><b>Codex:</b> the same views for Codex, here with a reviewer subagent.</sub></td>
+  </tr>
+  <tr>
+    <td valign="top" colspan="2"><a href="docs/images/session-explain.png"><img src="docs/images/session-explain.png" width="600" alt="Session flow with an explanation: Claude Code ran a project's setup steps, a curl installer piped into sh and chmod -R 777 on the checkout, and Claude Haiku's note beside the block sums up what the commands did, rates them low risk because you asked for them, and has 4 concerns behind its more button."></a><br><sub><b>Explain:</b> with an Anthropic API key, Claude Haiku says what a run of terminal commands did and whether it looks harmful.</sub></td>
   </tr>
 </table>
 
@@ -43,6 +46,7 @@ The agents already export OpenTelemetry, and a collector with Grafana can chart 
 - **Every model call, whole.** The request (system prompt, tools, messages), the response, tokens, cost and duration are merged into one row you can open, next to the tool calls it asked for.
 - **Who talks to whom, and when.** A graph of the agent, its models, tools and subagents, with tokens and calls on each arrow, and a flow diagram of the session top to bottom, with parallel tool calls and subagent lanes side by side.
 - **What the telemetry doesn't say outright.** Refusals and model fallbacks, responses Claude Code silently discarded, interrupted calls, failed terminal commands, and the files a command read or wrote.
+- **Ask what a command did.** Optional: start the inspector with an Anthropic API key, and the flow's **Explain** button asks Claude Haiku what a terminal command (or a run of them) does, and whether the agent looks to be up to something harmful, such as escaping a sandbox. See [Explain terminal commands](docs/configuration.md#explain-terminal-commands).
 - **Nothing to set up.** One executable, a launcher script and a browser tab. No collector, database or dashboards.
 
 ## Supported agents
@@ -52,7 +56,7 @@ The agents already export OpenTelemetry, and a collector with Grafana can chart 
 
 ## Privacy
 
-The inspector runs on your own computer and sends nothing anywhere; the agent still talks to its model provider as usual. By default it listens only on 127.0.0.1. Binding it to another address with `--host` exposes every captured session to that network. It stores what it receives in plain text under `data/`. The launchers capture full prompts, responses and tool arguments, and for Claude Code also the complete API request and response bodies, so **`data/` can contain source code, file paths and secrets**. Treat it as private and keep it out of issues and screenshots. Details are in [SECURITY.md](SECURITY.md).
+The inspector runs on your own computer and sends nothing anywhere; the agent still talks to its model provider as usual. The one exception is optional: if you start it with an Anthropic API key and click **Explain** in the flow, it sends the commands you picked, with their output and context, to the Anthropic API. By default it listens only on 127.0.0.1. Binding it to another address with `--host` exposes every captured session to that network. It stores what it receives in plain text under `data/`. The launchers capture full prompts, responses and tool arguments, and for Claude Code also the complete API request and response bodies, so **`data/` can contain source code, file paths and secrets**. Treat it as private and keep it out of issues and screenshots. Details are in [SECURITY.md](SECURITY.md).
 
 ## Documentation
 
@@ -64,7 +68,7 @@ The inspector runs on your own computer and sends nothing anywhere; the agent st
 
 ## Status
 
-**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.341**, **Codex CLI 0.174.0** and **Firefox 161.0.1**. The automated browser tests run in **Google Chrome 158.0.8127.108**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
+**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.345**, **Codex CLI 0.175.0** and **Firefox 161.0.1**. The automated browser tests run in **Google Chrome 158.0.8127.108**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
 
 If you [report an issue](https://github.com/ionionascu/coding-agent-inspector/issues), include your OS, browser, Claude Code or Codex version, and inspector version. Use synthetic examples when sharing prompts, tool output, or screenshots.
 

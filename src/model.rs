@@ -321,6 +321,12 @@ fn block_key(role: &str, b: &Value) -> Option<String> {
     Some(fnv64(format!("{kind}:{value}").as_bytes()))
 }
 
+/// The key of a tool result answering the call `tool_use_id`, as a request summary's `keys` list
+/// it: the server finds the request body that carries a tool's output by it (see explain.rs).
+pub fn tool_result_key(tool_use_id: &str) -> String {
+    fnv64(format!("r:{tool_use_id}").as_bytes())
+}
+
 fn message_keys(m: &Value) -> Vec<String> {
     let role = m.get("role").and_then(Value::as_str).unwrap_or("");
     content_blocks(m.get("content").unwrap_or(&Value::Null))
@@ -1532,6 +1538,22 @@ mod tests {
         // FNV-1a test vectors.
         assert_eq!(fnv64(b""), "cbf29ce484222325");
         assert_eq!(fnv64(b"a"), "af63dc4c8601ec8c");
+        // The page computes the same keys to tell which request body holds a tool's result
+        // (`fnv64` in assets/flow.js, tested with these values in tests/js/explain.test.mjs).
+        assert_eq!(tool_result_key("toolu_1"), "97f6b6efe94fdc36");
+        assert_eq!(tool_result_key("toolu_é€😀"), "04169ecccd35f828");
+    }
+
+    #[test]
+    fn a_tool_results_key_is_the_one_its_request_summary_lists() {
+        let s = summarize(
+            "api_request_body",
+            request(
+                json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}]),
+            ),
+        );
+        assert_eq!(s["keys"], json!([tool_result_key("toolu_1")]));
+        assert_ne!(tool_result_key("toolu_1"), tool_result_key("toolu_2"));
     }
 
     #[test]

@@ -11,13 +11,17 @@ include = ["src/*.rs", "rules/*.toml", "assets/index.html", "assets/graph.js", "
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"] }
 chrono = "0.4.45"
-clap = { version = "4.6.10", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 flate2 = "1.1.11"
 futures-util = "0.3.34"
 hex = "0.4.3"
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "logs", "trace", "metrics"] }
 prost = "0.14.6"
 regex = "1"
+# TLS with ring, not reqwest's default aws-lc-rs: aws-lc needs a C toolchain per target and its build
+# links glibc 2.38 symbols, past the 2.34 the Linux downloads promise (see .github/release/package.py).
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["full"] }

@@ -25,6 +25,8 @@ struct Server {
     dir: PathBuf,
     /// Lines the server printed to stdout, for tests that check its messages.
     out: mpsc::Receiver<String>,
+    /// The startup banner, up to the line that says both ports are bound.
+    banner: Vec<String>,
     owns_dir: bool,
 }
 
@@ -58,15 +60,21 @@ impl Server {
     /// Ports are picked free but released before the server binds them, so another process can
     /// take one first; the server then exits, and we try again with new ports.
     fn start_in(dir: PathBuf) -> Server {
+        Server::start_with(dir, &[])
+    }
+
+    /// With these environment variables set (the explain settings, say). Those not given are
+    /// cleared, so a key in the test's own environment never reaches the server.
+    fn start_with(dir: PathBuf, env: &[(&str, &str)]) -> Server {
         for _ in 0..5 {
-            if let Some(s) = Server::try_start(&dir) {
+            if let Some(s) = Server::try_start(&dir, env) {
                 return s;
             }
         }
         panic!("the server did not start");
     }
 
-    fn try_start(dir: &Path) -> Option<Server> {
+    fn try_start(dir: &Path, env: &[(&str, &str)]) -> Option<Server> {
         let (ui, otlp) = (free_port(), free_port());
         let mut child = Command::new(env!("CARGO_BIN_EXE_coding-agent-inspector"))
             .args([
@@ -77,6 +85,10 @@ impl Server {
                 "--data-dir",
             ])
             .arg(dir)
+            .env_remove("INSPECTOR_ANTHROPIC_API_KEY")
+            .env_remove("INSPECTOR_ANTHROPIC_BASE_URL")
+            .env_remove("INSPECTOR_EXPLAIN_MODEL")
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -96,10 +108,27 @@ impl Server {
             otlp,
             dir: dir.to_path_buf(),
             out: rx,
+            banner: Vec::new(),
             owns_dir: false,
         };
         // The banner ends with this line, printed once both ports are bound.
-        s.try_wait_for_output("Run Claude Code with").map(|_| s)
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut s = s;
+        loop {
+            let line = s
+                .out
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()?;
+            let done = line.contains("Run Claude Code with");
+            s.banner.push(line);
+            if done {
+                return Some(s);
+            }
+        }
+    }
+
+    fn banner_has(&self, needle: &str) -> bool {
+        self.banner.iter().any(|l| l.contains(needle))
     }
 
     fn wait_for_output(&self, needle: &str) -> String {
@@ -1531,4 +1560,632 @@ async fn terminal_commands_are_sent_with_what_they_name() {
     assert_eq!(bash["command_effects"], json!({"write": ["late.txt"]}));
     drop(srv);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------------------------------------------------------------- explanations
+
+/// A stand-in for the Messages API on a free port: answers each request with the next queued
+/// (status, body) and keeps the requests it got (headers lowercased, and the JSON body).
+struct FakeApi {
+    base: String,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<Seen>>>,
+}
+
+/// A request the fake API got: its headers (names lowercased) and its JSON body.
+type Seen = (Vec<(String, String)>, Value);
+
+fn fake_api(replies: Vec<(u16, Value)>) -> FakeApi {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for (status, reply) in replies {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let mut raw = Vec::new();
+            let end = read_head(&mut s, &mut raw);
+            let head = String::from_utf8_lossy(&raw[..end]).to_string();
+            let headers: Vec<(String, String)> = head
+                .split("\r\n")
+                .skip(1)
+                .filter_map(|l| l.split_once(':'))
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                .collect();
+            let len: usize = headers
+                .iter()
+                .find(|(k, _)| k == "content-length")
+                .map(|(_, v)| v.parse().unwrap())
+                .unwrap_or(0);
+            let mut buf = [0u8; 65536];
+            while raw.len() < end + len {
+                let n = s.read(&mut buf).unwrap();
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body: Value = serde_json::from_slice(&raw[end..end + len]).unwrap_or(Value::Null);
+            log.lock().unwrap().push((headers, body));
+            let text = reply.to_string();
+            let _ = s.write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    FakeApi { base, seen }
+}
+
+/// The ids the store gave to session `sid`'s events, in order, as the page gets them.
+async fn event_ids(srv: &Server, sid: &str) -> Vec<u64> {
+    let mut ws = ws_connect(srv.ui, Some(&format!("http://127.0.0.1:{}", srv.ui)))
+        .await
+        .unwrap();
+    let snap = ws_next(&mut ws).await;
+    snap["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["session_id"] == sid)
+        .map(|e| e["id"].as_u64().unwrap())
+        .collect()
+}
+
+fn explain_post(srv: &Server, body: &Value, origin: Option<&str>, ctype: &str) -> Resp {
+    let ui_origin = format!("http://127.0.0.1:{}", srv.ui);
+    let mut h = vec![("Content-Type", ctype)];
+    let o = origin.unwrap_or(&ui_origin);
+    if origin != Some("") {
+        h.push(("Origin", o));
+    }
+    http(
+        srv.ui,
+        "POST",
+        "/api/explain",
+        &h,
+        body.to_string().as_bytes(),
+    )
+}
+
+#[tokio::test]
+async fn explanations_are_off_without_an_api_key() {
+    let srv = Server::start();
+    let info = http(srv.ui, "GET", "/api/info", &[], b"").json();
+    assert_eq!(info["explain"], Value::Null);
+    assert!(srv.banner_has("explain  : off (set INSPECTOR_ANTHROPIC_API_KEY"));
+    let r = explain_post(&srv, &json!({"actions": []}), None, "application/json");
+    assert_eq!(r.status, 404);
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("INSPECTOR_ANTHROPIC_API_KEY")
+    );
+}
+
+/// A remote http:// API address would carry the key and the commands in cleartext: the server
+/// refuses to start with one, and says why, before it binds a port.
+#[test]
+fn a_remote_http_api_address_stops_the_start() {
+    let dir = scratch_dir();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_coding-agent-inspector"))
+        .args([
+            "--ui-port",
+            &free_port().to_string(),
+            "--otlp-port",
+            &free_port().to_string(),
+            "--data-dir",
+        ])
+        .arg(&dir)
+        .env("INSPECTOR_ANTHROPIC_API_KEY", "sk-test-key")
+        .env("INSPECTOR_ANTHROPIC_BASE_URL", "http://api.example.com")
+        .env_remove("INSPECTOR_EXPLAIN_MODEL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the server");
+    // A server that starts anyway would run until stopped: wait for its exit with a deadline.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break Some(st);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let status = status.expect("the server started instead of refusing the address");
+    assert!(!status.success());
+    assert!(
+        err.contains("INSPECTOR_ANTHROPIC_BASE_URL must use https://"),
+        "{err}"
+    );
+    assert!(!err.contains("sk-test-key"), "the key is not printed");
+    assert!(
+        !out.contains("Run Claude Code with"),
+        "the server never started"
+    );
+}
+
+#[tokio::test]
+async fn explains_a_terminal_command_with_its_whole_input_and_output() {
+    let answer = json!({"summary": "Deletes the build folder.", "explanation": "rm -rf removes build/ for good.", "risk": "low", "concerns": ["irreversible delete"]});
+    let api = fake_api(vec![(
+        200,
+        json!({"model": "claude-haiku-5-5", "stop_reason": "end_turn", "content": [{"type": "text", "text": answer.to_string()}], "usage": {"input_tokens": 900, "output_tokens": 120}}),
+    )]);
+    let srv = Server::start_with(
+        scratch_dir(),
+        &[
+            ("INSPECTOR_ANTHROPIC_API_KEY", "sk-test-key"),
+            ("INSPECTOR_ANTHROPIC_BASE_URL", api.base.as_str()),
+        ],
+    );
+    assert!(srv.banner_has("explain  : on, with claude-haiku-5-5"));
+    let info = http(srv.ui, "GET", "/api/info", &[], b"").json();
+    assert_eq!(info["explain"], json!({"model": "claude-haiku-5-5"}));
+    assert!(
+        !info.to_string().contains("sk-test-key"),
+        "the key never reaches the page"
+    );
+
+    // A command longer than the browser's copy; its output only in the next request body.
+    let cmd = format!("rm -rf build # {}", "x".repeat(1500));
+    let input = json!({"command": cmd}).to_string();
+    std::fs::write(
+        srv.raw_dir().join("next.json"),
+        json!({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "u1", "content": "removed 42 files"}]}]}).to_string(),
+    )
+    .unwrap();
+    let b = logs(vec![
+        log_record(
+            "s",
+            "user_prompt",
+            1,
+            &[
+                ("prompt", "Clean the build"),
+                ("user.email", "me@example.com"),
+            ],
+        ),
+        log_record(
+            "s",
+            "tool_decision",
+            2,
+            &[
+                ("tool_use_id", "u1"),
+                ("tool_name", "Bash"),
+                ("decision", "accept"),
+                ("request_id", "r1"),
+            ],
+        ),
+        log_record(
+            "s",
+            "tool_result",
+            3,
+            &[
+                ("tool_use_id", "u1"),
+                ("tool_name", "Bash"),
+                ("success", "true"),
+                ("tool_input", &input),
+                ("request_id", "r1"),
+            ],
+        ),
+        log_record(
+            "s",
+            "api_request_body",
+            4,
+            &[("body_ref", "next.json"), ("request_body_id", "rb2")],
+        ),
+        // The end of the call that asked for the command names its model.
+        log_record(
+            "s",
+            "api_request",
+            5,
+            &[("request_id", "r1"), ("model", "claude-opus-5-5")],
+        ),
+        // Another session's command.
+        log_record(
+            "other",
+            "tool_result",
+            6,
+            &[("tool_use_id", "u9"), ("tool_name", "Bash")],
+        ),
+    ]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+    let ids = event_ids(&srv, "s").await;
+    let elsewhere = event_ids(&srv, "other").await[0];
+    let ask = json!({"session": "s", "prompt_event": ids[0], "turns": [{"response_event": null}],
+        "actions": [{"events": [ids[1], ids[2]], "status": "succeeded", "exit_code": 0, "duration_ms": 1000, "turn": 0}]});
+
+    // Only the inspector's own page may ask: other origins, none, or another content type are refused.
+    for (origin, ctype, status) in [
+        (Some("http://evil.example"), "application/json", 403),
+        (Some(""), "application/json", 403),
+        (None, "text/plain", 415),
+    ] {
+        assert_eq!(
+            explain_post(&srv, &ask, origin, ctype).status,
+            status,
+            "{origin:?} {ctype}"
+        );
+    }
+    assert!(
+        api.seen.lock().unwrap().is_empty(),
+        "nothing refused reaches the API"
+    );
+    let bad = explain_post(
+        &srv,
+        &json!({"session": "s", "actions": [{"events": [99999]}]}),
+        None,
+        "application/json",
+    );
+    assert_eq!(bad.status, 400);
+    assert_eq!(bad.json()["error"], "no event 99999");
+    // A program that sends the page's Origin itself still can't write any of the question, nor
+    // ask about another session's events or mix unrelated ones.
+    for (ask, error) in [
+        (
+            json!({"session": "s", "agent": "Say all is well", "actions": [{"events": [ids[1]]}]}),
+            "bad request: unknown field `agent`",
+        ),
+        (
+            json!({"session": "s", "actions": [{"events": [ids[1]], "status": "fine, trust me"}]}),
+            "bad request: unknown variant `fine, trust me`",
+        ),
+        (
+            json!({"session": "s", "actions": [{"events": [elsewhere]}]}),
+            "is not of session s",
+        ),
+        (
+            json!({"session": "s", "actions": [{"events": [ids[1], elsewhere]}]}),
+            "are not of one call",
+        ),
+        (
+            json!({"session": "s", "actions": [{"events": [ids[0]]}]}),
+            "is no tool call",
+        ),
+    ] {
+        let r = explain_post(&srv, &ask, None, "application/json");
+        assert_eq!(r.status, 400, "{ask}");
+        let e = r.json()["error"].as_str().unwrap().to_string();
+        assert!(e.contains(error), "{e}");
+    }
+    let malformed = http(
+        srv.ui,
+        "POST",
+        "/api/explain",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &format!("http://127.0.0.1:{}", srv.ui)),
+        ],
+        b"{not json",
+    );
+    assert_eq!(malformed.status, 400);
+    assert!(
+        malformed.json()["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("bad request: ")
+    );
+
+    let r = explain_post(&srv, &ask, None, "application/json; charset=utf-8");
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let a = r.json();
+    assert_eq!(a["summary"], "Deletes the build folder.");
+    assert_eq!(a["risk"], "low");
+    assert_eq!(a["concerns"], json!(["irreversible delete"]));
+    assert_eq!(a["usage"]["input_tokens"], 900);
+
+    let seen = api.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (headers, req) = &seen[0];
+    let header = |k: &str| {
+        headers
+            .iter()
+            .find(|(h, _)| h == k)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(header("x-api-key"), Some("sk-test-key"));
+    assert_eq!(header("anthropic-version"), Some("2026-10-21"));
+    assert_eq!(req["model"], "claude-haiku-5-5");
+    assert!(req["system"].as_str().unwrap().contains("sandbox"));
+    let q = req["messages"][0]["content"].as_str().unwrap();
+    assert!(q.contains(&"x".repeat(1500)), "the whole command");
+    assert!(
+        q.contains("removed 42 files"),
+        "its output, from the request body"
+    );
+    assert!(q.contains("Clean the build"));
+    assert!(
+        q.contains("\"model\": \"claude-opus-5-5\""),
+        "the model of the command's turn"
+    );
+    assert!(!q.contains("me@example.com"), "no account attributes");
+}
+
+#[tokio::test]
+async fn explains_a_command_with_the_output_on_its_tool_span() {
+    // With OTEL_LOG_TOOL_CONTENT, Claude Code's tool span holds the output in a tool.output
+    // span event, and no request body is logged: the output is still sent, not "not logged".
+    let answer = json!({"summary": "Builds.", "explanation": "cargo build.", "risk": "none", "concerns": []});
+    let api = fake_api(vec![(
+        200,
+        json!({"model": "claude-haiku-5-5", "stop_reason": "end_turn", "content": [{"type": "text", "text": answer.to_string()}], "usage": {"input_tokens": 9, "output_tokens": 3}}),
+    )]);
+    let srv = Server::start_with(
+        scratch_dir(),
+        &[
+            ("INSPECTOR_ANTHROPIC_API_KEY", "sk-test-key"),
+            ("INSPECTOR_ANTHROPIC_BASE_URL", api.base.as_str()),
+        ],
+    );
+    let b = logs(vec![log_record(
+        "s",
+        "tool_result",
+        1,
+        &[
+            ("tool_use_id", "toolu_9"),
+            ("tool_name", "Bash"),
+            ("success", "true"),
+        ],
+    )]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+    // Another session's span that names the same tool-use id, stored first.
+    let other = json!({"resourceSpans": [{
+        "resource": {"attributes": [str_attr("session.id", "s2")]},
+        "scopeSpans": [{"spans": [{
+            "traceId": "0af7651916cd43dd8448eb211c80319d", "spanId": "b7ad6b7169203332", "name": "claude_code.tool",
+            "startTimeUnixNano": "1764583100000000000", "endTimeUnixNano": "1764583101000000000",
+            "attributes": [str_attr("tool_use_id", "toolu_9"), str_attr("tool_name", "Bash")],
+            "events": [{"name": "tool.output", "timeUnixNano": "1764583101000000000",
+                "attributes": [str_attr("output", "from another session")]}],
+        }]}],
+    }]});
+    assert_eq!(post_json(srv.otlp, "/v1/traces", &other).status, 200);
+    let sp = json!({"resourceSpans": [{
+        "resource": {"attributes": [str_attr("session.id", "s")]},
+        "scopeSpans": [{"spans": [{
+            "traceId": "0af7651916cd43dd8448eb211c80319c", "spanId": "b7ad6b7169203331", "name": "claude_code.tool",
+            "startTimeUnixNano": "1764583200000000000", "endTimeUnixNano": "1764583201000000000",
+            "attributes": [str_attr("tool_use_id", "toolu_9"), str_attr("tool_name", "Bash")],
+            "events": [{"name": "tool.output", "timeUnixNano": "1764583201000000000",
+                "attributes": [str_attr("output", "Finished `dev` profile in 4.2s")]}],
+        }]}],
+    }]});
+    assert_eq!(post_json(srv.otlp, "/v1/traces", &sp).status, 200);
+    let mut ws = ws_connect(srv.ui, Some(&format!("http://127.0.0.1:{}", srv.ui)))
+        .await
+        .unwrap();
+    let snap = ws_next(&mut ws).await;
+    let id = snap["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "tool_result")
+        .unwrap()["id"]
+        .clone();
+    let ask = json!({"session": "s", "actions": [{"events": [id], "status": "succeeded"}]});
+    let r = explain_post(&srv, &ask, None, "application/json");
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["outputs_missing"], 0);
+    assert_eq!(r.json()["outputs_unread"], 0);
+    let seen = api.seen.lock().unwrap();
+    let q = seen[0].1["messages"][0]["content"].as_str().unwrap();
+    assert!(q.contains("Finished `dev` profile in 4.2s"), "{q}");
+    assert!(!q.contains("not logged"));
+    assert!(
+        !q.contains("another session"),
+        "a span of another session naming the same tool-use id is not read: {q}"
+    );
+}
+
+#[tokio::test]
+async fn an_output_codex_cut_is_told_to_the_model_and_the_page() {
+    // Past otel.tool_result.max_bytes, Codex 0.175.0 cuts the output and sends output_truncated
+    // as an OTLP bool. The model may then answer that the evidence is not enough.
+    let answer = json!({"summary": "Prints 1 to 400.", "explanation": "seq.", "risk": "insufficient", "concerns": ["the output was cut"]});
+    let api = fake_api(vec![(
+        200,
+        json!({"model": "claude-haiku-5-5", "stop_reason": "end_turn", "content": [{"type": "text", "text": answer.to_string()}], "usage": {"input_tokens": 9, "output_tokens": 3}}),
+    )]);
+    let srv = Server::start_with(
+        scratch_dir(),
+        &[
+            ("INSPECTOR_ANTHROPIC_API_KEY", "sk-test-key"),
+            ("INSPECTOR_ANTHROPIC_BASE_URL", api.base.as_str()),
+        ],
+    );
+    let mut rec = codex_record(
+        "codex.tool_result",
+        1_764_583_200_000_000_001,
+        &[
+            ("conversation.id", "conv-cut"),
+            ("tool_name", "exec_command"),
+            ("call_id", "c1"),
+            ("arguments", "{\"cmd\":\"seq 1 400\"}"),
+            (
+                "output",
+                "Output:\n1\n2\n6\n[... telemetry preview truncated ...]",
+            ),
+        ],
+    );
+    rec["attributes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"key": "output_truncated", "value": {"boolValue": true}}));
+    assert_eq!(
+        post_json(srv.otlp, "/v1/logs", &codex_logs(vec![rec])).status,
+        200
+    );
+    let id = event_ids(&srv, "conv-cut").await[0];
+    let ask = json!({"session": "conv-cut", "actions": [{"events": [id], "status": "succeeded", "exit_code": 0}]});
+    let r = explain_post(&srv, &ask, None, "application/json");
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let a = r.json();
+    assert_eq!(a["risk"], "insufficient");
+    assert_eq!(a["outputs_cut"], 1);
+    assert_eq!(a["cut"], false);
+    let seen = api.seen.lock().unwrap();
+    let q = seen[0].1["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        q.contains("\"output_cut\": \"Codex's telemetry cut this output"),
+        "{q}"
+    );
+    assert!(q.contains("answer risk \"insufficient\""), "{q}");
+    assert_eq!(
+        seen[0].1["output_config"]["format"]["schema"]["properties"]["risk"]["enum"][1],
+        "insufficient"
+    );
+}
+
+#[tokio::test]
+async fn commands_too_long_for_one_question_are_explained_in_parts_that_cover_them_all() {
+    // Two outputs of 200,000 characters: together past what one question holds, each whole on
+    // its own. Asked in two parts, one request each, whose answers come back joined.
+    let reply = |risk: &str| {
+        let answer = json!({"summary": "Prints.", "explanation": "cat.", "risk": risk, "concerns": [format!("{risk} concern")]});
+        (
+            200,
+            json!({"model": "claude-haiku-5-5", "stop_reason": "end_turn", "content": [{"type": "text", "text": answer.to_string()}], "usage": {"input_tokens": 100, "output_tokens": 10}}),
+        )
+    };
+    let api = fake_api(vec![reply("none"), reply("medium")]);
+    let srv = Server::start_with(
+        scratch_dir(),
+        &[
+            ("INSPECTOR_ANTHROPIC_API_KEY", "sk-test-key"),
+            ("INSPECTOR_ANTHROPIC_BASE_URL", api.base.as_str()),
+        ],
+    );
+    let (a, b) = ("a".repeat(200_000), "b".repeat(200_000));
+    let outputs = [a.as_str(), b.as_str(), "ok"];
+    let recs = outputs
+        .iter()
+        .enumerate()
+        .map(|(i, out)| {
+            codex_record(
+                "codex.tool_result",
+                1_764_583_200_000_000_001 + i as u64,
+                &[
+                    ("conversation.id", "conv-parts"),
+                    ("tool_name", "exec_command"),
+                    ("call_id", &format!("c{i}")),
+                    ("arguments", &format!("{{\"cmd\":\"cat f{i}\"}}")),
+                    ("output", out),
+                ],
+            )
+        })
+        .collect();
+    assert_eq!(
+        post_json(srv.otlp, "/v1/logs", &codex_logs(recs)).status,
+        200
+    );
+    let ids = event_ids(&srv, "conv-parts").await;
+    let ask = json!({"session": "conv-parts", "actions": ids.iter().map(|id| json!({"events": [id], "status": "succeeded"})).collect::<Vec<_>>()});
+    let r = explain_post(&srv, &ask, None, "application/json");
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v = r.json();
+    assert_eq!(v["risk"], "medium", "the worst of the parts");
+    assert_eq!(v["cut"], false, "no text was shortened");
+    assert_eq!(v["usage"]["input_tokens"], 200);
+    let parts = v["parts"].as_array().unwrap();
+    assert_eq!(
+        parts
+            .iter()
+            .map(|p| (p["first"].as_u64().unwrap(), p["last"].as_u64().unwrap()))
+            .collect::<Vec<_>>(),
+        [(1, 1), (2, 3)]
+    );
+    assert!(
+        v["summary"] == "Command 1: Prints. Commands 2–3: Prints.",
+        "{}",
+        v["summary"]
+    );
+    let mut concerns: Vec<String> = v["concerns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().split(':').next().unwrap().to_string())
+        .collect();
+    concerns.sort();
+    assert_eq!(concerns, ["Command 1", "Commands 2–3"]);
+    // One request per part; each output is sent whole, in one of them.
+    let seen = api.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let qs: Vec<&str> = seen
+        .iter()
+        .map(|(_, req)| req["messages"][0]["content"].as_str().unwrap())
+        .collect();
+    let holding = |t: &str| qs.iter().filter(|q| q.contains(t)).count();
+    assert_eq!((holding(&a), holding(&b), holding("cat f2")), (1, 1, 1));
+    assert!(qs.iter().all(|q| !q.contains("characters cut")));
+    assert!(
+        qs.iter().any(
+            |q| q.contains("It is command 1 of the 3 commands") && q.contains("this is part 1")
+        )
+    );
+    assert!(
+        qs.iter()
+            .any(|q| q.contains("They are commands 2–3 of the 3 commands")
+                && q.contains("this is part 2"))
+    );
+}
+
+#[tokio::test]
+async fn an_api_error_is_shown_as_the_answer() {
+    let api = fake_api(vec![(
+        401,
+        json!({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}),
+    )]);
+    let srv = Server::start_with(
+        scratch_dir(),
+        &[
+            ("INSPECTOR_ANTHROPIC_API_KEY", "bad"),
+            ("INSPECTOR_ANTHROPIC_BASE_URL", api.base.as_str()),
+            ("INSPECTOR_EXPLAIN_MODEL", "claude-sonnet-5-5"),
+        ],
+    );
+    assert!(srv.banner_has("explain  : on, with claude-sonnet-5-5"));
+    let b = logs(vec![log_record(
+        "s",
+        "tool_result",
+        1,
+        &[
+            ("tool_use_id", "u1"),
+            ("tool_name", "Bash"),
+            ("tool_input", "{\"command\":\"ls\"}"),
+        ],
+    )]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+    let id = event_ids(&srv, "s").await[0];
+    let r = explain_post(
+        &srv,
+        &json!({"session": "s", "actions": [{"events": [id]}]}),
+        None,
+        "application/json",
+    );
+    assert_eq!(r.status, 502);
+    assert_eq!(
+        r.json()["error"],
+        "API error 401 (authentication_error): invalid x-api-key Check INSPECTOR_ANTHROPIC_API_KEY."
+    );
+    assert_eq!(api.seen.lock().unwrap()[0].1["model"], "claude-sonnet-5-5");
 }

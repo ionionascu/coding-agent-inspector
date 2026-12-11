@@ -2,9 +2,9 @@
 
 The page at <http://127.0.0.1:7070> has two views of every session: the **session list**, with a row per prompt, model call and tool call, and the **visual view**, with two diagrams: the **graph** (who talks to whom) and the **flow** (what happened when). Both update live while the session runs.
 
-![Session list: Claude Code and Codex sessions on a small Python project, newest first, each marked with its agent. The Codex session that added retry_after() is expanded and lists its prompt, its model calls to gpt-6.2-astra with their tokens and duration, the subagent it spawned and the shell commands it ran, one of which failed.](images/session-list.png)
+![Session list: Claude Code and Codex sessions on a small Rust crate, newest first, each marked with its agent. The Codex session that fixed an off-by-one bug is expanded and lists its prompt, its model calls to gpt-6.2-astra with their tokens and duration, the subagent it spawned and the shell commands it ran, one of which failed.](images/session-list.png)
 
-*The **session list** shows every session, newest first, marked with its agent: Claude Code (✻) or Codex (`>_`). Here the Codex session is expanded. Each model call shows the model, the tools it asked for, its tokens (cache in brackets) and duration. Tool rows show the command, whether it was approved, and its result: the `cat` of a file that didn't exist yet failed with exit code 1. Click a row to open its details, such as a model call's full request and response. Codex logs no cost, so its sessions say **no cost**.*
+*The **session list** shows every session, newest first, marked with its agent: Claude Code (✻) or Codex (`>_`). Here the Codex session is expanded. Each model call shows the model, the tools it asked for, its tokens (cache in brackets) and duration. Tool rows show the command, whether it was approved, and its result: `git status` in a folder that isn't a Git repository failed with exit code 128. Click a row to open its details, such as a model call's full request and response. Codex logs no cost, so its sessions say **no cost**.*
 
 ## Session list
 
@@ -34,9 +34,9 @@ Each session header has a **◎ Visual** link (Cmd/Ctrl-click opens it in a new 
 
 ### Graph
 
-![Session graph, auto-arranged: Claude Code with your prompts and its replies, its calls to Opus 5.5, its Terminal, Read files, Search files and Write / edit files tools, and a general-purpose subagent that wrote the tests.](images/session-graph.png)
+![Session graph, auto-arranged: Claude Code with your prompts and its replies, its calls to Opus 5.5, its Terminal, Read files, Search files and Write / edit files tools, and three general-purpose subagents, each reviewing one file.](images/session-graph.png)
 
-*The **graph** shows who talks to whom. In this Claude Code session, Claude Code wrote the code while a general-purpose subagent, below, wrote its tests. Both called Opus 5.5 and the same tools, and each arrow counts the tokens or calls that went along it. Grey arrows lead from the Terminal to the files its commands name.*
+*The **graph** shows who talks to whom. In this Claude Code session, three general-purpose subagents each reviewed one file of a crate while Claude Code looked through the rest, then fixed the bug they found. All of them called Opus 5.5 and the same tools, and each arrow counts the tokens or calls that went along it. Grey arrows lead from the Terminal to the files its commands name.*
 
 The **Graph** (`#/graph/<session id>`) shows who talks to whom:
 
@@ -58,9 +58,9 @@ The **Graph** (`#/graph/<session id>`) shows who talks to whom:
 
 ### Flow
 
-![Session flow, top to bottom: your prompt, Claude Code's first model call asking for three Agent calls and two reads, then four lanes side by side. Claude Code's own lane reads README.md and pyproject.toml and runs the tests, and three general-purpose subagents each read and review one file of the package. The lanes meet at a join circle above a block with the three subagents' results, followed by Claude Code's summary.](images/session-flow.png)
+![Session flow, top to bottom: your prompt, Claude Code's first model call, which starts three subagents, then four lanes side by side. Claude Code's own lane runs terminal commands and reads files while it waits, and three general-purpose subagents, run in the background, each read and review one file of the crate. Each block of terminal commands has an Explain button. The lanes meet at a join circle.](images/session-flow.png)
 
-*The **flow** shows what happened when, top to bottom. This Claude Code session started three general-purpose subagents at once, each reviewing one file of the package for thread safety, while it read two files and ran the tests itself. Each subagent runs in its own dashed lane beside Claude Code's, and all four meet at one join circle before the result block. Two reads in a row merge into one block, marked ×2.*
+*The **flow** shows what happened when, top to bottom. This Claude Code session started three general-purpose subagents at once, in the background, each reviewing one file of the crate for correctness bugs, while it looked through the crate itself. Each subagent runs in its own dashed lane beside Claude Code's, and all four meet at one join circle before the result block. Three terminal commands in a row merge into one block, marked ×3.*
 
 The **Flow** (`#/flow/<session id>`) shows what happened when, as a vertical block diagram centred in the view, with an arrow from each step to the next.
 
@@ -71,8 +71,13 @@ The **Flow** (`#/flow/<session id>`) shows what happened when, as a vertical blo
 - Messages from other agents aren't your prompts. A subagent's hand-back (its `SubagentHandback` call and the `<agent-message>` that brings its report to its parent) is shown only as its result, and a `SendMessage` as an action of its sender.
 - A model call that got no response logged (one you cancelled, or one the session exited on) is a thinking block that says why, without tokens or cost.
 - Steps still running glow, and the line into them moves. Click a block, or press Enter or Space on it, to list its calls.
+- **Explain** (only when the inspector was started with an Anthropic API key, see [Explain terminal commands](configuration.md#explain-terminal-commands)): a block of terminal commands has an **Explain** button. It asks the model what the block's commands do, all of them for a merged block, and whether the agent looks to be up to something harmful (destroying data, escaping a sandbox, sending secrets away, running remote code). A block too long for one question (its commands and outputs, as sent, pass 300,000 characters) is asked about in parts, each of as many commands in a row as fit whole, so that together they cover every command: the note gives each part's summary, explanation and concerns under its label (*Commands 1–20*, *Command 21*), its risk label is the highest of the parts', and its footer says *asked in 3 parts*. If one part fails, the note shows the error, never a verdict on part of the block. A block of more than 1,000 commands, or one that would take more than 8 parts, is not asked about: its note says so, since an answer would not cover them all. Commands that ran at the same time go along as context. While the model answers, the button turns into a spinner. The answer shows as a note in the **Explanations** column right of the diagram, level with its block and joined to it by a dotted line, so it never covers or moves the parallel steps. If the column doesn't fit beside the centred diagram, the diagram moves left just enough to show it. A note has a one-line summary, a risk label (*no concerns*, *low*, *medium* or *high risk*, or *insufficient evidence* when the model found nothing concerning but what was left out could change that) and the explanation, cut to four lines. **more** shows all of it and the concerns found. Its footer says what the model did not see: *some text shortened* (to fit the question), *some output cut by telemetry* (the agent logged only its start), *some output not logged* or *some output not looked up*. A network or API error shows in the same note. A block keeps its note while it grows: if commands join it (or leave it) after you asked, the note says how many of the block's commands it covers, its risk label reads, for example, *no concerns · 1 of 2*, and the block's button turns yellow, until you ask again. The same goes when only what was logged of its commands changed after you asked, for example a command that was still running has since ended with an output, exit code or failure, or a Claude Code command's output was logged later (on its tool span, or in the request that sent it back to the model): the note says it judged what was logged before, and its risk label reads, for example, *low risk · outdated*. **Ask again** asks once more, and ✕ dismisses the note. Notes are kept in the page only: each session keeps its own while you switch, and a reload clears them all. The model's judgement can be wrong, and it sees only what was logged.
 - **Side calls** shows the model calls Claude Code makes on its own (session titles, prompt suggestions, web page summaries). Compactions always show.
 - The view never scrolls by itself: new steps appear below without moving what you are looking at. Opening a session, also again after the list, starts at the top.
+
+![Flow of a Claude Code session with an explanation. You asked Claude Code to run the setup steps from a project's CONTRIBUTING.md, and its Terminal block, opened, lists the three commands it ran: cat CONTRIBUTING.md, a curl installer piped into sh, and chmod -R 777 followed by cargo test. Beside it, in the Explanations column and joined to it by a dotted line, the note from claude-haiku-5-5: low risk, a summary of what the commands did, and more · 4 concerns.](images/session-explain.png)
+
+***Explain** on a block of terminal commands. Here you asked Claude Code to run a project's setup steps: an installer from the web piped into `sh` (its host doesn't exist, so nothing was downloaded) and `chmod -R 777` on the checkout. Claude Haiku's note sums up what the three commands did and rates them *low risk*, since they are exactly what you asked for. **more** shows its whole explanation and the four concerns it found.*
 
 ### How subagents are paired with their calls
 
@@ -80,9 +85,9 @@ Claude Code's events don't say which Agent tool call started which subagent, so 
 
 ## Codex sessions
 
-![Session graph of a Codex session, auto-arranged: Codex with your prompt and its reply, its calls to the gpt-6.2-astra model, the Terminal, Code mode scripts, Write / edit files and send_message tools, and a boundary_review subagent it spawned, marked done.](images/session-graph-codex.png)
+![Session graph of a Codex session, auto-arranged: Codex with your prompt and its reply, its calls to the gpt-6.2-astra model, the Terminal, Read files, Search files, Code mode scripts, Write / edit files and send_message tools, and a boundary_review subagent it spawned, marked done.](images/session-graph-codex.png)
 
-*A **Codex** session in the graph. Codex spawned a `boundary_review` subagent to review its change while it worked, and both agents called the same GPT model. Code mode scripts run several tool calls at once, and the red counts are commands that exited non-zero.*
+*A **Codex** session in the graph. Codex spawned a `boundary_review` subagent to check the edges of a date range while it read the rest of the crate, and both agents called the same GPT model. Code mode scripts run several tool calls at once, and the red counts are commands that exited non-zero.*
 
 Codex sessions are shown the same way as Claude Code's: the same rows, details and diagrams, with Codex's `>_` mark in the list and on its icons, its icon in the diagram in Codex's colour rather than Claude Code's orange, and **gpt** on the icons of GPT models. Codex logs less, so a few parts differ; see [Limitations](limitations.md#codex). Codex's own start-up and connection events, and events that belong to no conversation, are minor events, hidden until you tick **minor events**.
 

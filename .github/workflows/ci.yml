@@ -110,6 +110,10 @@ jobs:
           persist-credentials: false
       - run: rustup update stable --no-self-update
       - run: rustup target add ${{ matrix.target }}
+      # ring (TLS for explanations) compiles C, and cc looks for musl-gcc for a musl target.
+      - name: Install the musl C compiler
+        if: endsWith(matrix.target, '-linux-musl')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - run: cargo test --release --locked --target ${{ matrix.target }}
       - name: Test macOS release signing and notarization decisions

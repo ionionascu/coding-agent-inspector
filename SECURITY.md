@@ -8,6 +8,8 @@ Report vulnerabilities privately using **Security → Report a vulnerability** o
 
 The inspector is intended for local use on a trusted computer. It runs entirely on that computer: it receives events from the agent on a local port, stores them on disk and serves the page from another local port. It sends nothing to any other service, and the page loads nothing from the internet. The agent itself still talks to its model provider as usual.
 
+The one exception is optional. When the inspector was started with `INSPECTOR_ANTHROPIC_API_KEY`, each click on **Explain** in the flow sends one request to the Anthropic API (or `INSPECTOR_ANTHROPIC_BASE_URL`), or, for a block too long for one, one per part, at most 8. It holds the commands you picked, with their output, which can include secrets the commands printed, and their context: your prompt before them, the agent's text and the agent's name, version and OS. See [Explain terminal commands](docs/configuration.md#explain-terminal-commands). The page sends nothing without a click, answers are not stored, and the key stays in the server process. A program on your computer can also ask, without a click: see [Network exposure](#network-exposure).
+
 ## What it stores
 
 The launchers turn on full capture for the agent process they start: your prompts, the model's responses, tool arguments and output and, for Claude Code, the complete API request and response bodies. These can contain source code, file paths, shell commands, environment variables, tokens and other credentials from the session. The inspector stores all of it in plain text:
@@ -29,6 +31,7 @@ To clear the data, stop the app and delete the contents of `data/`. Deleting whi
 Keep the default loopback bindings. Both ports listen on 127.0.0.1 and accept only `Host: 127.0.0.1`, `localhost` or `[::1]` (add others with `--allow-host`). Anyone who can reach the ports can read every captured session, so binding to another address (`--host`) exposes them to that network.
 
 - The WebSocket accepts only the inspector's own page as `Origin`.
+- `POST /api/explain`, which spends the API key, accepts only JSON with the inspector's own page as `Origin`, which keeps other web pages out. `Origin` is no password: any program on the computer that can reach the port, the agents you monitor included, can send it, and so can ask for explanations billed to the key. What it can ask is limited. The server writes the whole prompt from stored events. A request names events of one session, each command's events must be of one call of a terminal tool (no file read or edit, subagent or MCP tool), and it carries no text (only event ids, each command's outcome as a fixed word, and numbers). One request to the inspector asks at most 8 questions (the parts of a block too long for one), and at most 4 questions run at once.
 - The OTLP port refuses browser requests (any `Origin` header) and content types other than `application/x-protobuf` and `application/json`. It also refuses bodies over 512 MiB, before or after decompression.
 - Raw body files are only read from inside the raw-bodies folder (`--raw-bodies-dir`, default `data/raw-bodies`), after resolving symlinks, and references to them are stored relative to that folder.
 
