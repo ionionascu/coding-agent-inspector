@@ -5,7 +5,7 @@
 
 By **Ion Ionascu** · [GitHub](https://github.com/ionionascu) · [LinkedIn](https://www.linkedin.com/in/ionionascu/)
 
-See what your coding agent is doing, live in your browser: every prompt you type, every call it makes to a model, every tool it runs and every subagent it starts, with their tokens and cost. It works with **Claude Code** and **Codex**, and runs entirely on your own computer.
+See what your coding agent is doing, live in your browser: every prompt you type, every call it makes to a model, every tool it runs and every subagent it starts, with their tokens and cost. Give it an Anthropic API key, and it can also ask Claude what a terminal command the agent ran does, and whether it looks harmful. It works with **Claude Code** and **Codex**, and runs entirely on your own computer.
 
 ![Demo: a Claude Code session that starts two subagents in parallel streams into the inspector live, row by row, then is shown as a graph of the agent, its model, tools and subagents, and as a flow from top to bottom.](docs/images/demo.gif)
 
@@ -25,12 +25,15 @@ Give Claude a prompt and its session appears in the page. For Codex, run `~/codi
 
 <table>
   <tr>
-    <td valign="top"><a href="docs/images/session-graph.png"><img src="docs/images/session-graph.png" width="400" alt="Session graph of a Claude Code session: Claude Code, its calls to Opus 5.5, its tools, and a general-purpose subagent that wrote the tests."></a><br><sub><b>Graph:</b> who talks to whom, with tokens and calls on every arrow.</sub></td>
+    <td valign="top"><a href="docs/images/session-graph.png"><img src="docs/images/session-graph.png" width="400" alt="Session graph of a Claude Code session: Claude Code, its calls to Opus 5.5, its tools, and three general-purpose subagents that each reviewed one file."></a><br><sub><b>Graph:</b> who talks to whom, with tokens and calls on every arrow.</sub></td>
     <td valign="top"><a href="docs/images/session-flow.png"><img src="docs/images/session-flow.png" width="400" alt="Session flow, top to bottom: three general-purpose subagents in their own lanes beside Claude Code, joining at one result block."></a><br><sub><b>Flow:</b> what happened when, with parallel subagents in lanes side by side.</sub></td>
   </tr>
   <tr>
-    <td valign="top"><a href="docs/images/session-list.png"><img src="docs/images/session-list.png" width="400" alt="Session list with Claude Code and Codex sessions, one Codex session expanded to show its model calls, subagent and shell commands."></a><br><sub><b>Session list:</b> every prompt, model call and tool call, with tokens, cost and duration.</sub></td>
+    <td valign="top"><a href="docs/images/session-list.png"><img src="docs/images/session-list.png" width="400" alt="Session list with Claude Code and Codex sessions, the Codex session expanded to show its model calls, subagent and shell commands."></a><br><sub><b>Session list:</b> every prompt, model call and tool call, with tokens, cost and duration.</sub></td>
     <td valign="top"><a href="docs/images/session-graph-codex.png"><img src="docs/images/session-graph-codex.png" width="400" alt="Session graph of a Codex session: Codex, its GPT model, its tools and a boundary_review subagent."></a><br><sub><b>Codex:</b> the same views for Codex, here with a reviewer subagent.</sub></td>
+  </tr>
+  <tr>
+    <td valign="top" colspan="2"><a href="docs/images/session-explain.png"><img src="docs/images/session-explain.png" width="600" alt="Session flow with an explanation: Claude Code ran a project's setup steps, a curl installer piped into sh and chmod -R 777 on the checkout, and Claude Haiku's note beside the block sums up what the commands did, rates them low risk because you asked for them, and has 4 concerns behind its more button."></a><br><sub><b>Explain:</b> with an Anthropic API key, Claude Haiku says what a run of terminal commands did and whether it looks harmful.</sub></td>
   </tr>
 </table>
 
