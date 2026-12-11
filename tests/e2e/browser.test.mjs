@@ -1376,6 +1376,25 @@ test('Explain asks the model about terminal commands and shows its answer in a n
     await waitFor(`${note6}?.querySelector('.fn-risk')?.textContent === 'no concerns'`, 'the answer about the ended command');
     assert.equal(await page.evaluate(`${note6}.classList.contains('changed')`), false);
 
+    // Its output comes in later, in the request that sends its result back to the model: the
+    // note judged the command without it, until asked again (the server lists the result's key
+    // in the body's summary, and the page finds it there).
+    const raw6 = path.join(dir, 'raw-bodies');
+    fs.mkdirSync(raw6, { recursive: true });
+    fs.writeFileSync(path.join(raw6, 'rb-b6.request.json'), JSON.stringify({ model: 'claude-opus-5-5', messages: [
+      { role: 'user', content: 'Deploy it' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'b6', name: 'Bash', input: { command: 'make deploy' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'b6', content: 'make: *** [deploy] Error 2', is_error: true }] }] }));
+    await post([rec(sid, 'api_request_body', t6 + 3500, { request_body_id: 'rb-b6', ...opus, body_ref: path.join(raw6, 'rb-b6.request.json') })]);
+    await waitFor(`${note6}?.classList.contains('changed')`, 'the note marked stale once the output came in');
+    assert.equal(await page.evaluate(`${note6}.querySelector('.fn-risk').textContent`), 'no concerns · outdated');
+    await page.evaluate(`${btn('t:b6')}.click()`);
+    for (let i = 0; asked.length < 7; i++) { assert.ok(i < 200, 'asked again with the output'); await sleep(50); }
+    assert.match(asked[6].body.messages[0].content, /\[deploy\] Error 2/);
+    held.shift()(200, { model: 'claude-haiku-5-5', stop_reason: 'end_turn', usage: { input_tokens: 400, output_tokens: 40 },
+      content: [{ type: 'text', text: JSON.stringify({ summary: 'A deploy that failed.', explanation: 'make failed.', risk: 'none', concerns: [] }) }] });
+    await waitFor(`${note6}?.querySelector('.fn-risk')?.textContent === 'no concerns' && !${note6}.classList.contains('changed')`, 'the answer with the output');
+
     // A reload clears the notes.
     await page.send('Page.reload');
     await waitFor(`!!${btn('t:b1')}`, 'the flow again');

@@ -7,7 +7,7 @@
 //! model, found by the tool-use id, both in the commands' own session), and asks the model a
 //! fixed question with a fixed system prompt. The page sends no text at all, only event ids,
 //! each command's outcome as a fixed word, and numbers; the events must be of the session shown
-//! and bound to their calls (see `question`), and every other fact (the agent, its role and
+//! and bound to their calls of terminal tools (see `question`), and every other fact (the agent, its role and
 //! task, the models, when each command started) is read from them. So this is no open proxy,
 //! also for a program that posts here itself, which the Origin check can't keep out.
 //!
@@ -686,8 +686,9 @@ fn agent_of(e: &Event) -> Option<String> {
 
 /// A Codex subagent thread and the thread that spawned it, as one event tells (`threadLink` in
 /// assets/codex.js): the spawn message names both, a subagent's event its parent conversation.
+/// Like the page, it reads only events named `codex.*`.
 fn thread_link(e: &Event) -> Option<(&str, &str)> {
-    if !crate::model::is_codex(&e.name, &e.resource) {
+    if !e.name.starts_with("codex.") {
         return None;
     }
     if e.name == "codex.agent_communication"
@@ -707,29 +708,39 @@ fn thread_link(e: &Event) -> Option<(&str, &str)> {
     (child != parent).then_some((child, parent))
 }
 
-/// The sessions a question about `session` may draw on: it, and the Codex threads it spawned at
-/// any depth, which the page shows inside it.
-fn sessions_of(store: &Store, session: &str) -> HashSet<String> {
-    let mut kids: HashMap<String, Vec<String>> = HashMap::new();
+/// Each Codex thread's parent, by the links the page accepts (`addEvents` and `linkThread` in
+/// assets/index.html), so the server and the list agree on what a session holds: in the order
+/// they arrived (`received_ms`, then `ingest_seq`, then time and id), the first link for each
+/// thread, none that would close a loop. (The page skips `ingest_seq` when an event has none, 0
+/// here; events of one millisecond are all stored before it was kept or all after, so both
+/// orders agree.)
+fn thread_parents(store: &Store) -> HashMap<String, String> {
     store.with_events(|evs| {
-        for e in evs {
-            if let Some((child, parent)) = thread_link(e) {
-                kids.entry(parent.to_string())
-                    .or_default()
-                    .push(child.to_string());
+        let mut links: Vec<(&Arc<Event>, &str, &str)> = evs
+            .iter()
+            .filter_map(|e| thread_link(e).map(|(child, parent)| (e, child, parent)))
+            .collect();
+        links.sort_by_key(|(e, ..)| (e.received_ms, e.ingest_seq, e.ts_ms, e.id));
+        let mut parents = HashMap::new();
+        for (_, child, parent) in links {
+            if !parents.contains_key(child) && root_thread(&parents, parent) != child {
+                parents.insert(child.to_string(), parent.to_string());
             }
         }
-    });
-    let mut found = HashSet::from([session.to_string()]);
-    let mut todo = vec![session.to_string()];
-    while let Some(s) = todo.pop() {
-        for child in kids.get(&s).into_iter().flatten() {
-            if found.insert(child.clone()) {
-                todo.push(child.clone());
-            }
-        }
+        parents
+    })
+}
+
+/// The thread a thread's events are shown in (`rootThread` in assets/index.html): its topmost
+/// ancestor.
+fn root_thread<'a>(parents: &'a HashMap<String, String>, mut thread: &'a str) -> &'a str {
+    let mut seen = HashSet::from([thread]);
+    while let Some(p) = parents.get(thread)
+        && seen.insert(p)
+    {
+        thread = p;
     }
-    found
+    thread
 }
 
 /// Whether `e` is a prompt of yours, as `yourPrompt` in assets/graph.js tells: not a subagent's
@@ -816,8 +827,11 @@ pub type BodyReader<'a> =
 ///
 /// The events are bound before anything is read from them, so a caller can only ask about what
 /// the page shows for one block:
-/// - every event is of the session shown (`Ask::session`), or of a Codex thread it spawned;
-/// - each command's events are tool call events of one call (one tool-use id) in one session;
+/// - every event is of the session shown (`Ask::session`), or of a Codex thread it spawned (by
+///   the thread links the page accepts, `thread_parents`);
+/// - each command's events are tool call events of one call (one tool-use id) in one session,
+///   each naming a tool the page draws as a terminal (`effects::terminal_tool`), as it asks
+///   only about those;
 /// - all the commands, the block's and those beside them, are of one agent in one session;
 /// - a turn's response is a response of that agent, logged before its last command;
 /// - your prompt is a prompt of yours, logged before the last command; the task, a tool call.
@@ -851,14 +865,10 @@ pub async fn questions(
     {
         return Err(format!("a command names turn {t} of {}", ask.turns.len()));
     }
-    // The sessions shown, read only when an event is of another one than the session itself.
-    let mut family: Option<HashSet<String>> = None;
-    let mut shown = |e: &Event| {
-        e.session_id == ask.session
-            || family
-                .get_or_insert_with(|| sessions_of(store, &ask.session))
-                .contains(&e.session_id)
-    };
+    // Whether the page shows an event in the session asked about: it is of that session, or of a
+    // Codex thread it spawned at any depth, and that session is no thread of another.
+    let parents = thread_parents(store);
+    let shown = |e: &Event| root_thread(&parents, &e.session_id) == ask.session;
     let get = |id: u64| store.get(id).ok_or_else(|| format!("no event {id}"));
     let call = |a: &AskAction| -> Result<Vec<Arc<Event>>, String> {
         if a.events.is_empty() || a.events.len() > MAX_EVENTS_PER_ACTION {
@@ -871,6 +881,12 @@ pub async fn questions(
             .collect::<Result<_, _>>()?;
         if let Some(e) = evs.iter().find(|e| !CALL_EVENTS.contains(&e.name.as_str())) {
             return Err(format!("event {} is no tool call", e.id));
+        }
+        // Only terminal commands, as the page offers them (`isTerminal` in assets/flow.js), the
+        // commands beside the block's too: a program that posts here itself can't have another
+        // tool's input and output sent. Every event of the call names such a tool.
+        if let Some(e) = evs.iter().find(|e| !crate::effects::terminal_tool(e)) {
+            return Err(format!("event {} is no terminal command", e.id));
         }
         // One event, given once or more, is one call; several must all name the same call.
         let ids: HashSet<Option<&str>> = evs.iter().map(|e| call_id(e)).collect();
@@ -3447,6 +3463,216 @@ mod tests {
             assert_eq!(agent_of(&with(id)).unwrap(), id);
         }
         assert_eq!(agent_of(&ev(0, "tool_result", 1, json!({}))), None);
+    }
+
+    /// Only terminal commands are asked about, as the page offers them, also beside the block:
+    /// a program that posts here itself can't have another tool's input and output sent.
+    #[tokio::test]
+    async fn only_terminal_commands_are_asked_about() {
+        let call = |name: &str, id: &str, attrs: Value| {
+            let mut a = json!({"tool_use_id": id, "call_id": id});
+            a.as_object_mut()
+                .unwrap()
+                .extend(attrs.as_object().unwrap().clone());
+            ev(0, name, 100, a)
+        };
+        let tool = |t: &str| json!({"tool_name": t});
+        let terminal = [
+            "Bash",
+            "PowerShell",
+            "BashOutput",
+            "KillShell",
+            "KillBash",
+            "Monitor",
+            "exec_command",
+            "write_stdin",
+            "shell",
+            "local_shell",
+            "shell_command",
+            "container.exec",
+            "unified_exec",
+        ];
+        let mut events: Vec<Event> = terminal
+            .iter()
+            .enumerate()
+            .map(|(i, t)| call("tool_result", &format!("ok{i}"), tool(t)))
+            .collect();
+        let n = events.len();
+        events.extend([
+            // n, n+1: a Read call; n+2: an Agent call; n+3: an MCP tool.
+            call("tool_decision", "r", tool("Read")),
+            call("tool_result", "r", tool("Read")),
+            call("tool_result", "g", tool("Agent")),
+            call("tool_result", "m", tool("mcp__srv__run")),
+            // n+4: a Codex MCP server's tool named like a terminal one; n+5: one naming no tool.
+            call(
+                "codex.tool_result",
+                "x",
+                json!({"tool_name": "exec_command", "mcp_server": "srv"}),
+            ),
+            call("tool_result", "z", json!({})),
+            // n+6, n+7: a call whose decision names Bash and whose result names Read.
+            call("tool_decision", "mix", tool("Bash")),
+            call("tool_result", "mix", tool("Read")),
+            // n+8: a Claude Code span of a Bash call; n+9, a Codex call of an empty MCP server.
+            call("claude_code.tool", "sp", tool("Bash")),
+            call(
+                "codex.tool_result",
+                "y",
+                json!({"tool_name": "exec_command", "mcp_server": ""}),
+            ),
+        ]);
+        let (_t, store) = store_with(events).await;
+        let ids: Vec<u64> = store.with_events(|evs| evs.iter().map(|e| e.id).collect());
+        let read = reader(HashMap::new());
+        let ask = |actions: &[&[usize]], alongside: &[&[usize]]| Ask {
+            actions: actions
+                .iter()
+                .map(|a| action(&a.iter().map(|i| ids[*i]).collect::<Vec<_>>()))
+                .collect(),
+            alongside: alongside
+                .iter()
+                .map(|a| action(&a.iter().map(|i| ids[*i]).collect::<Vec<_>>()))
+                .collect(),
+            ..base()
+        };
+        for (actions, alongside, refused) in [
+            (vec![vec![n, n + 1]], vec![], n),
+            (vec![vec![0]], vec![vec![n, n + 1]], n),
+            (vec![vec![n + 2]], vec![], n + 2),
+            (vec![vec![n + 3]], vec![], n + 3),
+            (vec![vec![n + 4]], vec![], n + 4),
+            (vec![vec![n + 5]], vec![], n + 5),
+            (vec![vec![n + 6, n + 7]], vec![], n + 7),
+            (vec![vec![0]], vec![vec![n + 6, n + 7]], n + 7),
+        ] {
+            let a: Vec<&[usize]> = actions.iter().map(Vec::as_slice).collect();
+            let b: Vec<&[usize]> = alongside.iter().map(Vec::as_slice).collect();
+            assert_eq!(
+                question(&ask(&a, &b), &store, &read).await.err(),
+                Some(format!("event {} is no terminal command", ids[refused])),
+                "{actions:?} {alongside:?}"
+            );
+        }
+        for i in (0..n).chain([n + 8, n + 9]) {
+            assert_eq!(
+                question(&ask(&[&[i]], &[&[0]]), &store, &read).await.err(),
+                None,
+                "{i}"
+            );
+        }
+    }
+
+    /// The threads a session holds follow the links the page accepts (`linkThread` in
+    /// assets/index.html): the first to arrive for each thread, none that would close a loop.
+    #[tokio::test]
+    async fn a_session_holds_the_codex_threads_the_page_shows_in_it() {
+        let codex = |name: &str, session: &str, received: i64, ts: i64, attrs: Value| {
+            let mut e = ev(0, name, ts, attrs);
+            e.session_id = session.into();
+            e.received_ms = received;
+            e.resource = json!({"service.name": "codex_exec"})
+                .as_object()
+                .unwrap()
+                .clone();
+            e
+        };
+        let spawn = |from: &str, to: &str, received: i64, ts: i64| {
+            codex(
+                "codex.agent_communication",
+                from,
+                received,
+                ts,
+                json!({"kind": "spawn", "sender_thread_id": from, "receiver_thread_id": to}),
+            )
+        };
+        let command = |thread: &str, call: &str| {
+            codex(
+                "codex.tool_result",
+                thread,
+                500,
+                500,
+                json!({"call_id": call, "tool_name": "exec_command", "output": "ok"}),
+            )
+        };
+        let (_t, store) = store_with(vec![
+            // t1: s2 spawned it first by arrival, though s1's link names an earlier time.
+            spawn("s2", "t1", 100, 100),
+            spawn("s1", "t1", 200, 50),
+            // t2: two links of one millisecond; the one the store took first wins.
+            spawn("s2", "t2", 300, 300),
+            spawn("s1", "t2", 300, 300),
+            // t3 is s1's, t4 is t3's. t6 spawns t7, then t7 names t6 its child: a loop, ignored.
+            spawn("s1", "t3", 400, 400),
+            spawn("t3", "t4", 410, 410),
+            spawn("t6", "t7", 420, 420),
+            spawn("t7", "t6", 425, 425),
+            // t5: a link of an event not named codex.* is none, as on the page, even from Codex.
+            codex(
+                "agent_response",
+                "t5",
+                430,
+                430,
+                json!({"conversation.id": "t5", "parent.conversation.id": "s1"}),
+            ),
+            command("t1", "c1"),
+            command("t2", "c2"),
+            command("t4", "c4"),
+            command("t5", "c5"),
+            command("s1", "c6"),
+            command("t6", "c7"),
+            command("t7", "c8"),
+        ])
+        .await;
+        let parents = thread_parents(&store);
+        assert_eq!(root_thread(&parents, "t1"), "s2");
+        assert_eq!(root_thread(&parents, "t2"), "s2");
+        assert_eq!(root_thread(&parents, "t4"), "s1");
+        assert_eq!(root_thread(&parents, "t3"), "s1");
+        assert_eq!(root_thread(&parents, "t5"), "t5");
+        assert_eq!(root_thread(&parents, "t6"), "t6");
+        assert_eq!(root_thread(&parents, "t7"), "t6");
+        let ids: HashMap<String, u64> = store.with_events(|evs| {
+            evs.iter()
+                .filter_map(|e| Some((str_attr(e, "call_id")?.to_string(), e.id)))
+                .collect()
+        });
+        let read = reader(HashMap::new());
+        let asked = |session: &str, call: &str| Ask {
+            session: session.into(),
+            actions: vec![action(&[ids[call]])],
+            ..Ask::default()
+        };
+        for (session, call) in [
+            ("s1", "c1"),
+            ("s1", "c2"),
+            ("s1", "c5"),
+            ("t3", "c4"),
+            ("t7", "c8"),
+        ] {
+            assert_eq!(
+                question(&asked(session, call), &store, &read)
+                    .await
+                    .unwrap_err(),
+                format!("event {} is not of session {session}", ids[call]),
+                "{session} {call}"
+            );
+        }
+        for (session, call) in [
+            ("s2", "c1"),
+            ("s2", "c2"),
+            ("s1", "c4"),
+            ("t5", "c5"),
+            ("s1", "c6"),
+            ("t6", "c7"),
+            ("t6", "c8"),
+        ] {
+            assert_eq!(
+                question(&asked(session, call), &store, &read).await.err(),
+                None,
+                "{session} {call}"
+            );
+        }
     }
 
     #[tokio::test]

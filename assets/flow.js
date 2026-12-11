@@ -197,6 +197,8 @@ const Flow = (() => {
     const out = { root, blocks, steps: stepsN, agents: ctx.agents.size, noCost: ctx.noCost };
     Object.defineProperty(out, 'ctx', { value: ctx });
     Object.defineProperty(out, 'sid', { value: s.id });
+    // The session's events as stored, spans and request bodies included (see `outputSources`).
+    Object.defineProperty(out, 'events', { value: s.events });
     return out;
   }
 
@@ -633,12 +635,79 @@ const Flow = (() => {
   const notesOf = sid => { if (!F.notes.has(sid)) F.notes.set(sid, new Map()); return F.notes.get(sid); };
   // The evidence an answer for block `id` of flow model `m` rests on: the question the page sends
   // for it, as one string (its events, each command's outcome, exit code and duration, the turns,
-  // the prompt and the commands alongside). A command still running when asked about keeps its
-  // id once it ends, but its output, exit code or failure changes this. Null when nothing can be
-  // asked for the block.
+  // the prompt and the commands alongside), and where the server reads each command's output
+  // (`outputSources`). A command still running when asked about keeps its id once it ends, but
+  // its output, exit code or failure changes this, as does an output logged later on its tool
+  // span or in a request body. Null when nothing can be asked for the block.
   function evidence(m, id) {
     const ask = m && askFor(m, id);
-    return ask ? JSON.stringify(ask) : null;
+    return ask ? JSON.stringify({ ask, outputs: outputSources(m, ask) }) : null;
+  }
+  // FNV-1a (64 bits) of a text's UTF-8 bytes, in hex: `fnv64` in src/model.rs.
+  function fnv64(text) {
+    let h = 0xcbf29ce484222325n;
+    const byte = b => { h = ((h ^ BigInt(b)) * 0x100000001b3n) & 0xffffffffffffffffn; };
+    for (const ch of String(text)) {
+      const c = ch.codePointAt(0);
+      if (c < 0x80) byte(c);
+      else if (c < 0x800) { byte(0xc0 | c >> 6); byte(0x80 | c & 63); }
+      else if (c < 0x10000) { byte(0xe0 | c >> 12); byte(0x80 | c >> 6 & 63); byte(0x80 | c & 63); }
+      else { byte(0xf0 | c >> 18); byte(0x80 | c >> 12 & 63); byte(0x80 | c >> 6 & 63); byte(0x80 | c & 63); }
+    }
+    return h.toString(16).padStart(16, '0');
+  }
+  // The key a request body's summary lists for the result of tool call `id`: `tool_result_key`
+  // in src/model.rs.
+  const resultKey = id => fnv64('r:' + id);
+  const flagOn = v => v === true || v === 'true';
+  // Per flow model, its tool spans that carry an output and its request bodies, read once.
+  const outputIndex = new WeakMap();
+  function outputsOf(m) {
+    let ix = outputIndex.get(m);
+    if (ix) return ix;
+    ix = { byId: new Map(), spans: new Map(), bodies: [] };
+    for (const e of m.events) {
+      ix.byId.set(e.id, e);
+      const a = e.attrs;
+      if (e.kind === 'span' && e.name === 'claude_code.tool') {
+        const tid = a.tool_use_id || a['gen_ai.tool.call.id'];
+        const out = (e.span?.events || []).find(x => x?.name === 'tool.output' && typeof x.attrs?.output === 'string');
+        if (tid && out) {
+          if (!ix.spans.has(tid)) ix.spans.set(tid, []);
+          ix.spans.get(tid).push({ e, whole: !flagOn(out.attrs.output_truncated) });
+        }
+      } else if (e.name === 'api_request_body' && e.has_payload !== false && e.summary?.unparsed !== true) {
+        ix.bodies.push(e);
+      }
+    }
+    const order = (x, y) => x.ts_ms - y.ts_ms || x.id - y.id;
+    for (const l of ix.spans.values()) l.sort((x, y) => order(x.e, y.e));
+    ix.bodies.sort(order);
+    outputIndex.set(m, ix);
+    return ix;
+  }
+  // Where the server reads each asked command's output from, beside the command's own events
+  // (`output` in src/explain.rs), so that one logged after a note was asked for makes it stale:
+  // for a Claude Code command (whose own events carry no output), the first tool span of its
+  // session with a `tool.output` event, and, unless that output is whole, the first request body
+  // of its session from the command's start whose summary lists the result's key, or lists no
+  // keys (then only reading it tells). The ids of those events, in the order of the commands;
+  // none for a command whose output its own events carry (Codex's).
+  function outputSources(m, ask) {
+    const ix = outputsOf(m);
+    return [...ask.actions, ...ask.alongside].map(act => {
+      const evs = act.events.map(id => ix.byId.get(id)).filter(Boolean);
+      const a = evs.map(e => e.attrs);
+      const tid = a.map(x => x.tool_use_id || x['gen_ai.tool.call.id'] || x.call_id).find(Boolean);
+      if (!evs.length || !tid || a.some(x => typeof x.output === 'string' && x.output !== '')) return null;
+      const sid = evs[0].session_id, from = Math.min(...evs.map(e => e.ts_ms));
+      const span = (ix.spans.get(tid) || []).find(x => x.e.session_id === sid);
+      if (span?.whole) return [span.e.id, null];
+      const key = resultKey(tid);
+      const body = ix.bodies.find(e => e.session_id === sid && e.ts_ms >= from
+        && (!Array.isArray(e.summary?.keys) || e.summary.keys.includes(key)));
+      return [span?.e.id ?? null, body?.id ?? null];
+    });
   }
   // How a note's commands (`acts`, the ids of the block's commands when it was asked for) compare
   // with its block's now (`now`, the block view's `acts`). A block keeps its id while it grows, so
@@ -699,7 +768,7 @@ const Flow = (() => {
       scheduleRender();
       return;
     }
-    const note = { state: 'busy', open: false, model: S.explain?.model || '', acts, ev: JSON.stringify(ask) };
+    const note = { state: 'busy', open: false, model: S.explain?.model || '', acts, ev: evidence(m, id) };
     notes.set(id, note);
     scheduleRender();
     let r;
@@ -983,5 +1052,5 @@ const Flow = (() => {
   }
 
   return { L, NOTE, MAX_BRANCHES, isSide, counted, steps, build, cluster, parallel, mergeUnits, layout, elbow, blockHeight, textLines, render, leave, toggle,
-    isTerminal, peers, statusOf, askFor, explain, dismiss, toggleNote, placeNotes, noteHeight, needsMore, coverage, evidence, F };
+    isTerminal, peers, statusOf, askFor, explain, dismiss, toggleNote, placeNotes, noteHeight, needsMore, coverage, evidence, outputSources, fnv64, F };
 })();

@@ -1087,6 +1087,17 @@ const CODEX_TERMINAL: &[&str] = &[
     "unified_exec",
 ];
 
+/// Whether a tool event is of a tool the page draws as a terminal (the Terminal group of
+/// `TOOL_GROUPS` in assets/graph.js): one that runs a command, or Codex's `write_stdin`, which
+/// writes to one still running. Not an MCP server's tool of the same name (Codex names its
+/// server in `mcp_server`), which the page draws as its server's.
+pub fn terminal_tool(e: &Event) -> bool {
+    let a = &e.attrs;
+    a.get("tool_name").and_then(Value::as_str).is_some_and(|t| {
+        CLAUDE_TERMINAL.contains(&t) || CODEX_TERMINAL.contains(&t) || t == "write_stdin"
+    }) && a.get("mcp_server").is_none_or(|v| v.is_null() || v == "")
+}
+
 /// A JSON object, logged as text or as an object.
 fn object(v: Option<&Value>) -> Option<Map<String, Value>> {
     match v? {
@@ -1140,6 +1151,27 @@ mod tests {
     use super::*;
     use crate::rules::Example;
     use serde_json::json;
+
+    /// The server's terminal tools are the page's Terminal group (`TOOL_GROUPS` in
+    /// assets/graph.js), so `/api/explain` takes the commands the page offers, and only those.
+    #[test]
+    fn terminal_tools_are_the_pages() {
+        let js = include_str!("../assets/graph.js");
+        let start = js.find("['terminal', 'Terminal', 'terminal', [").unwrap();
+        let group = &js[start..start + js[start..].find("]]").unwrap()];
+        let names: Vec<&str> = group.split('\'').skip(7).step_by(2).collect();
+        assert_eq!(
+            (names.first(), names.last()),
+            (Some(&"Bash"), Some(&"unified_exec"))
+        );
+        let tool = |t: &str| event("log", "tool_result", json!({"tool_name": t}));
+        for t in &names {
+            assert!(terminal_tool(&tool(t)), "{t}");
+        }
+        for t in ["Read", "Agent", "exec", "apply_patch", "mcp__x__Bash", ""] {
+            assert!(!terminal_tool(&tool(t)), "{t}");
+        }
+    }
 
     fn sorted(v: &[String]) -> Vec<String> {
         let mut v = v.to_vec();

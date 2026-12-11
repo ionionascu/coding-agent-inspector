@@ -1538,6 +1538,10 @@ mod tests {
         // FNV-1a test vectors.
         assert_eq!(fnv64(b""), "cbf29ce484222325");
         assert_eq!(fnv64(b"a"), "af63dc4c8601ec8c");
+        // The page computes the same keys to tell which request body holds a tool's result
+        // (`fnv64` in assets/flow.js, tested with these values in tests/js/explain.test.mjs).
+        assert_eq!(tool_result_key("toolu_1"), "97f6b6efe94fdc36");
+        assert_eq!(tool_result_key("toolu_é€😀"), "04169ecccd35f828");
     }
 
     #[test]

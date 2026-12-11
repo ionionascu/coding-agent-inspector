@@ -4,7 +4,7 @@
 // answer, an error, more text, asking again and dismissing.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { load, log, session, reset, fakeDom } from './harness.mjs';
+import { load, log, span, session, reset, fakeDom } from './harness.mjs';
 
 const NOW = 1_800_000_000_000;
 const T = s => NOW - 60_000 + s * 1000;
@@ -260,6 +260,12 @@ test('a Codex command is asked about with Codex\'s model and its last words befo
   assert.deepEqual(plain(ask.actions[0].events), [104, 105]);
   assert.equal(ask.actions[0].status, 'failed');
   assert.equal(ask.actions[0].exit_code, 2);
+  assert.deepEqual(plain(app.Flow.outputSources(m, ask)), [null], 'Codex logs the output with the command');
+  // While it runs, nothing has its output yet: no span or body holds a Codex command's.
+  const run = { id: 'root', events: evs.slice(0, 5), dirty: true };
+  app.buildSession(run);
+  const mr = app.Flow.build(run);
+  assert.deepEqual(plain(app.Flow.outputSources(mr, app.Flow.askFor(mr, blocks(mr.root).find(x => x.kind === 'tool').id))), [[null, null]]);
 });
 
 test('a command\'s outcome is sent as a fixed word, and its exit code as a number', () => {
@@ -1081,7 +1087,9 @@ test('the evidence of a block is what the page would ask about it, and none for 
   await tick();
   p.draw();
   const { Flow } = p.pg, m = Flow.F.model;
-  assert.equal(Flow.evidence(m, 't:b1'), JSON.stringify(Flow.askFor(m, 't:b1')));
+  const ask = Flow.askFor(m, 't:b1');
+  assert.equal(Flow.evidence(m, 't:b1'), JSON.stringify({ ask, outputs: Flow.outputSources(m, ask) }));
+  assert.deepEqual(plain(Flow.outputSources(m, ask)), [[null, null]], 'no output logged anywhere yet');
   assert.equal(Flow.evidence(m, 'm:r1'), null, 'a thinking block');
   assert.equal(Flow.evidence(m, 't:none'), null, 'no such block');
   assert.equal(Flow.evidence(null, 't:b1'), null, 'no session shown');
@@ -1104,3 +1112,105 @@ test('a stale note of several commands says so of them all', async () => {
     'What was logged of these commands changed after you asked (an output, exit code or failure came in): this judged what was logged before. Ask again to judge them as logged now.');
   assert.equal(p.note().findAll('fn-risk')[0].textContent, 'medium risk · outdated');
 });
+
+// ------------------------------------------------------------------ outputs logged after the command
+// The server reads a Claude Code command's output from its tool span (tool.output) or from the
+// first request body that sent its result back (src/explain.rs): either can come after the note.
+
+// A request body whose summary lists content keys (`keys`, see summarize in src/model.rs).
+const body = (s, keys, o = {}) => ({ ...log('api_request_body', { request_body_id: 'rb' + s }, { ts: T(s), session: 'f1', ...o }), has_payload: true,
+  ...(keys ? { summary: { keys } } : {}) });
+// A Claude Code tool span with a tool.output span event.
+const outSpan = (s, id, truncated) => ({ ...span('claude_code.tool', { tool_use_id: id, tool_name: 'Bash' }, { ts: T(s), session: 'f1' }),
+  span: { trace_id: 't', span_id: 'sp' + id + s, parent_span_id: '', events: [{ name: 'tool.output',
+    attrs: { output: 'done', ...(truncated ? { output_truncated: 'true', output_original_length: '90000' } : {}) } }] } });
+
+test('the key of a tool result is the one the server lists in a request body summary', () => {
+  const { Flow } = load({ now: NOW });
+  // FNV-1a test vectors, and keys tool_result_key gives (see fnv64_known_values in src/model.rs).
+  assert.equal(Flow.fnv64(''), 'cbf29ce484222325');
+  assert.equal(Flow.fnv64('a'), 'af63dc4c8601ec8c');
+  assert.equal(Flow.fnv64('r:toolu_1'), '97f6b6efe94fdc36');
+  assert.equal(Flow.fnv64('r:toolu_é€😀'), '04169ecccd35f828', 'UTF-8 bytes, up to four a character');
+});
+
+test('a command\'s output sources are its first span with an output and, unless that is whole, the first body that holds its result', () => {
+  const app = load({ now: NOW });
+  const { Flow } = app;
+  const key = Flow.fnv64('r:b1'), other = Flow.fnv64('r:zz');
+  const base = [
+    log('user_prompt', { prompt: 'go' }, { ts: T(0), session: 'f1' }),
+    log('api_request', { request_id: 'r1', model: OPUS, duration_ms: 1000, query_source: 'repl_main_thread' }, { ts: T(2), session: 'f1' }),
+    ...tool(3, 4, 'b1', 'Bash', { full_command: 'make' }, { rq: 'r1' }, { session: 'f1' }),
+  ];
+  const sources = extra => {
+    const m = Flow.build(session(app, [...base, ...extra]));
+    const ask = Flow.askFor(m, 't:b1');
+    // The id of the body sent at `s` seconds, and of the span.
+    const rb = s => m.events.find(e => e.attrs?.request_body_id === 'rb' + s).id;
+    const sp = s => m.events.find(e => e.kind === 'span' && e.ts_ms === T(s)).id;
+    return { m, got: plain(Flow.outputSources(m, ask)), rb, sp };
+  };
+  // Nothing yet; bodies before the command, of no key of it, unparsed or without a file are none.
+  let r = sources([body(1, [key]), body(5, [other]), { ...body(6, [key]), summary: { keys: [key], unparsed: true } },
+    { ...body(7, [key]), has_payload: false }]);
+  assert.deepEqual(r.got, [[null, null]]);
+  // The first body that holds the result; a later one that sends it again changes nothing.
+  r = sources([body(9, [key]), body(6, [other, key]), body(12, [key])]);
+  assert.deepEqual(r.got, [[null, r.rb(6)]], 'the earliest by time');
+  // A body without keys (stored by an older inspector) may hold it: only reading it tells.
+  r = sources([body(6), body(9, [key])]);
+  assert.deepEqual(r.got, [[null, r.rb(6)]]);
+  // A whole output on the span needs no body; a cut one is looked for whole in the bodies.
+  r = sources([outSpan(5, 'b1'), body(6, [key])]);
+  assert.deepEqual(r.got, [[r.sp(5), null]]);
+  r = sources([outSpan(5, 'b1', true), body(6, [key])]);
+  assert.deepEqual(r.got, [[r.sp(5), r.rb(6)]]);
+  // The first span by time; a span that names the call by gen_ai.tool.call.id counts too.
+  r = sources([outSpan(6, 'b1', true), outSpan(5, 'b1'), body(7, [key])]);
+  assert.deepEqual(r.got, [[r.sp(5), null]]);
+  const genAi = { ...outSpan(5, 'b1'), attrs: { 'gen_ai.tool.call.id': 'b1', tool_name: 'Bash' } };
+  r = sources([genAi]);
+  assert.deepEqual(r.got, [[r.sp(5), null]]);
+  // Of two bodies of one millisecond, the one stored first.
+  const early = body(6, [key]), late = { ...body(6, [key]), attrs: { request_body_id: 'rb6-again' } };
+  r = sources([late, early]);
+  assert.deepEqual(r.got, [[null, early.id]]);
+  // A span of another call (a command of its own), of another session, or with no output is
+  // none of b1's.
+  const bare = span('claude_code.tool', { tool_use_id: 'b1', tool_name: 'Bash' }, { ts: T(5), session: 'f1' });
+  r = sources([outSpan(5, 'zz'), bare, { ...outSpan(5, 'b1'), session_id: 'f2' }]);
+  assert.deepEqual(r.got[0], [null, null]);
+  // A command whose own events carry its output (Codex's) has none to look for.
+  const m = Flow.build(session(app, [...base.slice(0, 3), log('tool_result', { request_id: 'r1', tool_use_id: 'b1', tool_name: 'Bash', output: 'ok' }, { ts: T(4), session: 'f1' }), body(6, [key])]));
+  assert.deepEqual(plain(Flow.outputSources(m, Flow.askFor(m, 't:b1'))), [null]);
+});
+
+// What is logged before the note is asked for (`before`) and after (`after`), and whether the
+// note then goes stale. 'KEY' stands for the key of command b1's result.
+for (const { what, before = () => [], after, stale } of [
+  { what: 'the request body that sends its result back', after: () => [body(6, ['KEY'])], stale: true },
+  { what: 'a tool span with its output', after: () => [outSpan(6, 'b1')], stale: true },
+  { what: 'a body after a whole output on the span', before: () => [outSpan(5, 'b1')], after: () => [body(7, ['KEY'])], stale: false },
+  { what: 'a body after a cut output on the span', before: () => [outSpan(5, 'b1', true)], after: () => [body(7, ['KEY'])], stale: true },
+  { what: 'a later body that sends the result again', before: () => [body(6, ['KEY'])], after: () => [body(9, ['KEY'])], stale: false },
+  { what: 'a body that holds no result of it', after: () => [body(6, ['nope'])], stale: false },
+]) {
+  test(`a note ${stale ? 'goes stale' : 'stays current'} when ${what} is logged after it was asked for`, async () => {
+    const p = page();
+    const key = p.pg.Flow.fnv64('r:b1');
+    const keyed = evs => evs.map(e => e.summary ? { ...e, summary: { keys: e.summary.keys.map(k => k === 'KEY' ? key : k) } } : e);
+    const add = evs => { p.pg.addEvents(keyed(evs)); for (const s of p.pg.S.sessions.values()) p.pg.buildSession(s); p.draw(); };
+    await tick();
+    add(before());
+    p.button().click();
+    reply(p.calls.shift(), 200, ANSWER);
+    await tick();
+    p.draw();
+    assert.equal(p.note().findAll('fn-risk')[0].textContent, 'medium risk');
+    add(after());
+    assert.equal(p.note().classList.contains('changed'), stale);
+    assert.equal(p.note().findAll('fn-risk')[0].textContent, stale ? 'medium risk · outdated' : 'medium risk');
+    if (stale) assert.equal(p.note().findAll('fn-chg')[0].textContent, STALE);
+  });
+}
