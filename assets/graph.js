@@ -109,7 +109,7 @@ const Graph = (() => {
 
   function modelShort(m) {
     let s = String(m || '').toLowerCase().replace(/\[.*?\]/g, '').replace(/^.*?claude-/, '');
-    const fam = (s.match(/opus|sonnet|haiku|fable/) || [])[0];
+    const fam = (s.match(/opus|sonnet|haiku|fable|mythos/) || [])[0];
     if (!fam) return m || 'unknown model';
     s = s.replace(fam, '').replace(/-v\d.*$/, '').replace(/-?\d{8}$/, '');
     const ver = s.split(/[-.@:]/).filter(x => /^\d{1,2}$/.test(x)).join('.');
@@ -118,7 +118,7 @@ const Graph = (() => {
   function modelColor(m) {
     const s = String(m).toLowerCase();
     return s.includes('opus') ? 'var(--purple)' : s.includes('sonnet') ? 'var(--blue)' : s.includes('haiku') ? 'var(--green)'
-      : s.includes('fable') ? 'var(--yellow)' : /^(gpt|o\d|codex)/.test(s) ? 'var(--text)' : 'var(--muted)';
+      : s.includes('fable') ? 'var(--yellow)' : s.includes('mythos') ? 'var(--cyan)' : /^(gpt|o\d|codex)/.test(s) ? 'var(--text)' : 'var(--muted)';
   }
 
   // The text in a model's icon: "gpt" for OpenAI's GPT models, else the label's first letter.
@@ -524,16 +524,16 @@ const Graph = (() => {
   // spans (which stand in for prompts not logged), not a message from another agent, a background
   // task's notification, or a prompt of a subagent (agent_id, or agent.name in older Claude Code).
   function userPromptTimes(events) {
-    const out = [];
-    for (const e of events) {
-      const a = e.attrs || {};
-      const log = e.kind === 'log' && e.name === 'user_prompt', sp = e.kind === 'span' && e.name === 'claude_code.interaction';
-      if (!log && !sp) continue;
-      const p = log ? a.prompt ?? a.prompt_text : a.user_prompt;
-      if (a.agent_id || a['agent.name'] || agentMessage(p) || taskNotice(p)) continue;
-      out.push(log ? [e.ts_ms, e.seq ?? 0, e.id] : e.ts_ms);
-    }
-    return out;
+    return events.filter(yourPrompt).map(e => e.kind === 'log' ? [e.ts_ms, e.seq ?? 0, e.id] : e.ts_ms);
+  }
+  // Whether event e is a prompt you sent (a user_prompt log or a claude_code.interaction span), as
+  // userPromptTimes reads them.
+  function yourPrompt(e) {
+    const a = e.attrs || {};
+    const log = e.kind === 'log' && e.name === 'user_prompt', sp = e.kind === 'span' && e.name === 'claude_code.interaction';
+    if (!log && !sp) return false;
+    const p = log ? a.prompt ?? a.prompt_text : a.user_prompt;
+    return !(a.agent_id || a['agent.name'] || agentMessage(p) || taskNotice(p));
   }
 
   // ------------------------------------------------------------ responses Claude Code discarded
@@ -2288,9 +2288,10 @@ const Graph = (() => {
 
   // select, graphEvents, canonAgent, commandEffects, runText, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
   // supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls,
-  // discardedBodies, finishedTools, sentAt and exitedAt are shared with the list view.
+  // discardedBodies, finishedTools, sentAt and exitedAt are shared with the list view; yourPrompt with
+  // the flow view too.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
   // toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices and agentMessage are shared with the
   // flow view (flow.js).
-  return { ARR, render, select, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, commandEffects, runText, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, select, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, commandEffects, runText, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, yourPrompt, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

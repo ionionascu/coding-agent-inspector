@@ -43,6 +43,7 @@ The agents already export OpenTelemetry, and a collector with Grafana can chart 
 - **Every model call, whole.** The request (system prompt, tools, messages), the response, tokens, cost and duration are merged into one row you can open, next to the tool calls it asked for.
 - **Who talks to whom, and when.** A graph of the agent, its models, tools and subagents, with tokens and calls on each arrow, and a flow diagram of the session top to bottom, with parallel tool calls and subagent lanes side by side.
 - **What the telemetry doesn't say outright.** Refusals and model fallbacks, responses Claude Code silently discarded, interrupted calls, failed terminal commands, and the files a command read or wrote.
+- **Ask what a command did.** Optional: start the inspector with an Anthropic API key, and the flow's **Explain** button asks Claude Haiku what a terminal command (or a run of them) does, and whether the agent looks to be up to something harmful, such as escaping a sandbox. See [Explain terminal commands](docs/configuration.md#explain-terminal-commands).
 - **Nothing to set up.** One executable, a launcher script and a browser tab. No collector, database or dashboards.
 
 ## Supported agents
@@ -52,7 +53,7 @@ The agents already export OpenTelemetry, and a collector with Grafana can chart 
 
 ## Privacy
 
-The inspector runs on your own computer and sends nothing anywhere; the agent still talks to its model provider as usual. By default it listens only on 127.0.0.1. Binding it to another address with `--host` exposes every captured session to that network. It stores what it receives in plain text under `data/`. The launchers capture full prompts, responses and tool arguments, and for Claude Code also the complete API request and response bodies, so **`data/` can contain source code, file paths and secrets**. Treat it as private and keep it out of issues and screenshots. Details are in [SECURITY.md](SECURITY.md).
+The inspector runs on your own computer and sends nothing anywhere; the agent still talks to its model provider as usual. The one exception is optional: if you start it with an Anthropic API key and click **Explain** in the flow, it sends the commands you picked, with their output and context, to the Anthropic API. By default it listens only on 127.0.0.1. Binding it to another address with `--host` exposes every captured session to that network. It stores what it receives in plain text under `data/`. The launchers capture full prompts, responses and tool arguments, and for Claude Code also the complete API request and response bodies, so **`data/` can contain source code, file paths and secrets**. Treat it as private and keep it out of issues and screenshots. Details are in [SECURITY.md](SECURITY.md).
 
 ## Documentation
 
@@ -64,7 +65,7 @@ The inspector runs on your own computer and sends nothing anywhere; the agent st
 
 ## Status
 
-**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.341**, **Codex CLI 0.174.0** and **Firefox 161.0.1**. The automated browser tests run in **Google Chrome 158.0.8127.108**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
+**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.345**, **Codex CLI 0.175.0** and **Firefox 161.0.1**. The automated browser tests run in **Google Chrome 158.0.8127.108**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
 
 If you [report an issue](https://github.com/ionionascu/coding-agent-inspector/issues), include your OS, browser, Claude Code or Codex version, and inspector version. Use synthetic examples when sharing prompts, tool output, or screenshots.
 

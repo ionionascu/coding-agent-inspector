@@ -111,5 +111,27 @@ Run the executable with `--help` for the full list.
 | `--allow-host` | | An extra `Host` name to accept (`name` or `name:port`, repeatable), for example when binding to a LAN address. |
 | `--data-dir` | `./data` | Where received events are stored, and loaded from on start. |
 | `--raw-bodies-dir` | `<data-dir>/raw-bodies` | The folder Claude Code writes raw API bodies to. |
+| `--explain-model` | `claude-haiku-5-5` | The model that explains terminal commands (see below). Also read from `INSPECTOR_EXPLAIN_MODEL`. |
 
 Binding to anything but loopback exposes your sessions to the network: read [SECURITY.md](../SECURITY.md) first.
+
+## Explain terminal commands
+
+The flow can ask a Claude model what a terminal command does, and whether the agent looks to be up to something harmful with it. It is off unless you start the inspector with an Anthropic API key in its environment:
+
+```sh
+export INSPECTOR_ANTHROPIC_API_KEY=sk-ant-...      # turns the feature on
+export INSPECTOR_EXPLAIN_MODEL=claude-haiku-5-5    # optional; or --explain-model
+./coding-agent-inspector
+```
+
+| Environment variable | |
+| --- | --- |
+| `INSPECTOR_ANTHROPIC_API_KEY` | An Anthropic API key. Without it there is no **Explain** button. The key stays in the server: the page never sees it. |
+| `INSPECTOR_EXPLAIN_MODEL` | The model to ask (default `claude-haiku-5-5`). `--explain-model` does the same. |
+| `INSPECTOR_ANTHROPIC_BASE_URL` | Another address for the Anthropic API, such as a proxy (default `https://api.anthropic.com`). It must be `https://`, or `http://` only to this computer (`localhost`, `127.0.0.1`, `[::1]`): with any other `http://` address the inspector refuses to start, because the key and the commands would cross the network in cleartext. Redirects are not followed, so the key is sent only to this address: a redirect is shown as an error naming where it pointed. |
+
+The inspector reads only these variables, not `ANTHROPIC_API_KEY`, so a key set for other tools doesn't turn the feature on by itself. The startup banner says whether it is on, and with which model.
+
+Each click sends one request to the Messages API, billed to the key, or one per part for a block too long for one (see below). It holds the commands of the block you clicked, with their output, exit status and duration, the commands that ran beside them, the prompt of yours before them, for each command the agent's text in the response that asked for it (none when that response logged no text: an earlier response's text is never sent in its place) and the model of the call that asked (a block that merges several turns of the agent sends each turn once, and each command names its own), the agent's name, version and operating system, and for a subagent its kind and task (from the call that started it, else its first prompt). It never holds the account or user attributes the events carry. A Claude Code command is sent whole, from `full_command` (Claude Code cuts the copy in `tool_input` to about 140 characters). Its output comes from its tool span's `tool.output` event (`OTEL_LOG_TOOL_CONTENT=1`) or from the request body that sent it back to the model (`OTEL_LOG_RAW_API_BODIES`): see [Limitations](limitations.md). A block whose commands and outputs together pass 300,000 characters (measured as they are sent, in JSON) is asked about in parts instead of being shortened: each part holds as many of its commands in a row as fit whole, with the same context, and is told which commands of the block it holds. The note joins the answers under each part's label, with the highest risk of them. Only a single command whose input and output alone pass that is shortened, its longest text first, to its start and end. A block that would take more than 8 parts, or of more than 1,000 commands, is not asked about. Other long texts (the commands beside them, your prompt, the agent's text) are shortened the same way. The server builds the question and its system prompt from the stored events. A request names events of the session shown, each command's events must be of one call, and it carries no text, so neither the page nor another program that posts to the inspector can send anything else with the key. Any program on your computer that can reach the inspector's port can still ask for explanations billed to the key: see [SECURITY.md](../SECURITY.md#network-exposure). How the answer shows is under [Flow](ui-guide.md#flow).
+

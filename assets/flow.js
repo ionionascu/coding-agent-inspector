@@ -17,6 +17,12 @@
 // The session is read through the graph view's model (Graph.buildGraph(s).facts), which already
 // tells who made each call, which calls and subagents still run, and which Agent call started each
 // subagent. Uses the helpers and state defined in index.html (S, el, num, fmtTok, fmtCost, …).
+//
+// Explanations: when the inspector was started with an API key (S.explain, from /api/info), an
+// action block of terminal commands has an Explain button. The server asks a model what the
+// block's commands do and whether the agent was up to something harmful (POST /api/explain, see
+// src/explain.rs). The answer shows as a note in a column right of the diagram, level with its
+// block, so the diagram itself never moves. Notes live in this page only, per session.
 
 const Flow = (() => {
   const MAIN = 'main';
@@ -188,7 +194,10 @@ const Flow = (() => {
     walk(root, b => describe(b, ctx));
     let blocks = 0, stepsN = 0;
     walk(root, b => { blocks++; if (b.kind !== 'merge' && b.kind !== 'agent') stepsN += b.items.length; });
-    return { root, blocks, steps: stepsN, agents: ctx.agents.size, noCost: ctx.noCost };
+    const out = { root, blocks, steps: stepsN, agents: ctx.agents.size, noCost: ctx.noCost };
+    Object.defineProperty(out, 'ctx', { value: ctx });
+    Object.defineProperty(out, 'sid', { value: s.id });
+    return out;
   }
 
   function walk(node, fn) {
@@ -384,6 +393,9 @@ const Flow = (() => {
     const running = its.some(i => i.running);
     v.status = running ? 'running' : nFailed && nFailed === n ? 'failed' : nFailed ? 'warn' : 'done';
     v.badge = n > 1 && b.kind !== 'merge' ? '×' + n : '';
+    // A block of terminal commands can be explained: how many there are, and which, so that a note
+    // can tell when its block changed after it was asked for.
+    if (isTerminal(b)) { v.explain = n; v.acts = its.map(i => i.id); }
     if (v.detail.length > MAX_DETAIL) v.detail = [...v.detail.slice(0, MAX_DETAIL), `… ${v.detail.length - MAX_DETAIL} more`];
     v.tip = [v.title, v.text, v.foot].filter(Boolean).join('\n');
     b.view = v;
@@ -485,8 +497,332 @@ const Flow = (() => {
     return out;
   }
 
+  // ------------------------------------------------------------ explanations
+  // NOTE: the note column's geometry. W: note width; GAP: from the diagram's right edge to the
+  // column; BAND: the column's margin around its notes; STACK: between two notes; LINK: where the
+  // line to a note leaves its block and enters the note, from their tops; LINES: lines of text
+  // (summary and explanation together) a closed note shows, at LINE pixels each; CHARS: characters
+  // in a line, for estimates before the browser lays the note out. A closed note offers "more"
+  // when its text overflows those lines, or it has concerns, which only an open note lists.
+  const NOTE = { W: 320, GAP: 56, BAND: 12, STACK: 10, LINK: 14, LINES: 5, LINE: 17, CHARS: 48 };
+  // The height a closed note's text is clipped to: its lines, and the gap between summary and
+  // explanation (.fn-x's margin), so that whole lines show whichever of the two they belong to.
+  const NOTE_CLIP = NOTE.LINES * NOTE.LINE + 4;
+  // Limits of one request (the server's, see src/explain.rs). What one question to the model
+  // holds is measured by size on the server, which asks about a block too long for one in parts
+  // that together cover every command. `actions` only bounds the request: a block of more
+  // commands is not asked about at all, as an answer must cover every command of the block.
+  // Only the context (`alongside`) is cut to fit.
+  const ASK_MAX = { actions: 1000, alongside: 20 };
+  // The events of a call that tell its model and its response.
+  const TURN_EVENTS = new Set(['api_request', 'api_error', 'api_response_body', 'assistant_response']);
+  const isTerminal = b => b?.type === 'block' && b.kind === 'tool' && b.items.length > 0 && b.items.every(i => i.cat?.icon === 'terminal');
+  function findBlock(node, id) {
+    let hit = null;
+    walk(node, b => { if (b.id === id) hit = b; });
+    return hit;
+  }
+  // The terminal blocks that ran at the same time as block `id`: the other branches of its
+  // parallel group (only the blocks the branches start with: those are the steps that overlapped).
+  function peers(root, id) {
+    let found = [];
+    const top = br => br.type === 'block' ? br : br.type === 'seq' && br.items[0]?.type === 'block' ? br.items[0] : null;
+    (function visit(node) {
+      if (node.type === 'seq') node.items.forEach(visit);
+      else if (node.type === 'par') {
+        if (node.kind === 'parallel') {
+          const tops = node.branches.map(top).filter(Boolean);
+          if (tops.some(x => x.id === id)) found = tops.filter(x => x.id !== id && isTerminal(x));
+        }
+        node.branches.forEach(visit);
+      }
+    })(root);
+    return found;
+  }
+  // A command's outcome, as one of the fixed words the server puts in words of its own (`Status`
+  // in src/explain.rs).
+  function statusOf(it) {
+    if (it.running) return it.bg ? 'running_in_background' : 'running';
+    if (it.rejected) return 'rejected';
+    if (it.failed) return 'failed';
+    if (it.noResult) return 'no_result';
+    return it.bg ? 'succeeded_then_background' : 'succeeded';
+  }
+  // A call's exit code as a whole number (Claude Code logs attributes as strings), else null.
+  const exitCode = c => {
+    const v = c.a.exit_code, n = v == null || v === '' ? NaN : Number(v);
+    return Number.isSafeInteger(n) ? n : null;
+  };
+  // What the page sends to POST /api/explain for block `id` of flow model `m`: the session shown,
+  // the stored events (by id) that the server reads in full, every command of the block with
+  // those beside it, and what only the page knows of each command: its outcome (a fixed word),
+  // exit code and duration. No text: the server reads the agent, its task, the models and every
+  // text from the events, and refuses events of other sessions or calls. Null when the block holds
+  // no terminal commands, or one whose call is not known.
+  // A block can merge several turns of the loop (thinking → command), each asked for by its own
+  // call: every command names its turn (`turn`, an index into `turns`), and a turn that several
+  // commands share is sent once.
+  function askFor(m, id) {
+    const b = findBlock(m.root, id);
+    if (!isTerminal(b)) return null;
+    const ctx = m.ctx, f = ctx.f, evs = f.evs;
+    const calls = new Map(f.calls.map(c => [c.id, c]));
+    const callOf = it => calls.get(it.id.slice(2));
+    const action = it => {
+      const c = callOf(it);
+      if (!c) return null;
+      return { events: uniq([c.decision?.id, c.result?.id].filter(x => x != null)), status: statusOf(it), exit_code: exitCode(c),
+        duration_ms: it.dur ?? null, background: !!it.bg };
+    };
+    const items = b.items, actions = items.map(action);
+    if (actions.some(a => !a)) return null;
+    const before = Math.min(...items.map(i => i.start));
+    // The events of the calls that asked, by request id, read in one pass: the first of each name.
+    const rqs = new Set(items.map(i => callOf(i).a.request_id).filter(Boolean)), byRq = new Map();
+    for (const e of evs) {
+      const rq = e.attrs?.request_id;
+      if (!rqs.has(rq) || !TURN_EVENTS.has(e.name)) continue;
+      if (!byRq.has(rq)) byRq.set(rq, {});
+      byRq.get(rq)[e.name] ??= e;
+    }
+    const lane = e => f.keyOf(f.agentId(e));
+    const laneModels = (ctx.lanes.get(b.lane) || []).filter(i => i.kind === 'model' && !i.side);
+    const laneCalls = laneModels.filter(i => i.model);
+    // The turn that asked for command `it`: the model of its call (from the call's end, else its
+    // response body, else the call itself, else the lane's last call before the command) and the
+    // response that asked (its logged text, else its body). Else the agent's last text before
+    // the command, only when it can be that call's: logged since the lane's last call before the
+    // command was sent (the call that asked: an agent's loop sends one at a time), and naming no
+    // other request (Codex logs its text while the call streams, before the page knows its
+    // request). An earlier call's text would pass for the reason the agent ran this command:
+    // none is sent then, nor when no call is known. Only the response is sent; the model tells
+    // turns apart, and the server reads it from the events.
+    const turnOf = it => {
+      const c = callOf(it), rq = c.a.request_id, r = byRq.get(rq) || {};
+      const end = r.api_request || r.api_error, body = r.api_response_body;
+      const asking = laneModels.findLast(i => i.start <= it.start);
+      const resp = r.assistant_response || body || (asking
+        ? evs.findLast(e => e.name === 'assistant_response' && lane(e) === b.lane && e.ts_ms >= asking.start && e.ts_ms <= it.start
+          && (!rq || !e.attrs?.request_id || e.attrs.request_id === rq))
+        : null);
+      const model = end?.attrs?.model || body?.summary?.model || c.a.model || laneCalls.findLast(i => i.start <= it.start)?.model || '';
+      return { model, response_event: resp?.id ?? null };
+    };
+    const turns = [], seen = new Map();
+    items.forEach((it, i) => {
+      const t = turnOf(it);
+      if (!t.model && t.response_event == null) { actions[i].turn = null; return; }
+      const key = JSON.stringify([t.model, t.response_event]);
+      if (!seen.has(key)) { seen.set(key, turns.length); turns.push({ response_event: t.response_event }); }
+      actions[i].turn = seen.get(key);
+    });
+    // Your last prompt before them, as the main session logged it: not a task notification, a
+    // message from another agent or a subagent's prompt (the server reads that as its task).
+    const prompt = evs.findLast(e => e.name === 'user_prompt' && e.ts_ms <= before && Graph.yourPrompt(e));
+    const sp = b.lane === MAIN ? null : ctx.agents.get(b.lane), spawn = sp?.node.rec?.call;
+    return {
+      session: m.sid ?? null,
+      // The call that started the subagent: the server reads its task and kind from it.
+      task_event: spawn ? (spawn.result ?? spawn.decision)?.id ?? null : null,
+      prompt_event: prompt?.id ?? null,
+      turns,
+      actions,
+      alongside: peers(m.root, id).flatMap(x => x.items).map(action).filter(Boolean).slice(0, ASK_MAX.alongside),
+    };
+  }
+  const notesOf = sid => { if (!F.notes.has(sid)) F.notes.set(sid, new Map()); return F.notes.get(sid); };
+  // The evidence an answer for block `id` of flow model `m` rests on: the question the page sends
+  // for it, as one string (its events, each command's outcome, exit code and duration, the turns,
+  // the prompt and the commands alongside). A command still running when asked about keeps its
+  // id once it ends, but its output, exit code or failure changes this. Null when nothing can be
+  // asked for the block.
+  function evidence(m, id) {
+    const ask = m && askFor(m, id);
+    return ask ? JSON.stringify(ask) : null;
+  }
+  // How a note's commands (`acts`, the ids of the block's commands when it was asked for) compare
+  // with its block's now (`now`, the block view's `acts`). A block keeps its id while it grows, so
+  // a note can sit beside commands it never judged. Null while they are the same; else how many
+  // of the block's commands the note covers, of how many. With the same commands, an answer whose
+  // evidence (`n.ev`, see `evidence`) differs from the block's now (`ev`) is stale: what was
+  // logged of them changed after it was asked for.
+  function coverage(n, now, ev) {
+    if (!n?.acts || !now || n.state === 'busy') return null;
+    const had = new Set(n.acts), kept = now.filter(x => had.has(x)).length;
+    if (kept !== now.length || n.acts.length !== now.length) return { kept, of: now.length };
+    return n.state === 'done' && n.ev != null && ev != null && n.ev !== ev ? { kept, of: now.length, stale: true } : null;
+  }
+  const changedText = c => c.stale
+    ? `What was logged of ${c.of === 1 ? 'this command' : 'these commands'} changed after you asked (an output, exit code or failure came in): this judged what was logged before. Ask again to judge ${c.of === 1 ? 'it' : 'them'} as logged now.`
+    : `The block changed after you asked: this covers ${c.kept.toLocaleString()} of its ${plural(c.of, 'command')}. Ask again to cover ${c.of === 1 ? 'it' : 'them all'}.`;
+  // Whether `d` has the fields a note shows, in the form POST /api/explain answers them (see
+  // `answer` in src/explain.rs): a summary or an explanation, a risk it can label, and concerns
+  // as a list of texts.
+  const RISKS = new Set(['none', 'insufficient', 'low', 'medium', 'high', 'unknown']);
+  // A risk as its label says it.
+  const riskText = r => ({ none: 'no concerns', insufficient: 'insufficient evidence' })[r] || `${r} risk`;
+  // What was left out of the question the answer `d` came from, as short labels for the note's
+  // footer and as sentences for its title: texts the inspector shortened, outputs the agent's
+  // telemetry cut, outputs not logged or not looked up.
+  function gaps(d) {
+    const g = [];
+    if (d.cut) g.push(['some text shortened', 'Some long texts were shortened to fit the question.']);
+    if (d.outputs_cut) g.push(['some output cut by telemetry', `The agent's telemetry cut the output of ${plural(d.outputs_cut, 'command')}: only its start was logged.`]);
+    if (d.outputs_missing) g.push(['some output not logged', `The output of ${plural(d.outputs_missing, 'command')} was not logged.`]);
+    if (d.outputs_unread) g.push(['some output not looked up', `The output of ${plural(d.outputs_unread, 'command')} was not found before the inspector's lookup limit: it may have been logged.`]);
+    return g;
+  }
+  // How an answer was asked, when a block was too long for one question: in parts of commands
+  // in a row (see `combine` in src/explain.rs), as a label for the note's footer and a sentence
+  // for its title. Null for one question.
+  function partsNote(d) {
+    const n = Array.isArray(d.parts) ? d.parts.length : 0;
+    return n > 1 ? [`asked in ${n} parts`, `These commands were too long for one question, so they were asked about in ${n} parts of commands in a row, each explained under its label. The risk shown is the highest of the parts'.`] : null;
+  }
+  const isAnswer = d => !!d && typeof d === 'object' && !Array.isArray(d)
+    && typeof d.summary === 'string' && typeof d.explanation === 'string' && !!(d.summary || d.explanation)
+    && RISKS.has(d.risk) && Array.isArray(d.concerns) && d.concerns.every(c => typeof c === 'string');
+  // Asks for the explanation of block `id` of the session shown. Its note shows the answer, or
+  // what went wrong; asking again replaces it. A block of more commands than one question holds
+  // gets a note that says so, and no request: never a verdict on part of the block. The note
+  // keeps the ids of the commands asked about, and the evidence sent, to show when the block or
+  // what was logged of it changes after.
+  async function explain(id) {
+    const sid = F.sid, m = F.model, ask = m && askFor(m, id);
+    if (!ask?.actions.length) return;
+    const notes = notesOf(sid);
+    if (notes.get(id)?.state === 'busy') return;
+    const acts = findBlock(m.root, id).items.map(i => i.id);
+    if (ask.actions.length > ASK_MAX.actions) {
+      notes.set(id, { state: 'error', open: false, model: S.explain?.model || '', acts,
+        error: `This block holds ${plural(ask.actions.length, 'command')}, and one explanation covers at most ${ASK_MAX.actions.toLocaleString()}. Nothing was asked, so none of them was judged.` });
+      scheduleRender();
+      return;
+    }
+    const note = { state: 'busy', open: false, model: S.explain?.model || '', acts, ev: JSON.stringify(ask) };
+    notes.set(id, note);
+    scheduleRender();
+    let r;
+    try {
+      const res = await fetch('/api/explain', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ask) });
+      // The body can still break off after the headers: an answer read in part is no answer.
+      // A failed status says what went wrong even without a readable body.
+      let body, read = true, cut;
+      try { body = await res.json(); } catch (e) { read = false; cut = e; }
+      const error = body && typeof body === 'object' && typeof body.error === 'string' && body.error;
+      if (!res.ok || error) r = { state: 'error', error: error || `The inspector answered HTTP ${res.status}.` };
+      else if (!read) r = { state: 'error', error: `The answer broke off before it was read in full: ${cut?.message || cut}` };
+      else if (!isAnswer(body)) r = { state: 'error', error: `The inspector answered HTTP ${res.status}, but not with an explanation.` };
+      else r = { state: 'done', data: body };
+    } catch (e) {
+      r = { state: 'error', error: `Network error: ${e?.message || e}` };
+    }
+    if (notes.get(id) !== note) return;   // dismissed meanwhile
+    Object.assign(note, r);
+    scheduleRender();
+  }
+  function dismiss(id) { notesOf(F.sid).delete(id); scheduleRender(); }
+  function toggleNote(id) { const n = notesOf(F.sid).get(id); if (n) { n.open = !n.open; scheduleRender(); } }
+  // Estimated lines of text `t` in a note; pre: its line breaks show (white-space: pre-wrap).
+  const noteLines = (t, pre) => (pre ? String(t || '').split('\n') : [String(t || '')])
+    .reduce((n, p) => n + Math.max(1, Math.ceil(p.length / NOTE.CHARS)), 0);
+  // Estimated height of a note's text (summary and explanation), whole and closed.
+  function noteText(d) {
+    const s = noteLines(d.summary);
+    if (!d.explanation) return { full: s * NOTE.LINE, closed: Math.min(s, NOTE.LINES) * NOTE.LINE };
+    const full = s * NOTE.LINE + 4 + noteLines(d.explanation, true) * NOTE.LINE;
+    return { full, closed: Math.min(full, NOTE_CLIP) };
+  }
+  // Whether a closed note would offer "more", before the browser lays it out (and in the tests,
+  // which have no layout): concerns, or text past its lines. In the page, the note's rendered
+  // overflow decides (see `fit` in noteEl).
+  const needsMore = d => !!d && ((d.concerns || []).length > 0 || noteText(d).full > noteText(d).closed);
+  // How tall a note is, before the browser measures it (and in the tests, which have no layout).
+  // now: the ids of its block's commands now; ev: the evidence for them now.
+  function noteHeight(n, now, ev) {
+    const lines = noteLines, L1 = NOTE.LINE;
+    let h = 16 + 20 + 18;   // padding, header, footer
+    if (n.state === 'busy') return h + L1;
+    const c = coverage(n, now, ev);
+    if (c) h += lines(changedText(c)) * L1 + 4;
+    if (n.state === 'error') return h + lines(n.error, true) * L1;
+    const d = n.data, t = noteText(d), concerns = d.concerns || [];
+    h += 2 + (n.open ? t.full : t.closed);   // .fn-t's margin, and the text
+    if (n.open && concerns.length) h += concerns.reduce((s, c) => s + lines('⚠ ' + c) * L1, 4);
+    return h;
+  }
+  // Where the notes go: in a column right of the diagram, each level with its block, pushed down
+  // only as far as needed to clear the note above. heights: id -> measured height. Returns
+  // { x, w, h, notes: [{id, x, y, h, link}] }, or null without notes for blocks in view.
+  function placeNotes(lay, notes, heights = new Map()) {
+    const shown = lay.blocks.filter(b => notes.has(b.id)).sort((a, b) => a.y - b.y || a.x - b.x);
+    if (!shown.length) return null;
+    const x = lay.w - L.PAD + NOTE.GAP;
+    let bottom = -Infinity;
+    const out = [];
+    for (const b of shown) {
+      const h = heights.get(b.id) ?? noteHeight(notes.get(b.id), b.view?.acts, b.view?.ev);
+      const y = Math.max(b.y, bottom + NOTE.STACK);
+      const p = { x: b.x + b.w, y: b.y + NOTE.LINK }, q = { x, y: y + NOTE.LINK };
+      out.push({ id: b.id, x, y, h, link: `M${p.x} ${p.y}C${p.x + 28} ${p.y} ${q.x - 28} ${q.y} ${q.x} ${q.y}` });
+      bottom = y + h;
+    }
+    return { x, w: x + NOTE.W + L.PAD, h: Math.max(lay.h, bottom + L.PAD), notes: out };
+  }
+  // now: the ids of its block's commands now; ev: the evidence for them now. A note whose block
+  // changed after it was asked for says so above its answer, and its risk label is marked as
+  // covering part of the block, or, when only what was logged of it changed, as outdated.
+  function noteEl(id, n, now, ev) {
+    const d = n.data, model = d?.model || n.model, c = coverage(n, now, ev);
+    const left = d && n.state === 'done' ? gaps(d) : [];
+    const risk = d && n.state === 'done' ? el('span', { class: `fn-risk r-${d.risk}${c ? ' was' : ''}`,
+      title: (c?.stale ? `The model's judgement of this block before what was logged of it changed`
+        : c ? `The model's judgement of ${plural(c.kept, 'command')} of this block's ${c.of.toLocaleString()}, before it changed`
+        : d.risk === 'insufficient' ? 'The model found nothing concerning in what it was given, but what was left out could change that'
+        : 'How likely the commands were harmful, in the model\'s judgement')
+        + (left.length && d.risk !== 'insufficient' ? ', from incomplete evidence (see below)' : ''),
+      text: riskText(d.risk) + (c?.stale ? ' · outdated' : c ? ` · ${c.kept.toLocaleString()} of ${c.of.toLocaleString()}` : '') }) : null;
+    const changed = c ? el('div', { class: 'fn-chg', role: 'status', text: changedText(c) }) : null;
+    const x = el('button', { class: 'fn-close', title: 'Dismiss this explanation', 'aria-label': 'Dismiss', text: '✕' });
+    x.addEventListener('click', ev => { ev.stopPropagation(); dismiss(id); });
+    const again = n.state !== 'busy' ? el('button', { class: 'fn-again', text: 'Ask again' }) : null;
+    again?.addEventListener('click', ev => { ev.stopPropagation(); explain(id); });
+    let body, foot = [], fit = null;
+    if (n.state === 'busy') body = [el('div', { class: 'fn-busy' }, el('span', { class: 'spin', 'aria-hidden': 'true' }), ` Asking ${model}…`)];
+    else if (n.state === 'error') body = [changed, el('div', { class: 'fn-err', role: 'alert', text: n.error })];
+    else {
+      // A closed note clips its whole text, summary and explanation, to NOTE.LINES lines. Whether
+      // it offers "more" is first estimated, then, once in the page, read from what overflowed.
+      const concerns = d.concerns || [];
+      const s = el('div', { class: 'fn-s', style: n.open ? null : `max-height:${NOTE.LINES * NOTE.LINE}px`, text: d.summary });
+      const text = el('div', { class: 'fn-t' + (n.open ? '' : ' clip'), style: n.open ? null : `max-height:${NOTE_CLIP}px` },
+        s, d.explanation ? el('div', { class: 'fn-x', text: d.explanation }) : null);
+      body = [changed, text, n.open && concerns.length ? el('ul', { class: 'fn-c' }, concerns.map(c => el('li', { text: c }))) : null];
+      const t = el('button', { class: 'fn-more', 'aria-expanded': String(!!n.open), hidden: !needsMore(d),
+        text: n.open ? 'less' : concerns.length ? `more · ${plural(concerns.length, 'concern')}` : 'more…' });
+      t.addEventListener('click', ev => { ev.stopPropagation(); toggleNote(id); });
+      foot.push(t);
+      fit = () => {
+        const full = Number(text.scrollHeight) || 0;
+        if (!full) return;   // not laid out: the estimate stands
+        const over = n.open ? full > NOTE_CLIP + 1 : full > text.clientHeight + 1 || s.scrollHeight > s.clientHeight + 1;
+        text.classList.toggle('over', over && !n.open);
+        t.hidden = !(over || concerns.length);
+      };
+      const u = d.usage || {};
+      const meta = [partsNote(d), ...left].filter(Boolean);
+      foot.push(el('span', { class: 'fn-meta', title: meta.map(g => g[1]).join(' ') || null,
+        text: [`${fmtTok(u.input_tokens || 0)} in / ${fmtTok(u.output_tokens || 0)} out`, ...meta.map(g => g[0])].join(' · ') }));
+    }
+    const e = el('div', { class: `fn st-${n.state}${n.open ? ' open' : ''}${c ? ' changed' : ''}`, 'data-note': id, role: 'note' },
+      el('div', { class: 'fn-h' }, el('span', { class: 'fn-chip', text: { busy: '✦ asking', error: '✦ failed' }[n.state] || '✦ explained' }), el('span', { class: 'fn-m', text: model, title: `Explained by ${model}` }), risk, x),
+      body, el('div', { class: 'fn-f' }, foot, again));
+    e.fit = fit;   // called by drawNotes once the note is in the page
+    return e;
+  }
+
   // ------------------------------------------------------------ drawing
-  const F = { sid: null, open: new Set(), sig: '', bound: false, side: false, model: null };
+  const F = { sid: null, open: new Set(), sig: '', bound: false, side: false, model: null, notes: new Map(), info: null };
   try { F.side = localStorage.getItem(SIDE_KEY) === '1'; } catch { /* storage disabled: off */ }
 
   function sv(tag, attrs) {
@@ -500,12 +836,28 @@ const Flow = (() => {
     scheduleRender();
   }
 
+  // The Explain button of a block of terminal commands: a spinner while the answer is coming,
+  // marked when the block changed after its note was asked for.
+  function askButton(b) {
+    if (!b.view.explain || !S.explain) return null;
+    const n = notesOf(F.sid).get(b.id), busy = n?.state === 'busy', model = S.explain.model, c = coverage(n, b.view.acts, b.view.ev);
+    const bt = el('button', { class: 'fb-ask' + (busy ? ' busy' : '') + (c ? ' changed' : ''), disabled: busy, 'aria-busy': busy ? 'true' : null,
+      title: busy ? `Asking ${model}…` : b.view.explain > ASK_MAX.actions ? `${plural(b.view.explain, 'command')}: too many to explain at once (at most ${ASK_MAX.actions.toLocaleString()})`
+        : (c?.stale ? 'Its explanation judged what was logged before it changed. ' : c ? `Its explanation covers ${c.kept.toLocaleString()} of these ${plural(c.of, 'command')}. ` : '')
+          + `Ask ${model} what ${b.view.badge ? 'these commands do' : 'this command does'}, and whether it looks harmful`,
+      'aria-label': busy ? 'Asking for an explanation' : n ? 'Ask again for an explanation' : 'Explain' },
+    busy ? el('span', { class: 'spin', 'aria-hidden': 'true' }) : n ? '↻ Ask again' : '✦ Explain');
+    bt.addEventListener('click', ev => { ev.stopPropagation(); if (!busy) explain(b.id); });
+    bt.addEventListener('keydown', ev => ev.stopPropagation());
+    return bt;
+  }
+
   function blockEl(b) {
     const v = b.view;
     const e = el('div', { class: `fb k-${b.kind} st-${v.status}${b.open ? ' open' : ''}`, 'data-id': b.id, role: 'button', tabindex: '0',
       'aria-expanded': String(b.open), title: v.tip, style: `left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px` },
     el('div', { class: 'fb-h' }, el('span', { class: 'fb-chip', text: v.chip }), el('span', { class: 'fb-t', text: v.title }),
-      v.badge ? el('span', { class: 'fb-n', text: v.badge }) : null),
+      v.badge ? el('span', { class: 'fb-n', text: v.badge }) : null, askButton(b)),
     b.lines ? el('div', { class: 'fb-x', style: `-webkit-line-clamp:${b.lines};line-clamp:${b.lines};max-height:${b.lines * L.LH}px`, text: v.text }) : null,
     v.foot ? el('div', { class: 'fb-f', text: v.foot }) : null,
     b.open && v.detail.length ? el('div', { class: 'fb-d' }, v.detail.map(d => el('div', { text: d, title: d }))) : null);
@@ -538,7 +890,38 @@ const Flow = (() => {
     }
     for (const j of lay.joins) svg.append(sv('circle', { class: 'f-joint' + (j.live ? ' live' : ''), cx: j.x, cy: j.y, r: j.r }));
     canvas.replaceChildren(svg, ...lay.blocks.map(blockEl));
+    drawNotes(lay, canvas, svg);
     stage.scrollTop = top; stage.scrollLeft = left;
+  }
+
+  // The note column: a band right of the diagram, its notes, and a line from each to its block.
+  // The diagram never moves for it.
+  // Placed twice: first with the notes' estimated heights, then with the heights the browser
+  // measured, so long notes push the ones below them down.
+  function drawNotes(lay, canvas, svg) {
+    const notes = notesOf(F.sid), first = placeNotes(lay, notes);
+    if (!first) return;
+    const views = new Map(lay.blocks.map(b => [b.id, b.view]));
+    const els = new Map(first.notes.map(p => [p.id, noteEl(p.id, notes.get(p.id), views.get(p.id)?.acts, views.get(p.id)?.ev)]));
+    const band = sv('rect', { class: 'fn-band', x: first.x - NOTE.BAND, y: 0, width: NOTE.W + 2 * NOTE.BAND, height: first.h, rx: 10 });
+    const label = el('div', { class: 'fn-title', style: `left:${first.x}px;top:4px;width:${NOTE.W}px`, text: 'Explanations' });
+    const links = first.notes.map(p => sv('path', { class: 'fn-link', d: p.link }));
+    svg.insertBefore(band, svg.firstChild.nextSibling);   // after the arrowheads' defs, under all lines
+    svg.append(...links);
+    for (const p of first.notes) els.get(p.id).setAttribute('style', `left:${p.x}px;top:${p.y}px;width:${NOTE.W}px`);
+    canvas.append(label, ...els.values());
+    for (const e of els.values()) e.fit?.();
+    const measured = new Map([...els].map(([id, e]) => [id, Number(e.offsetHeight) || undefined]).filter(([, h]) => h));
+    const pl = placeNotes(lay, notes, measured);
+    pl.notes.forEach((p, i) => { els.get(p.id).setAttribute('style', `left:${p.x}px;top:${p.y}px;width:${NOTE.W}px`); links[i].setAttribute('d', p.link); });
+    // The canvas keeps the diagram's width, and the column reaches past its right edge. The
+    // diagram stays centred when the column fits beside it; else it moves left only as far as
+    // the column needs to come into view (no further than the view's left edge).
+    band.setAttribute('height', pl.h);
+    const view = Number(canvas.parentNode?.clientWidth) || 0;
+    const left = view > 0 ? Math.max(0, Math.min((view - lay.w) / 2, view - pl.w)) : null;
+    canvas.setAttribute('style', `width:${lay.w}px;height:${pl.h}px` + (left != null ? `;margin-left:${Math.floor(left)}px` : ''));
+    svg.setAttribute('width', pl.w); svg.setAttribute('height', pl.h);
   }
 
   function bindOnce() {
@@ -558,8 +941,17 @@ const Flow = (() => {
   // as a session does the first time.
   function leave() { F.sid = null; }
 
+  // Whether the server explains terminal commands (an API key was given): asked once, the first
+  // time the flow is shown; the Explain buttons appear once the answer is in.
+  function askInfo() {
+    if (F.info) return;
+    F.info = fetch('/api/info').then(r => r.json()).then(info => { S.explain = info.explain || null; if (S.explain) scheduleRender(); })
+      .catch(() => { F.info = null; });
+  }
+
   function render(list, sid) {
     bindOnce();
+    askInfo();
     if (sid !== F.sid) {
       F.sid = sid; F.open.clear(); F.sig = '';
       const stage = $('fStage'); stage.scrollTop = 0; stage.scrollLeft = 0;
@@ -580,12 +972,16 @@ const Flow = (() => {
     const model = F.model = build(s, { side: F.side });
     $('gTotals').textContent = [plural(model.steps, 'step'), plural(model.blocks, 'block'), plural(model.agents, 'subagent'), plural(s.apis, 'API call'),
       s.noCost ? 'no cost logged' : fmtCost(s.cost)].join(' · ');
+    // The evidence for each block with a note, to tell when what was logged of it changed.
+    for (const id of notesOf(sid).keys()) { const b = findBlock(model.root, id); if (b?.view) b.view.ev = evidence(model, id); }
     const lay = layout(model.root, F.open);
-    const sig = JSON.stringify(lay);
+    const notes = [...notesOf(sid)].map(([id, n]) => [id, n.state, n.open, n.error, n.data, n.acts, n.ev]);
+    const sig = JSON.stringify([lay, notes, S.explain]);
     if (sig === F.sig) return;
     F.sig = sig;
     draw(lay);
   }
 
-  return { L, MAX_BRANCHES, isSide, counted, steps, build, cluster, parallel, mergeUnits, layout, elbow, blockHeight, textLines, render, leave, toggle, F };
+  return { L, NOTE, MAX_BRANCHES, isSide, counted, steps, build, cluster, parallel, mergeUnits, layout, elbow, blockHeight, textLines, render, leave, toggle,
+    isTerminal, peers, statusOf, askFor, explain, dismiss, toggleNote, placeNotes, noteHeight, needsMore, coverage, evidence, F };
 })();

@@ -1,5 +1,5 @@
 # License texts shipped with the binary archives, including target-specific crates.
-accepted = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause", "Zlib"]
+accepted = ["MIT", "Apache-2.0", "Unicode-3.0", "BSD-3-Clause", "Zlib", "ISC"]
 ignore-dev-dependencies = true
 targets = [
     "aarch64-apple-darwin",
