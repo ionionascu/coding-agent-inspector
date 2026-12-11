@@ -1512,7 +1512,14 @@ async fn body_outputs(
 /// standard credential headers (Authorization, Cookie, …) on a redirect to another
 /// origin, not `x-api-key`, so a redirect from the API or a proxy could send the
 /// key elsewhere.
+///
+/// TLS uses rustls with the ring provider (see Cargo.toml), which reqwest needs installed as the
+/// process default before it builds a client. Installing it again is a harmless error. rustls
+/// 0.23.48 deprecates ring's provider for lacking post-quantum key exchange; the provider that
+/// has it, aws-lc-rs, breaks the musl build and the glibc 2.34 floor of the Linux downloads.
+#[allow(deprecated)]
 fn client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
