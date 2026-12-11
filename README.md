@@ -7,7 +7,7 @@ By **Ion Ionascu** · [GitHub](https://github.com/ionionascu) · [LinkedIn](http
 
 See what your coding agent is doing, live in your browser: every prompt you type, every call it makes to a model, every tool it runs and every subagent it starts, with their tokens and cost. Give it an Anthropic API key, and it can also ask Claude what a terminal command the agent ran does, and whether it looks harmful. It works with **Claude Code** and **Codex**, and runs entirely on your own computer.
 
-![Demo: a Claude Code session that starts two subagents in parallel streams into the inspector live, row by row, then is shown as a graph of the agent, its model, tools and subagents, and as a flow from top to bottom.](docs/images/demo.gif)
+![Demo: a Claude Code session that starts two subagents in parallel streams into the inspector live and builds a graph of the agent, its model, tools and subagents. Then its flow, from top to bottom, where Claude Haiku explains the command that ran the tests, and its list of rows.](docs/images/demo.gif)
 
 ## Quick start
 
