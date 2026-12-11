@@ -28,8 +28,8 @@ The catch-all in `.github/CODEOWNERS` includes the workflows and CODEOWNERS itse
    git fetch origin main
    git show --no-patch origin/main
    git show origin/main:Cargo.toml
-   git tag -a v0.1.0-alpha.5 origin/main -m "Coding Agent Inspector 0.1.0-alpha.5"
-   git push origin refs/tags/v0.1.0-alpha.5
+   git tag -a v0.1.0-alpha.6 origin/main -m "Coding Agent Inspector 0.1.0-alpha.6"
+   git push origin refs/tags/v0.1.0-alpha.6
    ```
 
 3. Open **Actions → Release**. The workflow checks that you created a protected tag, that the tagged commit is on `main`, and that the tag equals `v` plus the Cargo version. It reruns CI at that commit. Review the run, the five native build results and their downloadable archives, then approve **Review deployments → release**. Only the draft job receives a token with repository write permission. It holds no Apple credentials and signs nothing. It creates a **draft** release with the Windows and Linux archives and their `SHA256SUMS`, without the macOS archive. Alpha, beta and other prerelease versions get GitHub's **Pre-release** label. The tested, unsigned macOS archive stays in the run's `binary-aarch64-apple-darwin` artifact for seven days. A failed build or a rejected deployment creates no draft. If a failure leaves a draft behind, inspect and discard it before retrying the job for the same tag.
@@ -37,7 +37,7 @@ The catch-all in `.github/CODEOWNERS` includes the workflows and CODEOWNERS itse
 
    ```bash
    set -euo pipefail
-   tag=v0.1.0-alpha.5 repo=ionionascu/coding-agent-inspector checkout=$(pwd -P)
+   tag=v0.1.0-alpha.6 repo=ionionascu/coding-agent-inspector checkout=$(pwd -P)
    archive="coding-agent-inspector-$tag-aarch64-apple-darwin.tar.gz"
    run=$(gh run list --repo "$repo" --workflow release.yml --branch "$tag" --status success --limit 1 --json databaseId -q '.[0].databaseId')
    cd "$(mktemp -d)"
