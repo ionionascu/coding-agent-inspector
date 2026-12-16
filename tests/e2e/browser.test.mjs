@@ -859,6 +859,103 @@ test('a response Claude Code discarded is marked live in the list, the filter an
   assert.deepEqual(page.errors, []);
 });
 
+test('a failed tool call stands out in the list: red badge, edge, name and failure, with its exit code, live', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  // Claude Code 2.1.339 logs a command that exits non-zero as "Shell command failed"; the next
+  // request's body gives its exit code.
+  const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-failed-tool', now = Date.now();
+  const tool = (tu, ts, success, extra = {}) => [
+    rec(sid, 'tool_decision', ts, { tool_use_id: tu, tool_name: 'Bash', decision: 'accept', source: 'config' }),
+    rec(sid, 'tool_result', ts + 100, { tool_use_id: tu, tool_name: 'Bash', success, tool_parameters: JSON.stringify({ full_command: 'make ' + tu }), ...extra })];
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'build it' }), ...tool('ok1', now - 29000, 'true'),
+    ...tool('bad1', now - 28000, 'false', { error: 'Shell command failed' }));
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  await waitFor(`${rowInfo(sid)}.join() === 'prompt,tool,failed'`, 'the failed row');
+  const row = i => `[...${rows(sid)}.querySelectorAll('.row')][${i}]`;
+  const look = i => page.evaluate(`(() => { const r = ${row(i)}, cs = e => getComputedStyle(e);
+    const d = document.createElement('span'); d.style.color = 'var(--red)'; document.body.append(d); const red = cs(d).color; d.remove();
+    const bad = r.querySelector('.l2 .bad');
+    return { failed: r.classList.contains('k-failed'), edge: cs(r.querySelector('.r-main')).boxShadow.includes(red),
+      badge: cs(r.querySelector('.badge')).color === red, name: cs(r.querySelector('.toolname')).color === red,
+      l2: r.querySelector('.l2').textContent, bad: bad ? [bad.textContent, cs(bad).color === red] : null }; })()`);
+  assert.deepEqual(await look(1), { failed: false, edge: false, badge: false, name: false, l2: 'accept (config) · ✓ success', bad: null });
+  assert.deepEqual(await look(2), { failed: true, edge: true, badge: true, name: true,
+    l2: 'accept (config) · ✗ failed: Shell command failed', bad: ['✗ failed: Shell command failed', true] });
+  assert.match(await page.evaluate(`${rows(sid)}.querySelector('.s-totals .failed').textContent`), /^1 failed$/);
+
+  // The next request arrives while the row is on screen: the row gains the exit code without a reload.
+  fs.writeFileSync(path.join(raw, 'ft2.request.json'), JSON.stringify({ model: 'claude-opus-5-5', messages: [
+    { role: 'user', content: [{ type: 'text', text: 'build it' }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ok1', content: 'done' }, { type: 'tool_result', tool_use_id: 'bad1', is_error: true, content: 'Exit code 2\nmake: *** [all] Error 2' }] }] }));
+  await post(rec(sid, 'api_request_body', now - 27000, { request_body_id: 'ft2', model: 'claude-opus-5-5', query_source: 'repl_main_thread', body_ref: path.join(raw, 'ft2.request.json') }));
+  await waitFor(`${row(2)}.querySelector('.l2').textContent === 'accept (config) · ✗ failed: exit code 2 (Shell command failed)'`, 'the exit code');
+  assert.equal((await look(2)).failed, true);
+
+  // The filter finds it.
+  const filter = q => page.evaluate(`(() => { const q = document.getElementById('q'); q.value = ${JSON.stringify(q)}; q.dispatchEvent(new Event('input')); })()`);
+  await filter('failed');
+  await waitFor(`${rowInfo(sid)}.join() === 'failed'`, 'only the failed row');
+  await filter('');
+  assert.deepEqual(page.errors, []);
+});
+
+test('the list links each tool to its model calls: tags, a coloured edge, tags that jump, live', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-links', now = Date.now();
+  const at = { 'prompt.id': 'lp1', query_source: 'repl_main_thread', model: 'claude-opus-5-5' };
+  const body = (name, json) => { const f = path.join(raw, name); fs.writeFileSync(f, JSON.stringify(json)); return f; };
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'list the files', 'prompt.id': 'lp1' }),
+    rec(sid, 'api_request_body', now - 29900, { ...at, request_body_id: 'lrb1',
+      body_ref: body('lrb1.request.json', { model: 'claude-opus-5-5', messages: [{ role: 'user', content: [{ type: 'text', text: 'list the files' }] }] }) }),
+    rec(sid, 'api_response_body', now - 29000, { ...at, request_body_id: 'lrb1', request_id: 'lrq1',
+      body_ref: body('lrq1.response.json', { model: 'claude-opus-5-5', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'ltu1', name: 'Bash', input: { command: 'ls' } }] }) }),
+    rec(sid, 'api_request', now - 29000, { ...at, request_id: 'lrq1', cost_usd: '0.01', input_tokens: 5, output_tokens: 5, duration_ms: 900 }),
+    rec(sid, 'tool_decision', now - 28900, { tool_use_id: 'ltu1', request_id: 'lrq1', tool_name: 'Bash', decision: 'accept', source: 'config', 'prompt.id': 'lp1' }),
+    rec(sid, 'tool_result', now - 28800, { tool_use_id: 'ltu1', request_id: 'lrq1', tool_name: 'Bash', success: 'true', 'prompt.id': 'lp1' }));
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  const tags = `[...${rows(sid)}.querySelectorAll('.row')].map(r => r.querySelector('.lk').textContent).join()`;
+  await waitFor(`${tags} === '→#1,#1,#1'`, 'the call tags');
+
+  // The request that carries the tool's result arrives while the rows are on screen: the tool names it.
+  await post(rec(sid, 'api_request_body', now - 28000, { ...at, request_body_id: 'lrb2',
+    body_ref: body('lrb2.request.json', { model: 'claude-opus-5-5', messages: [{ role: 'user', content: [{ type: 'text', text: 'list the files' }] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'ltu1', name: 'Bash', input: { command: 'ls' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ltu1', content: 'a b' }] }] }) }));
+  await waitFor(`${tags} === '→#1,#1,#1→#2,#2'`, 'the call the result went back in');
+
+  // A call and its tools share the colour of the call's tag on their left edge.
+  const row = i => `[...${rows(sid)}.querySelectorAll('.row')][${i}]`;
+  const edge = i => page.evaluate(`getComputedStyle(${row(i)}.querySelector('.r-main')).borderLeftColor`);
+  const tagColor = i => page.evaluate(`getComputedStyle(${row(i)}.querySelector('.lk-tag')).borderColor`);
+  assert.equal(await edge(1), await edge(2));
+  assert.equal(await edge(1), await tagColor(1));
+  assert.notEqual(await edge(1), await edge(3));
+  assert.equal(await edge(0), 'rgba(0, 0, 0, 0)', 'a prompt has no call of its own');
+
+  // Hovering a row changes no other row: nothing is dimmed or lit.
+  const point = (sel, dx = 0) => page.evaluate(`(() => { const r = ${sel}.getBoundingClientRect(); return [r.x + (${dx} || r.width / 2), r.y + r.height / 2]; })()`);
+  await page.evaluate(`${row(2)}.scrollIntoView({ block: 'center' })`);
+  const [hx, hy] = await point(`${row(2)}.querySelector('.r-main')`, 400);
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hx, y: hy });
+  await waitFor(`${row(2)}.querySelector('.r-main').matches(':hover')`, 'the pointer on the tool row');
+  assert.equal(await page.evaluate(`[...${rows(sid)}.querySelectorAll('.row')].map(r => getComputedStyle(r).opacity + ' ' + r.className.includes('lk-on')).join()`),
+    '1 false,1 false,1 false,1 false');
+
+  // Clicking the tool's →#2 tag goes to call #2 and leaves the tool row closed.
+  await page.evaluate(`${row(1)}.classList.remove('flash'); ${row(3)}.classList.remove('flash')`);
+  const to = await point(`${row(2)}.querySelectorAll('.lk-tag')[1]`);
+  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: to[0], y: to[1], button: 'left', clickCount: 1 });
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: to[0], y: to[1], button: 'left', clickCount: 1 });
+  await waitFor(`${row(3)}.classList.contains('flash')`, 'call #2 flashed');
+  assert.equal(await page.evaluate(`${row(2)}.classList.contains('open')`), false);
+  assert.equal(await page.evaluate(`${row(1)}.classList.contains('flash')`), false);
+  assert.deepEqual(page.errors, []);
+});
+
 test('the list shows the 20 most recent sessions, and Show more / Show all list the rest',{ skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   await page.evaluate(`location.hash = '#/'`);
   // 45 sessions, later than any event the earlier tests sent: page-01 is the oldest of them.

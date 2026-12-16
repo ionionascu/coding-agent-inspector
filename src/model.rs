@@ -472,6 +472,52 @@ fn task_launches(msgs: &[Value]) -> Vec<Value> {
     out
 }
 
+/// The tool results a request reports as failed (`is_error`), each call once, in order:
+/// `tool_use_id`, and `exit_code` when the result starts with the exit code of a terminal
+/// command. Claude Code's tool_result log says only "Shell command failed" for a command that
+/// exits non-zero; its result to the model starts "Exit code <n>" (seen in Claude Code 2.1.339).
+/// The page shows the code beside the failure, and marks a call failed from here when no outcome
+/// of it was logged.
+fn tool_errors(msgs: &[Value]) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    // Tool results come only in user messages.
+    for m in msgs
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+    {
+        for b in content_blocks(m.get("content").unwrap_or(&Value::Null)) {
+            if b.get("type").and_then(Value::as_str) != Some("tool_result")
+                || b.get("is_error").and_then(Value::as_bool) != Some(true)
+            {
+                continue;
+            }
+            let Some(id) = b
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && seen.insert(s.to_string()))
+            else {
+                continue;
+            };
+            let first = content_blocks(b.get("content").unwrap_or(&Value::Null))
+                .iter()
+                .find_map(|t| t.get("text").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_default();
+            let code = first
+                .lines()
+                .next()
+                .and_then(|l| l.trim().strip_prefix("Exit code "))
+                .and_then(|n| n.trim().parse::<i64>().ok());
+            let mut e = json!({"tool_use_id": id});
+            if let Some(c) = code {
+                e["exit_code"] = c.into();
+            }
+            out.push(e);
+        }
+    }
+    out
+}
+
 /// The task id a line of a tool result names as started in the background (see task_launches).
 fn launched_task(line: &str) -> Option<&str> {
     const MOVED: &str = "moved to the background (ID: ";
@@ -580,6 +626,9 @@ fn request_summary(p: &Value) -> Value {
         // Background tasks the request's tool results started, by task id: a TaskStop call names
         // one, and the page ends the task it started (see buildGraph in assets/graph.js).
         "task_launches": task_launches(&msgs),
+        // Tool calls whose results the request reports as failed, with a terminal command's exit
+        // code: the list shows them as failed (see rowView in assets/index.html).
+        "tool_errors": tool_errors(&msgs),
     })
 }
 
@@ -1337,6 +1386,50 @@ mod tests {
         assert_eq!(
             s["task_launches"],
             json!([{"tool_use_id": "t6", "task_id": "b1"}])
+        );
+    }
+
+    #[test]
+    fn request_summary_lists_failed_tool_results_with_their_exit_codes() {
+        // Claude Code 2.1.339 logs a failed terminal command as "Shell command failed"; only the
+        // result sent to the model gives its exit code.
+        let s = summarize(
+            "api_request_body",
+            request(json!([
+                // Said by the model, not a result.
+                {"role": "assistant", "content": [{"type": "tool_result", "tool_use_id": "t0", "is_error": true, "content": "Exit code 9"}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "Exit code 1\nls: x: No such file"},
+                    {"type": "tool_result", "tool_use_id": "t2", "is_error": true, "content": [{"type": "text", "text": "Exit code -2"}]},
+                    {"type": "tool_result", "tool_use_id": "t3", "is_error": true, "content": "<tool_use_error>File has not been read yet.</tool_use_error>"},
+                    // Succeeded, or said so mid-text, or with no number.
+                    {"type": "tool_result", "tool_use_id": "t4", "content": "Exit code 1"},
+                    {"type": "tool_result", "tool_use_id": "t5", "is_error": false, "content": "Exit code 1"},
+                    {"type": "tool_result", "tool_use_id": "t6", "is_error": true, "content": "out\nExit code 3"},
+                    {"type": "tool_result", "tool_use_id": "t7", "is_error": true, "content": "Exit code many"},
+                    {"type": "tool_result", "tool_use_id": "t8", "is_error": true, "content": 42},
+                    // No call named.
+                    {"type": "tool_result", "is_error": true, "content": "Exit code 1"},
+                    {"type": "tool_result", "tool_use_id": "", "is_error": true, "content": "Exit code 1"},
+                ]},
+                // The same call again: the first wins.
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "Exit code 5"}]},
+            ])),
+        );
+        assert_eq!(
+            s["tool_errors"],
+            json!([
+                {"tool_use_id": "t1", "exit_code": 1},
+                {"tool_use_id": "t2", "exit_code": -2},
+                {"tool_use_id": "t3"},
+                {"tool_use_id": "t6"},
+                {"tool_use_id": "t7"},
+                {"tool_use_id": "t8"},
+            ])
+        );
+        assert_eq!(
+            summarize("api_request_body", request(json!([])))["tool_errors"],
+            json!([])
         );
     }
 

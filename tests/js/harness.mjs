@@ -124,7 +124,8 @@ export function load({ now, fetch, hash = '', dom } = {}) {
   vm.runInContext(inline[0], ctx, { filename: assetPath('index.html') });
   // Top-level const/let/function declarations of both scripts.
   return vm.runInContext(`({ S, PAGE_SIZE, parseRoute, addEvents, buildSession, listPage, showMore, renderRows, rowView, rowVisible, refusalInfo, toolParamsPreview, eventSummary,
-    fmtTok, fmtCost, fmtDur, oneLine, tryJson, stripReminders, baseModel, agentOf, renderSessionHead, fetchFull, overviewTab, rawTab, rootThread, renderStats, renderMore, visualView, visualHref, render, Codex, Graph, Flow })`, ctx);
+    fmtTok, fmtCost, fmtDur, oneLine, tryJson, stripReminders, baseModel, agentOf, renderSessionHead, fetchFull, overviewTab, rawTab, rootThread, renderStats, renderMore, visualView, visualHref, render,
+    linkRows, linkCell, jumpToRow, Codex, Graph, Flow })`, ctx);
 }
 
 // ------------------------------------------------------------------ event builders
