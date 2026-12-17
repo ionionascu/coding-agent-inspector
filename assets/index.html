@@ -57,10 +57,10 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .s-body { border-top: 1px solid var(--border); }
 .session:not(.open) .s-body { display: none; }
 
-.grid { display: grid; grid-template-columns: 74px 84px minmax(0, 1fr) 150px 150px 70px 62px; gap: 10px; align-items: start; padding: 6px 12px; }
+.grid { display: grid; grid-template-columns: 74px 76px 84px minmax(0, 1fr) 150px 150px 70px 62px; gap: 10px; align-items: start; padding: 6px 12px 6px 9px; border-left: 3px solid transparent; }
 .r-headrow span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-@media (max-width: 1150px) { .grid { grid-template-columns: 62px 72px minmax(0, 1fr) 105px 120px 58px 52px; gap: 8px; } .s-totals { gap: 8px; } }
-@media (max-width: 800px) { .grid { grid-template-columns: 58px 66px minmax(0, 1fr) 56px; } .grid > :nth-child(4), .grid > :nth-child(5), .grid > :nth-child(7) { display: none; } }
+@media (max-width: 1150px) { .grid { grid-template-columns: 62px 70px 72px minmax(0, 1fr) 105px 120px 58px 52px; gap: 8px; } .s-totals { gap: 8px; } }
+@media (max-width: 800px) { .grid { grid-template-columns: 58px 62px 66px minmax(0, 1fr) 56px; } .grid > :nth-child(5), .grid > :nth-child(6), .grid > :nth-child(8) { display: none; } }
 .r-headrow { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; background: var(--panel2); }
 .row { border-top: 1px solid var(--border); }
 .row:first-of-type { border-top: none; }
@@ -70,6 +70,19 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .row.flash > .r-main { animation: flash 1.6s ease-out; }
 @keyframes flash { from { background: color-mix(in srgb, var(--accent) 28%, transparent); } to { background: transparent; } }
 .time { color: var(--muted); font: 12px var(--mono); }
+/* Links between rows: each model call has a tag (#n) in a colour of its own; a tool shows the tag
+   of the call that asked for it and (→) of the call its result went back in, a prompt the first
+   call it started. A call's row and its tools' rows carry its colour on their left edge. */
+.lk { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
+.lk-tag { --c: oklch(0.75 0.13 var(--h, 0)); font: 600 10.5px/16px var(--mono); padding: 0 4px; border-radius: 4px; border: 1px solid var(--c);
+  color: var(--c); white-space: nowrap; cursor: pointer; }
+.lk-tag.own { background: var(--c); color: var(--bg); }
+.lk-tag.lk-turn { --c: var(--muted); border-style: dashed; font-weight: 400; }
+.lk-tag:hover { box-shadow: 0 0 0 1px var(--c); }
+.row.lk-rail > .r-main { border-left-color: oklch(0.75 0.13 var(--h, 0)); }
+@media (prefers-color-scheme: light) {
+  .lk-tag { --c: oklch(0.55 0.15 var(--h, 0)); } .row.lk-rail > .r-main { border-left-color: oklch(0.55 0.15 var(--h, 0)); }
+}
 .num { font: 12px var(--mono); text-align: right; white-space: nowrap; }
 .tok { font: 11.5px var(--mono); color: var(--muted); white-space: nowrap; }
 .tok b { color: var(--text); font-weight: 500; }
@@ -82,6 +95,10 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .b-refusal { color: #fff; background: var(--red); border-color: var(--red); } .b-fallback { color: var(--yellow); }
 .row.k-refused > .r-main { box-shadow: inset 3px 0 0 var(--red); }
 .row.k-fallback > .r-main { box-shadow: inset 3px 0 0 var(--yellow); }
+/* A tool call that failed or was rejected: a red edge, badge and name, so it shows while scrolling. */
+.row.k-failed > .r-main { box-shadow: inset 3px 0 0 var(--red); background: color-mix(in srgb, var(--red) 6%, transparent); }
+.row.k-failed > .r-main:hover, .row.k-failed.open > .r-main { background: color-mix(in srgb, var(--red) 12%, var(--panel2)); }
+.s-totals .failed b, .s-totals .failed { color: var(--red); }
 /* A response Claude Code discarded: an error, but inferred, so its badge is dashed and its edge faint. */
 .b-discarded { color: var(--red); border-style: dashed; }
 .row.k-discarded > .r-main { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--red) 55%, transparent); }
@@ -100,7 +117,7 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .sum .l2 { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pill { display: inline-block; font-size: 10.5px; padding: 0 5px; border-radius: 3px; background: var(--panel2); border: 1px solid var(--border); color: var(--muted); margin-right: 5px; }
 .ok { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--yellow); }
-.toolname { font-family: var(--mono); color: var(--purple); }
+.toolname { font-family: var(--mono); color: var(--purple); } .toolname.bad { color: var(--red); }
 
 .r-detail { padding: 6px 12px 14px 12px; border-top: 1px dashed var(--border); background: var(--bg); }
 .tabs { display: flex; gap: 2px; margin: 4px 0 10px; border-bottom: 1px solid var(--border); }
@@ -580,8 +597,17 @@ function buildSession(s) {
   // names a subagent only by agent.name, that name. '' is the main session.
   // The model requests sent (logs and spans) are gathered in the same pass, for the tool rule below.
   const rqSrc = new Map(), rqWho = new Map(), sent = [];
+  // Tool calls the request bodies report as failed (the server's tool_errors), by tool_use_id:
+  // { exitCode }. The first body to report a call wins.
+  const bodyErrors = new Map();
   for (const e of evs) {
     const a = e.attrs || {};
+    if (e.name === 'api_request_body' && Array.isArray(e.summary?.tool_errors)) {
+      for (const t of e.summary.tool_errors) {
+        if (typeof t?.tool_use_id === 'string' && t.tool_use_id && !bodyErrors.has(t.tool_use_id))
+          bodyErrors.set(t.tool_use_id, { exitCode: Number.isInteger(t.exit_code) ? t.exit_code : null });
+      }
+    }
     if (a.request_id && a.query_source) rqSrc.set(a.request_id, a.query_source);
     if (a.request_id && a.agent_id) rqWho.set(a.request_id, Graph.canonAgent(a.agent_id));
     if (e.kind === 'log' && (e.name === 'api_request_body' || e.name === 'api_request' || e.name === 'api_error')) {
@@ -603,6 +629,8 @@ function buildSession(s) {
     calls.push({ id: r.key, ts: req.ts_ms, sent: evKey(req), who: whoOf(req.attrs), qsrc: req.attrs.query_source, pos: Graph.convPos(req.summary),
       ended: logged || Codex.interrupted(req), logged, main: !req.attrs.agent_id && !req.attrs['agent.name'] && !req.rawName, model: req.attrs.model || req.summary?.model,
       fp: req.summary?.fingerprint });
+    // The request as linkRows pairs a call sent again with the call that resent it.
+    r.req = { ts: req.ts_ms, sent: evKey(req), who: whoOf(req.attrs), qsrc: req.attrs.query_source || '', fp: req.summary?.fingerprint || null };
   }
   const gone = Graph.supersededCalls(calls);
   // A prompt suggestion with no end is dropped once the user sends a prompt (log or span).
@@ -629,8 +657,11 @@ function buildSession(s) {
   const exited = Graph.exitedAt(evs);
   // A call whose response the next request of its agent left out: Claude Code discarded it.
   const discarded = Graph.discardedBodies(evs);
-  let refused = 0, fellBack = 0, nDiscarded = 0;
+  let refused = 0, fellBack = 0, nDiscarded = 0, nFailed = 0;
   for (const r of rows) {
+    // The agent of the row ('' for the main session), as whoOf names it from its first event that tells.
+    r.who = r.events.map(e => whoOf(e.attrs || {})).find(Boolean) || '';
+    r.bodyError = r.type === 'tool' && r.key.startsWith('tool:') ? bodyErrors.get(r.key.slice(5)) || null : null;
     r.superseded = gone.has(r.key) || toolsOver.has(r.key) || dropped.has(r.key) || cancelled.has(r.key) || retried.has(r.key) || (r.type === 'api' && r.events.some(Codex.interrupted));
     r.interrupted = r.type === 'api' && r.events.some(Codex.interrupted);
     r.dropped = dropped.has(r.key);
@@ -643,6 +674,7 @@ function buildSession(s) {
     if (r.view.refusal?.kind === 'refused') refused++;
     else if (r.view.refusal?.kind === 'fallback') fellBack++;
     if (r.discardedBy) nDiscarded++;
+    if (r.view.failed) nFailed++;
   }
 
   // session stats
@@ -678,10 +710,125 @@ function buildSession(s) {
   // ended yet. Whether a cost was reported is kept apart from the sum, which is 0 either way. A
   // session is Codex's by its events (codex.*) or by its service.name (its debug logs alone).
   const noCost = (codex || agentOf(meta.service).cls === 'codex') && !priced;
-  Object.assign(s, { rows, cost, noCost, tin, tout, tcr, tcw, prompts, apis, title, last, first, exited, models: [...models], meta, refused, fellBack, discarded: nDiscarded, dirty: false });
+  Object.assign(s, { rows, cost, noCost, tin, tout, tcr, tcw, prompts, apis, title, last, first, exited, models: [...models], meta, refused, fellBack, discarded: nDiscarded, failed: nFailed, linked: false, dirty: false });
 }
 
 function first(row, name, kind = 'log') { return row.events.find(e => e.name === name && e.kind === kind); }
+
+// ------------------------------------------------------------------ links between rows
+// Which rows of a session belong together, so the list's call column can show it. Each model call
+// gets a tag (#1, #2 … in row order; a call of nothing but minor events gets none). A tool row
+// names the call that asked for it: its request_id, else the response body that lists its
+// tool_use_id. It also names the call its result went back in: the request whose last user
+// message holds the result (its summary's anchor). Codex's requests list none, so for Codex that
+// is the next request of the tool's thread sent once its result was logged (a thread runs one
+// query, and goes on only once its tools are done). A span row under a call or tool shows that
+// row's tags. A prompt names the first call of its turn: the rows with its prompt.id, or, in a
+// session where no event carries prompt.id (Codex, older Claude Code), the rows until your next
+// prompt. Other rows of a turn (hook events, which name no tool call) name only the turn. An Agent
+// call names the first call of the subagent the graph pairs it with, and a call sent again the
+// call that resent it.
+// Each row gets r.link (what its call cell shows), and the session s.tagKeys (tag -> row key).
+// Run when the session's rows are drawn, not each time it is built, since pairing subagents
+// needs the graph.
+function linkRows(s) {
+  const rows = s.rows, byKey = new Map(), byAlias = new Map();
+  for (const r of rows) { byKey.set(r.key, r); for (const k of r.aliases) byAlias.set(k, r); r.link = {}; }
+  const tagKeys = new Map(), apis = rows.filter(r => r.type === 'api');
+  let n = 0;
+  for (const r of apis) if (!r.events.every(e => e.minor)) { r.link.tag = ++n; tagKeys.set(n, r.key); }
+  // tool_use_id -> the call whose response asked for it; result key -> the calls that sent it back.
+  const askedBy = new Map(), fedBy = new Map();
+  for (const r of apis) for (const e of r.events) {
+    if (e.name === 'api_response_body') for (const t of e.summary?.tool_uses || []) if (typeof t?.id === 'string' && !askedBy.has(t.id)) askedBy.set(t.id, r);
+    if (e.name === 'api_request_body' && Array.isArray(e.summary?.anchor)) for (const k of e.summary.anchor) {
+      if (!fedBy.has(k)) fedBy.set(k, []);
+      if (!fedBy.get(k).includes(r)) fedBy.get(k).push(r);
+    }
+  }
+  for (const r of rows) {
+    if (r.type !== 'tool' || !r.key.startsWith('tool:')) continue;
+    const tid = r.key.slice(5), rid = r.events.map(e => e.attrs?.request_id).find(Boolean);
+    const call = (rid && byAlias.get('api:rq:' + rid)) || askedBy.get(tid);
+    if (call?.type === 'api') r.link.from = call.link.tag;
+    let fed = fedBy.get(Flow.fnv64('r:' + tid)) || [];
+    if (!fed.length && r.events.some(e => e.rawName)) {
+      // In the order the events were logged (cmpEv), not by millisecond alone: the request that
+      // asked for the tool can share its millisecond with the result.
+      const res = r.events.filter(e => e.kind === 'log' && e.name === 'tool_result').at(-1);
+      const at = res && evKey(res), after = k => (k[0] - at[0] || k[1] - at[1] || k[2] - at[2]) > 0;
+      const next = at && apis.find(c => c.req && c !== call && c.who === r.who && after(c.req.sent));
+      if (next) fed = [next];
+    }
+    // A request sent again carried the result too; the one that got an answer is the one to name.
+    const to = fed.find(c => !c.retried) || fed[0];
+    if (to) r.link.to = to.link.tag;
+  }
+  // A span row under a call or tool (not under the interaction span of a turn), however deep and
+  // whatever the order of the rows, shows its tags. The walk up visits each row at most once
+  // (parents that name each other lead nowhere), and remembers where each row it passed leads.
+  const spanRow = new Map(), hostOf = new Map();
+  for (const r of rows) for (const e of r.events) if (e.kind === 'span' && e.span?.span_id) spanRow.set(e.span.span_id, r);
+  const parentOf = r => { const p = r.events[0].span?.parent_span_id; return p ? spanRow.get(p) : null; };
+  for (const r of rows) {
+    if (r.type !== 'span') continue;
+    const path = [];
+    let cur = r, host = null;
+    while (cur && !path.includes(cur)) {
+      if (hostOf.has(cur)) { host = hostOf.get(cur); break; }
+      path.push(cur);
+      const up = parentOf(cur);
+      if (!up || (up.type === 'span' && up.events[0].name === 'claude_code.interaction')) break;
+      if (up.type !== 'span') { host = up; break; }
+      cur = up;
+    }
+    for (const x of path) hostOf.set(x, host);
+    if (host) r.link = { from: host.link.tag ?? host.link.from, to: host.link.to, host: host.key };
+  }
+  // Turns: the prompt of yours that started each (the first logged with its prompt.id), and the
+  // rows logged while it ran. A task notification or a message from another agent is no prompt of
+  // yours: it heads no turn, also one it started (it then has a prompt.id of its own).
+  const pidOf = r => r.events.map(e => e.attrs?.['prompt.id']).find(Boolean) || null;
+  const yours = r => r.type === 'prompt' && Graph.yourPrompt(first(r, 'user_prompt'));
+  const heads = new Map(), turnOf = new Map();
+  for (const r of rows) {
+    const pid = yours(r) && pidOf(r);
+    if (pid && !heads.has(pid)) heads.set(pid, r);
+  }
+  if (rows.some(pidOf)) {
+    for (const r of rows) { const h = heads.get(pidOf(r)); if (h && h !== r) turnOf.set(r, h); }
+  } else {
+    let head = null;
+    for (const r of rows) {
+      if (yours(r)) head = r;
+      else if (head) turnOf.set(r, head);
+    }
+  }
+  const callsOf = new Map();
+  for (const [r, h] of turnOf) {
+    if (r.link.tag) { if (!callsOf.has(h)) callsOf.set(h, []); callsOf.get(h).push(r.link.tag); }
+    if (r.type !== 'api' && r.type !== 'tool' && !r.link.host) r.link.turn = h.key;
+  }
+  for (const [h, t] of callsOf) h.link.calls = [t[0], t[t.length - 1], t.length];
+  // Subagents: the Agent call that started each, as the graph pairs them (no event links the two).
+  if (rows.some(r => r.who)) {
+    for (const nd of Graph.buildGraph(s).nodes.values()) {
+      const c = nd.kind === 'agent' && !nd.rec?.noEvents ? nd.rec.call : null, agent = c && byKey.get('tool:' + c.id);
+      if (!agent) continue;
+      const tags = rows.filter(r => r.who === nd.rec.id).map(r => r.link.tag).filter(Boolean);
+      if (tags.length) agent.link.spawned = [tags[0], tags[tags.length - 1], tags.length];
+    }
+  }
+  // A call sent again: the call that resent it.
+  for (const [i, r] of apis.entries()) {
+    if (!r.retried || !r.req?.fp) continue;
+    const again = apis.slice(i + 1).find(c => c.req && c.req.fp === r.req.fp && c.req.who === r.req.who && c.req.qsrc === r.req.qsrc);
+    if (again) r.link.again = again.link.tag;
+  }
+  for (const r of apis) if (r.who && r.link.tag) r.link.sub = true;
+  s.tagKeys = tagKeys; s.rowIndex = byKey; s.linked = true;
+}
+
 const truthy = v => v === true || String(v) === 'true';
 const noResponse = why => `∅ no response logged (${Graph.NO_RESPONSE[why]})`;
 const DISCARDED_LINE = '⚠ response discarded: the next request went on without it (likely a stream cut off mid-response: Claude Code then shows an API error or retries)';
@@ -830,14 +977,24 @@ function rowView(row) {
     const l2 = [];
     // Codex's own word for the decision (approved, denied …); the page reads accept or reject.
     if (d) l2.push(`${d.raw?.attrs?.decision ?? d.attrs.decision ?? ''} (${d.attrs.source ?? d.attrs.decision_source ?? ''})`);
-    if (r) l2.push(String(r.attrs.success) === 'true' ? '✓ success' : `✗ failed${r.attrs.error ? ': ' + oneLine(r.attrs.error, 160) : ''}`);
-    else if (d?.attrs?.decision === 'reject') {}
-    else if (ex?.attrs?.success != null) l2.push(String(ex.attrs.success) === 'true' ? '✓ success' : `✗ failed${ex.attrs.error ? ': ' + oneLine(ex.attrs.error, 160) : ''}`);
-    else if (d) l2.push(row.superseded ? '∅ no result logged (its agent has already sent its next request)' : row.exited ? '∅ no result logged (the session exited)' : 'running…');
+    // The outcome: the logged result, else (unless rejected) the execution span, else what a later
+    // request body told the model (row.bodyError, from the server's tool_errors).
+    const rejected = d?.attrs?.decision === 'reject', be = row.bodyError;
+    const outcome = r || (!rejected && ex?.attrs?.success != null ? ex : null);
+    const failed = outcome ? String(outcome.attrs.success) !== 'true' : !rejected && !!be;
+    // Claude Code logs a command that exits non-zero as "Shell command failed": its exit code is
+    // in the result the model got. Codex's error already names it.
+    const code = num(a.exit_code) ?? be?.exitCode ?? null, err = outcome?.attrs?.error ? String(outcome.attrs.error) : '';
+    const why = code != null && code !== 0 && !/exit code/i.test(err) ? `exit code ${code}${err ? ` (${err})` : ''}` : err;
+    if (outcome || failed) l2.push(failed ? `✗ failed${why ? ': ' + oneLine(why, 160) : ''}` : '✓ success');
+    else if (d && !rejected) l2.push(row.superseded ? '∅ no result logged (its agent has already sent its next request)' : row.exited ? '∅ no result logged (the session exited)' : 'running…');
     if (r?.attrs?.tool_result_size_bytes != null) l2.push(`${fmtTok(num(r.attrs.tool_result_size_bytes))}B result`);
     v.l2 = l2.join(' · ');
-    v.failed = (r && String(r.attrs.success) !== 'true') || d?.attrs?.decision === 'reject' || (d?.attrs?.decision !== 'reject' && !r && ex != null && String(ex.attrs?.success) === 'false');
-    v.search = name;
+    v.failed = failed || rejected;
+    v.exitCode = failed ? code : null;
+    // A failed or rejected call reads so at a glance: its badge, and a red edge (see buildRowEl).
+    if (v.failed) { v.cls = 'b-error'; v.badge = rejected ? 'rejected' : 'failed'; }
+    v.search = name + (v.failed ? ' failed' : '');
   } else if (row.type === 'span') {
     const e = row.events[0];
     v.badge = e.name.replace(/^claude_code\./, '');
@@ -1052,6 +1209,7 @@ function renderSessionHead(s, head) {
         : el('span', null, el('b', { text: fmtCost(s.cost) || '$0' })),
       s.refused ? el('span', { class: 'refused', title: 'Model calls that ended in a refusal (stop_reason "refusal"). Type "refused" in the filter to list them.' }, el('b', { text: s.refused }), ' refused') : null,
       s.discarded ? el('span', { class: 'discarded', title: 'Model calls whose response Claude Code discarded: the next request of the same agent went on without it (likely a stream cut off mid-response, for example by sleep). Type "discarded" in the filter to list them.' }, el('b', { text: s.discarded }), ' discarded') : null,
+      s.failed ? el('span', { class: 'failed', title: 'Tool calls that failed (a terminal command that exited non-zero, for example) or were rejected. Type "failed" in the filter to list them.' }, el('b', { text: s.failed }), ' failed') : null,
       s.fellBack ? el('span', { class: 'fellback', title: 'Model calls that a model refused and another model then answered (server-side fallback). Type "fallback" in the filter to list them.' }, el('b', { text: s.fellBack }), ' fallback') : null,
       el('a', { class: 'btn', href: visualHref(s.id), title: 'Show this session as a diagram: a graph of its agents, models and tools, or a flow of its steps in time, whichever you viewed last (Cmd/Ctrl-click: new tab)',
         onclick: ev => ev.stopPropagation() }, '◎ Visual')));
@@ -1062,10 +1220,17 @@ function renderSessionHead(s, head) {
 // whether its session has exited (an /exit or /clear, or a restart after it), whether a later
 // request left its response out, interrupted it or ended its tool, and the tools a call asked for.
 // So its view is part of it, not only its events.
-const rowSig = (r, open) => r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '') + (r.discardedBy ? 'd' : '') + '|' + JSON.stringify(r.view);
+const rowSig = (r, open) => r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '') + (r.discardedBy ? 'd' : '') + '|' + JSON.stringify(r.view) + JSON.stringify(r.link || null);
+
+const HEAD_TITLES = {
+  'tokens in/out (cache)': 'uncached input / output tokens (cache read / cache write)',
+  call: 'Model call tags: #n is a model call. A tool shows the call that asked for it and, after →, the call its result went back in; '
+    + 'a prompt, the first call it started. Click a tag to go to its call.',
+};
 
 function renderRows(s, body, rows) {
-  if (!body.firstChild) body.append(el('div', { class: 'grid r-headrow' }, ...['time', 'type', 'summary', 'model', 'tokens in/out (cache)'].map(t => el('span', { text: t, title: t === 'tokens in/out (cache)' ? 'uncached input / output tokens (cache read / cache write)' : null })), el('span', { class: 'num', text: 'cost' }), el('span', { class: 'num', text: 'time' })));
+  if (!s.linked) linkRows(s);
+  if (!body.firstChild) body.append(el('div', { class: 'grid r-headrow' }, ...['time', 'call', 'type', 'summary', 'model', 'tokens in/out (cache)'].map(t => el('span', { text: t, title: HEAD_TITLES[t] || null })), el('span', { class: 'num', text: 'cost' }), el('span', { class: 'num', text: 'time' })));
   const wanted = [];
   for (const r of rows) {
     const id = s.id + '|' + r.key;
@@ -1090,6 +1255,39 @@ function renderRows(s, body, rows) {
   while (cur) { const n = cur.nextElementSibling; cur.remove(); cur = n; }
 }
 
+// The tag colour of model call #n: hues a golden angle apart, so calls next to each other differ.
+const lkHue = n => Math.round((n * 137.508 + 25) % 360);
+
+// A row's call cell: the tags of the calls it is linked to (see linkRows). A tag takes you to its call.
+function linkCell(s, r) {
+  const L = r.link || {}, kids = [];
+  // The row a tag goes to is looked up on click: a call's row can change its key (api:rq: to
+  // api:rb: once its response body arrives) while this cell, whose tags did not change, stays drawn.
+  const go = keyOf => ev => { ev.stopPropagation(); jumpToRow(s, keyOf()); };
+  const tag = (n, own, text, title) => n && el('span', { class: 'lk-tag' + (own ? ' own' : ''), style: `--h:${lkHue(n)}`, text, title, onclick: go(() => s.tagKeys?.get(n)) });
+  const range = ([a, b, k]) => k > 1 ? `${k} model calls, #${a} to #${b}` : `model call #${a}`;
+  const host = L.host && s.rowIndex?.get(L.host);
+  if (L.tag) kids.push(tag(L.tag, true, (L.sub ? '⤷' : '') + '#' + L.tag, `Model call #${L.tag}${L.sub ? ', made by a subagent' : ''}`));
+  if (L.again) kids.push(tag(L.again, false, '↻#' + L.again, `Sent again as model call #${L.again}`));
+  if (L.from) kids.push(tag(L.from, false, '#' + L.from, host?.type === 'api' ? `Part of model call #${L.from}`
+    : host ? `Part of a tool call that model call #${L.from} asked for` : `Asked for by model call #${L.from}`));
+  if (L.to) kids.push(tag(L.to, false, '→#' + L.to, `Its result went back to the model in call #${L.to}`));
+  if (L.spawned) kids.push(tag(L.spawned[0], false, '⤷#' + L.spawned[0], `Started a subagent, which made ${range(L.spawned)}`));
+  if (L.calls) kids.push(tag(L.calls[0], false, '→#' + L.calls[0], `This prompt started ${range(L.calls)}`));
+  if (L.turn) kids.push(el('span', { class: 'lk-tag lk-turn', text: 'turn', title: 'Logged during the turn of a prompt, which names no model or tool call: click to go to the prompt', onclick: go(() => L.turn) }));
+  return el('span', { class: 'lk' }, kids);
+}
+
+// Scrolls row `key` of session s into view and flashes it; false when it isn't drawn (the filter,
+// or unticked spans or minor events, hide it).
+function jumpToRow(s, key) {
+  const re = key && rowEls.get(s.id + '|' + key);
+  if (!re || !re.el.parentNode) return false;
+  re.el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  re.el.classList.remove('flash'); void re.el.offsetWidth; re.el.classList.add('flash');
+  return true;
+}
+
 function tokCell(t) {
   if (!t || (t.in == null && t.out == null)) return el('span', { class: 'tok' });
   return el('span', { class: 'tok', title: `input ${t.in ?? '–'}, output ${t.out ?? '–'}, cache read ${t.cr ?? '–'}, cache write ${t.cw ?? '–'}` },
@@ -1106,16 +1304,22 @@ function buildRowEl(s, r, open) {
   if (v.tool) l1.append(el('span', { class: 'toolname' + (v.failed ? ' bad' : ''), text: v.tool }), ' ');
   l1.append(v.l1 || '');
   sumKids.push(l1);
-  if (v.l2) sumKids.push(el('div', { class: 'l2', text: v.l2 }));
+  // The failure in a tool's second line is red: ' · ' parts as v.l2 joins them, text unchanged.
+  if (v.l2) sumKids.push(v.failed ? el('div', { class: 'l2' }, v.l2.split(' · ').flatMap((t, i) => [i ? ' · ' : '', t.startsWith('✗') ? el('span', { class: 'bad', text: t }) : t]))
+    : el('div', { class: 'l2', text: v.l2 }));
   const mainRow = el('div', { class: 'grid r-main' },
     el('span', { class: 'time', text: fmtTime(v.time), title: new Date(v.time).toISOString() }),
+    linkCell(s, r),
     el('span', null, el('span', { class: 'badge ' + v.cls, text: v.badge, title: v.badge })),
     el('div', { class: 'sum' }, sumKids),
     el('span', { class: 'model', text: v.model || '', title: v.modelTitle || v.model || '' }),
     tokCell(v.tokens),
     el('span', { class: 'num', text: fmtCost(v.cost) }),
     el('span', { class: 'num muted', text: fmtDur(v.dur) }));
-  const row = el('div', { class: 'row' + (open ? ' open' : '') + (v.refusal ? ' k-' + v.refusal.kind : '') + (v.discarded ? ' k-discarded' : '') }, mainRow);
+  // The left edge in the colour of the row's call: its own, or that of the call that asked for it.
+  const rail = r.link?.tag || r.link?.from;
+  const row = el('div', { class: 'row' + (open ? ' open' : '') + (v.refusal ? ' k-' + v.refusal.kind : '') + (v.discarded ? ' k-discarded' : '') + (v.failed ? ' k-failed' : '') + (rail ? ' lk-rail' : ''),
+    'data-key': r.key, style: rail ? `--h:${lkHue(rail)}` : null }, mainRow);
   mainRow.addEventListener('click', () => {
     if (window.getSelection().toString()) return;   // don't toggle when selecting text
     const isOpen = [...r.aliases].some(k => S.openRows.has(s.id + '|' + k));

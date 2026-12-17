@@ -237,6 +237,84 @@ test('failed and rejected tool calls', () => {
   assert.equal(s.rows[0].view.failed, true);
   assert.equal(s.rows[1].view.l2, 'reject (user_reject)');
   assert.equal(s.rows[1].view.failed, true);
+  // Each reads so at a glance: a red badge saying what went wrong, and the filter finds both.
+  same(s.rows.map(r => [r.view.badge, r.view.cls]), [['failed', 'b-error'], ['rejected', 'b-error']]);
+  assert.ok(s.rows.every(r => r.view.search.includes('failed')));
+  assert.equal(s.failed, 2);
+});
+
+test('a failed tool row is drawn with a red edge, badge, name and failure, and the header counts it', () => {
+  const dom = fakeDom(), dapp = load({ dom });
+  const s = session(dapp, [
+    log('tool_result', { tool_use_id: 'a', tool_name: 'Bash', success: 'true' }, { ts: 1 }),
+    log('tool_decision', { tool_use_id: 'b', tool_name: 'Bash', decision: 'accept', source: 'config' }, { ts: 2 }),
+    log('tool_result', { tool_use_id: 'b', tool_name: 'Bash', success: 'false', error: 'Shell command failed', tool_result_size_bytes: 40 }, { ts: 3 }),
+  ]);
+  const body = dom.document.createElement('div');
+  dapp.renderRows(s, body, s.rows);
+  const [ok, bad] = body.findAll('row');
+  const look = r => [r.className, r.findAll('badge')[0].className, r.findAll('badge')[0].textContent, r.findAll('toolname')[0].className,
+    r.findAll('l2')[0].textContent, r.findAll('l2')[0].findAll('bad').map(b => b.textContent)];
+  same(look(ok), ['row', 'badge b-tool', 'tool', 'toolname', '✓ success', []]);
+  same(look(bad), ['row k-failed', 'badge b-error', 'failed', 'toolname bad', 'accept (config) · ✗ failed: Shell command failed · 40B result', ['✗ failed: Shell command failed']]);
+  const head = dom.document.createElement('div');
+  dapp.renderSessionHead(s, head);
+  same(head.findAll('failed').map(e => [e.textContent, /Type "failed" in the filter/.test(e.getAttribute('title'))]), [['1 failed', true]]);
+  // Without a failure, the header says nothing of it.
+  const clean = session(dapp, [log('tool_result', { tool_use_id: 'a', tool_name: 'Bash', success: 'true' }, { ts: 1 })]);
+  const head2 = dom.document.createElement('div');
+  dapp.renderSessionHead(clean, head2);
+  assert.equal(head2.findAll('failed').length, 0);
+});
+
+test('a successful or running tool call keeps its tool badge and is not counted as failed', () => {
+  const s = session(app, [
+    log('tool_decision', { tool_use_id: 'a', tool_name: 'Bash', decision: 'accept', source: 'config' }, { ts: 1 }),
+    log('tool_result', { tool_use_id: 'a', tool_name: 'Bash', success: 'true' }, { ts: 2 }),
+    log('tool_decision', { tool_use_id: 'b', tool_name: 'Bash', decision: 'accept', source: 'config' }, { ts: 3 }),
+  ]);
+  same(s.rows.map(r => [r.view.badge, r.view.cls, r.view.failed, r.view.exitCode]), [['tool', 'b-tool', false, null], ['tool', 'b-tool', false, null]]);
+  assert.ok(!s.rows[0].view.search.includes('failed'));
+  assert.equal(s.failed, 0);
+});
+
+test('a terminal command that exits non-zero shows its exit code from the next request body', () => {
+  // Claude Code 2.1.339 logs only "Shell command failed"; the result the model got says "Exit code 2",
+  // which the server lists in the request body's summary (tool_errors).
+  const body = (ts, errors) => log('api_request_body', { request_body_id: 'rb' + ts, query_source: 'repl_main_thread' }, { ts, summary: { tool_errors: errors } });
+  const failed = log('tool_result', { tool_use_id: 'a', tool_name: 'Bash', success: 'false', error: 'Shell command failed', tool_result_size_bytes: 40 }, { ts: 2 });
+  const tool = s => s.rows.find(r => r.key === 'tool:a').view;
+  let v = tool(session(app, [failed]));
+  assert.equal(v.l2, '✗ failed: Shell command failed · 40B result');
+  assert.equal(v.exitCode, null);
+  // The first body to report the call wins; another call's error, or a malformed entry, changes nothing.
+  v = tool(session(app, [failed, body(3, [{ tool_use_id: 'z', exit_code: 9 }, null, { exit_code: 7 }, { tool_use_id: 'a', exit_code: 2 }]), body(4, [{ tool_use_id: 'a', exit_code: 5 }])]));
+  assert.equal(v.l2, '✗ failed: exit code 2 (Shell command failed) · 40B result');
+  assert.equal(v.exitCode, 2);
+  assert.equal(v.badge, 'failed');
+  // A result the body reports as an error without an exit code adds nothing.
+  assert.equal(tool(session(app, [failed, body(3, [{ tool_use_id: 'a' }])])).l2, '✗ failed: Shell command failed · 40B result');
+  // A logged success wins over the body.
+  const ok = log('tool_result', { tool_use_id: 'a', tool_name: 'Bash', success: 'true' }, { ts: 2 });
+  v = tool(session(app, [ok, body(3, [{ tool_use_id: 'a', exit_code: 1 }])]));
+  same([v.l2, v.failed, v.exitCode, v.badge], ['✓ success', false, null, 'tool']);
+  // A body summarized before the server listed errors has none.
+  assert.equal(tool(session(app, [failed, log('api_request_body', { request_body_id: 'rb9' }, { ts: 3, summary: {} })])).l2, '✗ failed: Shell command failed · 40B result');
+});
+
+test('a tool call with no outcome logged is failed when a later request body reports its result as an error', () => {
+  const decide = (tu, decision = 'accept') => log('tool_decision', { tool_use_id: tu, tool_name: 'Bash', decision, source: 'config' }, { ts: 1 });
+  const body = log('api_request_body', { request_body_id: 'rb2' }, { ts: 5, summary: { tool_errors: [{ tool_use_id: 'a', exit_code: 1 }, { tool_use_id: 'b' }, { tool_use_id: 'r' }] } });
+  const s = session(app, [decide('a'), decide('b'), decide('c'), decide('r', 'reject'), body]);
+  const v = Object.fromEntries(s.rows.filter(r => r.type === 'tool').map(r => [r.key, plain([r.view.l2, r.view.failed, r.view.badge])]));
+  same(v, {
+    'tool:a': ['accept (config) · ✗ failed: exit code 1', true, 'failed'],
+    'tool:b': ['accept (config) · ✗ failed', true, 'failed'],
+    'tool:c': ['accept (config) · running…', false, 'tool'],
+    // A rejected call stays rejected: the body's error is the rejection.
+    'tool:r': ['reject (config)', true, 'rejected'],
+  });
+  assert.equal(s.failed, 3);
 });
 
 test('a span alone makes an API or tool row; other spans stay span rows', () => {

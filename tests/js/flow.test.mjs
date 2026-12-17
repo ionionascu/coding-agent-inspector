@@ -292,9 +292,16 @@ test('a Codex call keeps its id from its request to its end, so an open block st
     cx('codex.sse_event', { 'event.kind': 'response.completed', input_token_count: '100', cached_token_count: 0, output_token_count: '5' }, 3)])).root)[1];
   assert.equal(done.view.status, 'done');
   assert.equal(done.id, waiting.id);
-  // A request body that names neither (an older release) is known by its event.
+  // A call that a new request of its thread interrupted is over with no end: it keeps its id too
+  // (the block it starts merges the new request, a model call as well).
+  const cut = blocks(Flow.build(session(app, [...sent, cx('codex.websocket_request', { duration_ms: '0', success: 'true' }, 2)])).root)[1];
+  assert.equal(cut.items.length, 2);
+  assert.equal(cut.id, waiting.id);
+  // A request body that names neither (an older release) is known by its event, waiting or over.
   const bare = log('api_request_body', { model: OPUS, query_source: 'repl_main_thread' }, { ts: T(1), summary: { n_messages: 1 } });
   assert.equal(blocks(flow([prompt(0, 'go'), bare]).root)[1].id, 'm:ev' + bare.id);
+  const exit = prompt(2, '/exit', { command_name: 'exit', command_source: 'builtin' });
+  assert.equal(blocks(flow([prompt(0, 'go'), bare, exit]).root)[1].id, 'm:ev' + bare.id);
 });
 
 // ------------------------------------------------------------------ build: parallel steps
