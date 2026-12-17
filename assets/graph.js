@@ -662,8 +662,10 @@ const Graph = (() => {
       const a = e.attrs || {};
       if (e.name === 'api_response_body' && a.request_body_id) { withBody.add(a.request_body_id); if (a.request_id) answered.add(a.request_id); }
     }
-    const who = a => canonAgent(a.agent_id) || '', place = a => [who(a), a.query_source || '', a.model || ''].join('|');
-    const bodies = logs.filter(e => e.name === 'api_request_body' && e.attrs?.request_body_id && e.attrs.model && !withBody.has(e.attrs.request_body_id));
+    // A request body's model falls back to its summary's, as in the list, graph and flow; an api_request has no summary.
+    const modelOf = e => e.attrs?.model || e.summary?.model || '';
+    const place = e => [canonAgent(e.attrs.agent_id) || '', e.attrs.query_source || '', modelOf(e)].join('|');
+    const bodies = logs.filter(e => e.name === 'api_request_body' && e.attrs?.request_body_id && modelOf(e) && !withBody.has(e.attrs.request_body_id));
     const ends = logs.filter(e => e.name === 'api_request' && requestStatus(e.attrs) && e.attrs.request_id && e.attrs.model && !answered.has(e.attrs.request_id))
       .sort((x, y) => logOrder(at(x), at(y)));
     const out = new Map(), taken = new Set();
@@ -672,7 +674,7 @@ const Graph = (() => {
       let best = null;
       for (const b of bodies) {
         const rb = b.attrs.request_body_id;
-        if (taken.has(rb) || place(b.attrs) !== place(e.attrs) || logOrder(at(b), at(e)) >= 0) continue;
+        if (taken.has(rb) || place(b) !== place(e) || logOrder(at(b), at(e)) >= 0) continue;
         if (!best || logOrder(at(b), at(best)) > 0) best = b;
       }
       if (best) { taken.add(best.attrs.request_body_id); out.set(e.attrs.request_id, best.attrs.request_body_id); }

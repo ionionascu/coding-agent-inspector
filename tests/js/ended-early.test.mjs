@@ -79,6 +79,22 @@ test('an ended-early call without a response body is paired with its request bod
     { 'rq-rb1': 'rb1' });
 });
 
+// The page also reads a request body's model from its summary (the list, graph and flow do).
+test('regression: a request body naming its model only in its summary still pairs with its cut-off end', () => {
+  const pairs = evs => plain(Object.fromEntries(Graph.earlyEndBodies(evs)));
+  const summaryOnly = (e, model) => ({ ...e, attrs: { ...e.attrs, model: undefined }, summary: { ...e.summary, model } });
+  assert.deepEqual(pairs([summaryOnly(req('rb1', 1), 'm'), done('rb1', 2, 'failed')]), { 'rq-rb1': 'rb1' });
+  // The attribute still wins over the summary, and the summary's model must match the end's.
+  assert.deepEqual(pairs([req('rb1', 1), summaryOnly(req('rb2', 1.5), 'h'), done('rb1', 2, 'failed')]), { 'rq-rb1': 'rb1' });
+  assert.deepEqual(pairs([req('rb1', 1, { model: 'h' }), done('rb1', 2, 'failed')]), {});
+  // No model anywhere: nothing to compare, nothing to pair.
+  assert.deepEqual(pairs([summaryOnly(req('rb1', 1), undefined), done('rb1', 2, 'failed')]), {});
+  // The list shows one cut-off row, not the request body and its end apart.
+  const s = session(app, [prompt(0, 'go'), summaryOnly(req('rb1', 1), 'm'), done('rb1', 2, 'failed', { out: 8 })]);
+  same(s.rows.filter(r => r.type === 'api').map(r => r.key), ['api:rb:rb1']);
+  assert.equal(row(s, 'rb1').view.badge, 'cut off');
+});
+
 test('the list shows a bodiless cut-off call in its request body\'s row, ended', () => {
   const s = session(app, [prompt(0, 'go'), req('rb1', 1), done('rb1', 2, 'failed', { out: 8 })]);
   same(s.rows.filter(r => r.type === 'api').map(r => r.key), ['api:rb:rb1']);
