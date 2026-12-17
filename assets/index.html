@@ -753,38 +753,54 @@ function linkRows(s) {
     if (call?.type === 'api') r.link.from = call.link.tag;
     let fed = fedBy.get(Flow.fnv64('r:' + tid)) || [];
     if (!fed.length && r.events.some(e => e.rawName)) {
-      const res = r.events.filter(e => e.kind === 'log' && e.name === 'tool_result');
-      const at = res.length ? Math.max(...res.map(e => e.ts_ms)) : null;
-      const next = at == null ? null : apis.find(c => c.req && c.who === r.who && c.req.ts >= at);
+      // In the order the events were logged (cmpEv), not by millisecond alone: the request that
+      // asked for the tool can share its millisecond with the result.
+      const res = r.events.filter(e => e.kind === 'log' && e.name === 'tool_result').at(-1);
+      const at = res && evKey(res), after = k => (k[0] - at[0] || k[1] - at[1] || k[2] - at[2]) > 0;
+      const next = at && apis.find(c => c.req && c !== call && c.who === r.who && after(c.req.sent));
       if (next) fed = [next];
     }
     // A request sent again carried the result too; the one that got an answer is the one to name.
     const to = fed.find(c => !c.retried) || fed[0];
     if (to) r.link.to = to.link.tag;
   }
-  // A span row under a call or tool (not under the interaction span of a turn) shows its tags.
-  const spanRow = new Map();
+  // A span row under a call or tool (not under the interaction span of a turn), however deep and
+  // whatever the order of the rows, shows its tags. The walk up visits each row at most once
+  // (parents that name each other lead nowhere), and remembers where each row it passed leads.
+  const spanRow = new Map(), hostOf = new Map();
   for (const r of rows) for (const e of r.events) if (e.kind === 'span' && e.span?.span_id) spanRow.set(e.span.span_id, r);
+  const parentOf = r => { const p = r.events[0].span?.parent_span_id; return p ? spanRow.get(p) : null; };
   for (const r of rows) {
     if (r.type !== 'span') continue;
-    const e = r.events[0], up = e.span?.parent_span_id ? spanRow.get(e.span.parent_span_id) : null;
-    if (up && up !== r && !(up.type === 'span' && up.events[0].name === 'claude_code.interaction'))
-      r.link = { from: up.link.tag ?? up.link.from, to: up.link.to, host: up.key };
+    const path = [];
+    let cur = r, host = null;
+    while (cur && !path.includes(cur)) {
+      if (hostOf.has(cur)) { host = hostOf.get(cur); break; }
+      path.push(cur);
+      const up = parentOf(cur);
+      if (!up || (up.type === 'span' && up.events[0].name === 'claude_code.interaction')) break;
+      if (up.type !== 'span') { host = up; break; }
+      cur = up;
+    }
+    for (const x of path) hostOf.set(x, host);
+    if (host) r.link = { from: host.link.tag ?? host.link.from, to: host.link.to, host: host.key };
   }
-  // Turns: the prompt that started each (the first logged with its prompt.id; later ones, such as
-  // a task notification, are part of it), and the rows logged while it ran.
+  // Turns: the prompt of yours that started each (the first logged with its prompt.id), and the
+  // rows logged while it ran. A task notification or a message from another agent is no prompt of
+  // yours: it heads no turn, also one it started (it then has a prompt.id of its own).
   const pidOf = r => r.events.map(e => e.attrs?.['prompt.id']).find(Boolean) || null;
+  const yours = r => r.type === 'prompt' && Graph.yourPrompt(first(r, 'user_prompt'));
   const heads = new Map(), turnOf = new Map();
   for (const r of rows) {
-    const pid = r.type === 'prompt' && pidOf(r);
+    const pid = yours(r) && pidOf(r);
     if (pid && !heads.has(pid)) heads.set(pid, r);
   }
-  if (heads.size) {
+  if (rows.some(pidOf)) {
     for (const r of rows) { const h = heads.get(pidOf(r)); if (h && h !== r) turnOf.set(r, h); }
-  } else if (!rows.some(pidOf)) {
+  } else {
     let head = null;
     for (const r of rows) {
-      if (r.type === 'prompt' && Graph.yourPrompt(first(r, 'user_prompt'))) head = r;
+      if (yours(r)) head = r;
       else if (head) turnOf.set(r, head);
     }
   }
@@ -1245,8 +1261,10 @@ const lkHue = n => Math.round((n * 137.508 + 25) % 360);
 // A row's call cell: the tags of the calls it is linked to (see linkRows). A tag takes you to its call.
 function linkCell(s, r) {
   const L = r.link || {}, kids = [];
-  const go = key => ev => { ev.stopPropagation(); jumpToRow(s, key); };
-  const tag = (n, own, text, title) => n && el('span', { class: 'lk-tag' + (own ? ' own' : ''), style: `--h:${lkHue(n)}`, text, title, onclick: go(s.tagKeys?.get(n)) });
+  // The row a tag goes to is looked up on click: a call's row can change its key (api:rq: to
+  // api:rb: once its response body arrives) while this cell, whose tags did not change, stays drawn.
+  const go = keyOf => ev => { ev.stopPropagation(); jumpToRow(s, keyOf()); };
+  const tag = (n, own, text, title) => n && el('span', { class: 'lk-tag' + (own ? ' own' : ''), style: `--h:${lkHue(n)}`, text, title, onclick: go(() => s.tagKeys?.get(n)) });
   const range = ([a, b, k]) => k > 1 ? `${k} model calls, #${a} to #${b}` : `model call #${a}`;
   const host = L.host && s.rowIndex?.get(L.host);
   if (L.tag) kids.push(tag(L.tag, true, (L.sub ? '⤷' : '') + '#' + L.tag, `Model call #${L.tag}${L.sub ? ', made by a subagent' : ''}`));
@@ -1256,7 +1274,7 @@ function linkCell(s, r) {
   if (L.to) kids.push(tag(L.to, false, '→#' + L.to, `Its result went back to the model in call #${L.to}`));
   if (L.spawned) kids.push(tag(L.spawned[0], false, '⤷#' + L.spawned[0], `Started a subagent, which made ${range(L.spawned)}`));
   if (L.calls) kids.push(tag(L.calls[0], false, '→#' + L.calls[0], `This prompt started ${range(L.calls)}`));
-  if (L.turn) kids.push(el('span', { class: 'lk-tag lk-turn', text: 'turn', title: 'Logged during the turn of a prompt, which names no model or tool call: click to go to the prompt', onclick: go(L.turn) }));
+  if (L.turn) kids.push(el('span', { class: 'lk-tag lk-turn', text: 'turn', title: 'Logged during the turn of a prompt, which names no model or tool call: click to go to the prompt', onclick: go(() => L.turn) }));
   return el('span', { class: 'lk' }, kids);
 }
 

@@ -290,3 +290,84 @@ test('clicking a tag goes to its call without opening the row it sits in; a hidd
   assert.equal(app.jumpToRow(s, 'api:rb:rb1'), true);
   assert.equal(app.jumpToRow(s, undefined), false);
 });
+
+test('clicking a turn tag goes to the prompt of the turn', () => {
+  const dom = fakeDom(), app = load({ now: NOW, dom });
+  const s = session(app, [...loop(), log('hook_execution_complete', { hook_name: 'Stop', 'prompt.id': 'p1' }, { ts: T(8) })]);
+  const body = dom.document.createElement('div');
+  app.renderRows(s, body, s.rows);
+  const hook = body.children.at(-1), [turn] = hook.findAll('lk-tag');
+  assert.equal(turn.textContent, 'turn');
+  for (const fn of turn.listeners.click) fn({ stopPropagation() {} });
+  assert.ok(body.children[1].classList.contains('flash'));
+});
+
+// ------------------------------------------------------------------ review regressions (PR #22)
+
+test('regression: a Codex result logged in the same millisecond as the request that asked for it goes back in the next request, not that one', () => {
+  const app = load({ now: NOW });
+  let id = 3000;
+  const cx = (name, attrs, ts) => ({ id: id++, kind: 'log', name, ts_ms: T(ts), seq: null, session_id: 'root', received_ms: T(ts),
+    attrs: { 'event.name': name, 'conversation.id': 'root', model: 'gpt-6.2-astra', ...attrs }, resource: { 'service.name': 'codex_exec' } });
+  const done = ts => cx('codex.sse_event', { 'event.kind': 'response.completed', input_token_count: '1', output_token_count: '1', ttft_ms: 1 }, ts);
+  // Codex logs no sequence: within one millisecond, the order is the order the store took them in.
+  const s = linked(app, [
+    cx('codex.websocket_request', { duration_ms: '0', success: 'true' }, 1), done(1),
+    cx('codex.tool_decision', { call_id: 'c1', tool_name: 'exec_command', decision: 'approved', source: 'Config' }, 1),
+    cx('codex.tool_result', { call_id: 'c1', tool_name: 'exec_command', arguments: '{"cmd":"ls"}', output: 'a', success: 'true' }, 1),
+    cx('codex.websocket_request', { duration_ms: '0', success: 'true' }, 1), done(2),
+  ]);
+  same(s.rows.find(r => r.type === 'tool').link, { from: 1, to: 2 });
+});
+
+test('regression: a span row whose parent span row sorts after it still shows the tags of the call or tool above both', () => {
+  const app = load({ now: NOW });
+  const s = linked(app, [
+    ...loop(),
+    span('claude_code.tool', { tool_use_id: 'toolu_1', tool_name: 'Bash' }, { ts: T(3), end: T(4), spanId: 'tool1' }),
+    // Exported before its parent, in the same millisecond: its row comes first.
+    span('claude_code.inner', {}, { ts: T(3), end: T(3), spanId: 'inner1', parent: 'mid1', id: 500 }),
+    span('claude_code.mid', {}, { ts: T(3), end: T(3), spanId: 'mid1', parent: 'tool1', id: 501 }),
+    // Spans whose parents name each other: no call above them, and no endless walk.
+    span('claude_code.loop', {}, { ts: T(5), end: T(5), spanId: 'l1', parent: 'l2' }),
+    span('claude_code.loop', {}, { ts: T(5), end: T(5), spanId: 'l2', parent: 'l1' }),
+  ]);
+  const of = name => s.rows.filter(r => r.events[0].name === name).map(r => plain(r.link));
+  same(of('claude_code.inner'), [{ from: 1, to: 2, host: 'tool:toolu_1' }]);
+  same(of('claude_code.mid'), [{ from: 1, to: 2, host: 'tool:toolu_1' }]);
+  same(of('claude_code.loop'), [{}, {}]);
+});
+
+test('regression: a task notification that starts a turn of its own is not a prompt of yours, and names no calls', () => {
+  const app = load({ now: NOW });
+  const notice = '<task-notification><tool-use-id>x</tool-use-id><status>completed</status></task-notification>';
+  const s = linked(app, [
+    ...loop(),
+    prompt(9, notice, 'p2'),
+    ...call(10, 'rb3', 'rq3', { pid: 'p2' }),
+  ]);
+  same(s.rows.find(r => r.type === 'prompt' && r.ts === T(9)).link, {});
+  same(row(s, 'api:rb:rb3').link, { tag: 3 });
+  // Your own prompt still heads its turn.
+  same(row(s, 'ev:1').link, { calls: [1, 2, 2] });
+});
+
+test('regression: a tag drawn before its call\'s row was rekeyed still goes to that call', () => {
+  const dom = fakeDom(), app = load({ now: NOW, dom });
+  const s = session(app, [
+    log('api_request', { request_id: 'rq1', model: 'claude-opus-5-5' }, { ts: T(1) }),
+    ...tool(3, 'toolu_1', 'rq1'),
+  ]);
+  app.S.sessions.set(s.id, s);
+  const body = dom.document.createElement('div');
+  app.renderRows(s, body, s.rows);
+  same(s.rows.map(r => r.key), ['api:rq:rq1', 'tool:toolu_1']);
+  const toolEl = body.children[2];
+  // The response body arrives late: the call's row is now known by its request body.
+  s.events.push(log('api_response_body', { request_body_id: 'rb1', request_id: 'rq1' }, { ts: T(2) }));
+  app.buildSession(s); app.renderRows(s, body, s.rows);
+  same(s.rows.map(r => r.key), ['api:rb:rb1', 'tool:toolu_1']);
+  assert.equal(body.children[2], toolEl, 'the tool row is not redrawn: its tags did not change');
+  for (const fn of toolEl.findAll('lk-tag')[0].listeners.click) fn({ stopPropagation() {} });
+  assert.ok(body.children[1].classList.contains('flash'), 'the call it names flashes');
+});
