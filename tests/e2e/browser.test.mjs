@@ -927,14 +927,22 @@ test('the list links each tool to its model calls: tags, a coloured edge, tags t
       { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ltu1', content: 'a b' }] }] }) }));
   await waitFor(`${tags} === '→#1,#1,#1→#2,#2'`, 'the call the result went back in');
 
-  // A call and its tools share the colour of the call's tag on their left edge.
+  // A call and its tools share the colour of the call's tag on their left edge, in a dark and in a
+  // light colour scheme (CI's headless Chrome uses the light one).
   const row = i => `[...${rows(sid)}.querySelectorAll('.row')][${i}]`;
   const edge = i => page.evaluate(`getComputedStyle(${row(i)}.querySelector('.r-main')).borderLeftColor`);
   const tagColor = i => page.evaluate(`getComputedStyle(${row(i)}.querySelector('.lk-tag')).borderColor`);
-  assert.equal(await edge(1), await edge(2));
-  assert.equal(await edge(1), await tagColor(1));
-  assert.notEqual(await edge(1), await edge(3));
-  assert.equal(await edge(0), 'rgba(0, 0, 0, 0)', 'a prompt has no call of its own');
+  const colours = [];
+  for (const scheme of ['dark', 'light']) {
+    await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }] });
+    assert.equal(await edge(1), await edge(2), scheme);
+    assert.equal(await edge(1), await tagColor(1), scheme);
+    assert.notEqual(await edge(1), await edge(3), scheme);
+    assert.equal(await edge(0), 'rgba(0, 0, 0, 0)', `${scheme}: a prompt has no call of its own`);
+    colours.push(await edge(1));
+  }
+  await page.send('Emulation.setEmulatedMedia', { features: [] });
+  assert.notEqual(colours[0], colours[1], 'each scheme has its own shade');
 
   // Hovering a row changes no other row: nothing is dimmed or lit.
   const point = (sel, dx = 0) => page.evaluate(`(() => { const r = ${sel}.getBoundingClientRect(); return [r.x + (${dx} || r.width / 2), r.y + r.height / 2]; })()`);
