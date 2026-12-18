@@ -849,7 +849,7 @@ const noResponse = why => `∅ no response logged (${Graph.NO_RESPONSE[why]})`;
 // line the row starts with.
 const ENDED_EARLY = {
   failed: { badge: 'cut off', cls: 'cutoff', line: '✂ response cut off: the stream broke before the response ended (Claude Code then retries, resumes or shows an API error)' },
-  cancelled: { badge: 'stopped', cls: 'stopped', line: '■ stopped: Claude Code stopped reading the response (you pressed Esc, say)' },
+  cancelled: { badge: 'stopped', cls: 'stopped', line: '■ stopped: Claude Code stopped reading the response (you pressed Esc, for example)' },
 };
 const DISCARDED_LINE = '⚠ response discarded: the next request went on without it (likely a stream cut off mid-response: Claude Code then shows an API error or retries)';
 const baseModel = m => String(m || '').replace(/\[[^\]]*\]$/, '');   // claude-opus-5-5[1m] -> claude-opus-5-5
@@ -1235,7 +1235,7 @@ function renderSessionHead(s, head) {
       s.refused ? el('span', { class: 'refused', title: 'Model calls that ended in a refusal (stop_reason "refusal"). Type "refused" in the filter to list them.' }, el('b', { text: s.refused }), ' refused') : null,
       s.discarded ? el('span', { class: 'discarded', title: 'Model calls whose response Claude Code discarded: the next request of the same agent went on without it (likely a stream cut off mid-response, for example by sleep). Type "discarded" in the filter to list them.' }, el('b', { text: s.discarded }), ' discarded') : null,
       s.cutOff ? el('span', { class: 'cutoff', title: 'Model calls Claude Code reports as cut off: the response stream broke before the response ended (request_status "failed", Claude Code 2.1.349 and later). Type "cut off" in the filter to list them.' }, el('b', { text: s.cutOff }), ' cut off') : null,
-      s.stopped ? el('span', { class: 'muted', title: 'Model calls Claude Code stopped reading (request_status "cancelled", Claude Code 2.1.349 and later): you pressed Esc, say. Type "stopped" in the filter to list them.' }, el('b', { text: s.stopped }), ' stopped') : null,
+      s.stopped ? el('span', { class: 'muted', title: 'Model calls Claude Code stopped reading (request_status "cancelled", Claude Code 2.1.349 and later): you pressed Esc, for example. Type "stopped" in the filter to list them.' }, el('b', { text: s.stopped }), ' stopped') : null,
       s.failed ? el('span', { class: 'failed', title: 'Tool calls that failed (a terminal command that exited non-zero, for example) or were rejected. Type "failed" in the filter to list them.' }, el('b', { text: s.failed }), ' failed') : null,
       s.fellBack ? el('span', { class: 'fellback', title: 'Model calls that a model refused and another model then answered (server-side fallback). Type "fallback" in the filter to list them.' }, el('b', { text: s.fellBack }), ' fallback') : null,
       el('a', { class: 'btn', href: visualHref(s.id), title: 'Show this session as a diagram: a graph of its agents, models and tools, or a flow of its steps in time, whichever you viewed last (Cmd/Ctrl-click: new tab)',

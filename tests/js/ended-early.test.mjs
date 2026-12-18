@@ -17,7 +17,7 @@ beforeEach(reset);
 
 const Q = 'repl_main_thread';
 const CUT_LINE = '✂ response cut off: the stream broke before the response ended (Claude Code then retries, resumes or shows an API error)';
-const STOP_LINE = '■ stopped: Claude Code stopped reading the response (you pressed Esc, say)';
+const STOP_LINE = '■ stopped: Claude Code stopped reading the response (you pressed Esc, for example)';
 
 // Request and response bodies with the summaries the server computes (src/model.rs).
 const req = (rb, ts, { thread = 'continue', prev = null, keys = [], anchor = [], fp = 'f' + rb, q = Q, agent, model = 'm' } = {}) =>
