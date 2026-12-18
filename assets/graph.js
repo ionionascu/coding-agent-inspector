@@ -22,7 +22,7 @@ const Graph = (() => {
   };
   // What the list and a call's details say about a call you likely cancelled.
   const CANCELLED_WHY = 'You sent a new prompt after this request, and Claude Code then sent its next request: this one got no reply.'
-    + ' Claude Code logs nothing when you cancel a request (Esc) before its reply arrives: no api_request, no error, no response body.'
+    + ' Claude Code logs nothing when you cancel a request (Esc) before its reply arrives, in releases before 2.1.349: no api_request, no error, no response body.'
     + ' So its tokens and cost are unknown, and none are counted.';
   const R ={ main: 40, agent: 30, model: 34, tool: 26, user: 24 };
   // Tools that start a subagent: Claude Code's Agent (formerly Task), Codex's spawn_agent.
@@ -80,11 +80,16 @@ const Graph = (() => {
   // What went wrong on the way to a model: errors, refusals, refusals another model answered,
   // responses Claude Code discarded (see discardedCalls), and requests that are over without a
   // response logged (cancelled, dropped, or ended while nothing was logged: `lost`).
+  // Calls Claude Code itself reports as ended early (request_status, see requestStatus): cut off
+  // when their stream broke (`cuts`), stopped when it stopped reading them (`stops`).
   const modelTrouble = x => [x.errors ? plural(x.errors, 'error') : '', x.refusals ? `🚫 ${x.refusals} refused` : '',
-    x.fallbacks ? `↪ ${x.fallbacks} to fallback` : '', x.discards ? `⚠ ${x.discards} discarded` : '',
+    x.fallbacks ? `↪ ${x.fallbacks} to fallback` : '', x.cuts ? `✂ ${x.cuts} cut off` : '', x.stops ? `■ ${x.stops} stopped` : '',
+    x.discards ? `⚠ ${x.discards} discarded` : '',
     x.lost ? `∅ ${x.lost} no response` : ''].filter(Boolean);
   const troubleLines = x => (x.errors ? `\n${plural(x.errors, 'error')}` : '') + (x.refusals ? `\n${x.refusals} refused (the call ended in a refusal)` : '')
     + (x.fallbacks ? `\n${x.fallbacks} refused, then answered by another model (server-side fallback)` : '')
+    + (x.cuts ? `\n${x.cuts} cut off (the response stream broke before the response ended)` : '')
+    + (x.stops ? `\n${x.stops} stopped (Claude Code stopped reading the response)` : '')
     + (x.discards ? `\n${x.discards} discarded (Claude Code left the response out of the conversation)` : '')
     + (x.lost ? `\n${x.lost} sent, no response logged (cancelled, dropped, or not logged): tokens and cost unknown` : '');
   const fmtBytes = n => n < 1000 ? n + ' B' : fmtTok(n) + 'B';
@@ -462,7 +467,8 @@ const Graph = (() => {
   // once, after it was sent, a prompt of yours was logged and the same agent then sent another
   // request for the same query source. Parallel calls with no prompt of yours in between stay in
   // flight (supersededCalls decides those); subagents get no prompts of yours; Codex has its own
-  // rule (Codex.interrupted).
+  // rule (Codex.interrupted). Claude Code 2.1.349 and later log such a call as an api_request with
+  // request_status "cancelled" (requestStatus), which ends it, so this rule no longer applies to it.
   // Times are compared in log order when both are logs: (ts_ms, event.sequence, id), so a request
   // logged just before your prompt in the same millisecond was sent before it. A span's time (a
   // plain number) has no sequence: a prompt in the call's own millisecond counts as before the call,
@@ -495,7 +501,8 @@ const Graph = (() => {
   // event after only thinking), Claude Code logs nothing for the attempt: no api_request,
   // api_error or response body. After a short wait it sends the identical request again, and the
   // retry's cost_usd includes the failed attempts' (seen in Claude Code 2.1.340, alike on the
-  // Anthropic API, Vertex and Foundry). A call with no end is over once the same agent sent the
+  // Anthropic API, Vertex and Foundry). Claude Code 2.1.349 and later log the attempt as an
+  // api_request with request_status "failed" (requestStatus), which ends it. A call with no end is over once the same agent sent the
   // identical request (same fingerprint: model, system prompt, tools and messages) for the same
   // query source later. This is told apart before cancelledCalls and supersededCalls, which
   // would otherwise word it as cancelled or overtaken. For a call of the main session, a prompt
@@ -542,7 +549,8 @@ const Graph = (() => {
   // cost and tokens and a response body holding what arrived (seen in Claude Code 2.1.337). Claude
   // Code then shows the user an API error, or retries by itself (a subagent was seen to resend at
   // once, asking for "the complete response again"), and the agent's next request goes on
-  // without the response:
+  // without the response (Claude Code 2.1.349 and later say so: request_status "failed", see
+  // requestStatus, which the list, graph and flow read before this rule):
   // - (a) a "continue" request that builds on another message than the response, or
   // - (b) a new thread ("create") that resends the conversation up to the call's last message
   //   (its anchor: the tool results or prompt it sent) but holds no part of the response.
@@ -629,6 +637,51 @@ const Graph = (() => {
     return discardedCalls([...calls.values()], compactions);
   }
 
+  // ------------------------------------------------------------ calls Claude Code ended early
+  // Since Claude Code 2.1.349 an api_request says how a reply ended early (request_status):
+  // "failed" when the response stream broke (cut off mid-response: the Mac slept, the connection
+  // dropped), "cancelled" when Claude Code stopped reading it (you pressed Esc, say). Absent for a
+  // reply that ended normally. With either value output_tokens can be an estimate. A failed call
+  // keeps the response body of what arrived, whose stop_reason the API never sent; a stream cut
+  // before any content logs no body at all (seen in Claude Code 2.1.351). Earlier releases log
+  // nothing for these calls, or a normal end: discardedCalls, retriedCalls and cancelledCalls
+  // infer them there. Returns "failed", "cancelled" or null (absent, or a value not documented).
+  const REQUEST_STATUSES = new Set(['failed', 'cancelled']);
+  const requestStatus = a => REQUEST_STATUSES.has(a?.request_status) ? a.request_status : null;
+  // The request body of each such call that logged no response body: the response body is the
+  // only event that names both a request_body_id and a request_id, so without it the api_request
+  // stands apart from its request. It belongs to the latest request body that the same agent sent
+  // for the same query source and model before it, that has no response body and that no earlier
+  // such api_request took. Calls run one at a time per agent and query source, and a call logs its
+  // end before the next request goes out. Times are compared in log order (ts_ms, event.sequence,
+  // id). Returns a Map from request_id to request_body_id.
+  function earlyEndBodies(events) {
+    const at = e => [e.ts_ms, e.seq ?? 0, e.id], logs = events.filter(e => e.kind === 'log');
+    const answered = new Set(), withBody = new Set();
+    for (const e of logs) {
+      const a = e.attrs || {};
+      if (e.name === 'api_response_body' && a.request_body_id) { withBody.add(a.request_body_id); if (a.request_id) answered.add(a.request_id); }
+    }
+    // A request body's model falls back to its summary's, as in the list, graph and flow; an api_request has no summary.
+    const modelOf = e => e.attrs?.model || e.summary?.model || '';
+    const place = e => [canonAgent(e.attrs.agent_id) || '', e.attrs.query_source || '', modelOf(e)].join('|');
+    const bodies = logs.filter(e => e.name === 'api_request_body' && e.attrs?.request_body_id && modelOf(e) && !withBody.has(e.attrs.request_body_id));
+    const ends = logs.filter(e => e.name === 'api_request' && requestStatus(e.attrs) && e.attrs.request_id && e.attrs.model && !answered.has(e.attrs.request_id))
+      .sort((x, y) => logOrder(at(x), at(y)));
+    const out = new Map(), taken = new Set();
+    for (const e of ends) {
+      if (out.has(e.attrs.request_id)) continue;
+      let best = null;
+      for (const b of bodies) {
+        const rb = b.attrs.request_body_id;
+        if (taken.has(rb) || place(b) !== place(e) || logOrder(at(b), at(e)) >= 0) continue;
+        if (!best || logOrder(at(b), at(best)) > 0) best = b;
+      }
+      if (best) { taken.add(best.attrs.request_body_id); out.set(e.attrs.request_id, best.attrs.request_body_id); }
+    }
+    return out;
+  }
+
   // ------------------------------------------------------------ tool calls without a result
   // An agent sends its next model request only once every tool its last response asked for has
   // returned. So a tool call whose result was never logged (it ended while the inspector was down,
@@ -677,6 +730,8 @@ const Graph = (() => {
       if (a.request_id && a.agent_id) rq2agent.set(a.request_id, a.agent_id);
       if (e.name === 'api_response_body' && a.request_id && a.request_body_id) rb2rq.set(a.request_body_id, a.request_id);
     }
+    // A call that ended early without a response body still ends its request body (earlyEndBodies).
+    for (const [rq, rb] of earlyEndBodies(evs)) if (!rb2rq.has(rb)) rb2rq.set(rb, rq);
     // Node key of the agent that raised an event. Subagent events carry agent_id; events that
     // only carry a request_id inherit it from another event of the same request. Older Claude
     // Code versions only name the subagent type (agent.name), so fall back to that.
@@ -690,14 +745,14 @@ const Graph = (() => {
     const g = { nodes: new Map(), edges: new Map() };
     const node = (key, init) => {
       let n = g.nodes.get(key);
-      if (!n) { n = { key, first: Infinity, calls: 0, cost: 0, fails: 0, refusals: 0, fallbacks: 0, discards: 0, lost: 0, list: [], ...init() }; g.nodes.set(key, n); }
+      if (!n) { n = { key, first: Infinity, calls: 0, cost: 0, fails: 0, refusals: 0, fallbacks: 0, cuts: 0, stops: 0, discards: 0, lost: 0, list: [], ...init() }; g.nodes.set(key, n); }
       return n;
     };
     const edge = (from, to, cls) => {
       const k = from + '>' + to;
       let x = g.edges.get(k);
       if (!x) {
-        x = { key: k, from, to, cls, n: 0, tin: 0, cr: 0, cw: 0, tout: 0, cost: 0, errors: 0, refusals: 0, fallbacks: 0, discards: 0, lost: 0, bytes: 0, fails: 0, rejects: 0, inflight: 0, bg: 0, msgs: 0 };
+        x = { key: k, from, to, cls, n: 0, tin: 0, cr: 0, cw: 0, tout: 0, cost: 0, errors: 0, refusals: 0, fallbacks: 0, cuts: 0, stops: 0, discards: 0, lost: 0, bytes: 0, fails: 0, rejects: 0, inflight: 0, bg: 0, msgs: 0 };
         g.edges.set(k, x);
       }
       return x;
@@ -729,7 +784,8 @@ const Graph = (() => {
     const taskOf = new Map();  // background task id -> tool_use_id of the call that started it
     const bodies = [], ends = [];   // request bodies, and the events that end a model call
     // Calls whose response Claude Code discarded, by request_id: still calls (they were billed),
-    // counted apart from errors.
+    // counted apart from errors. A call that reports how it ended early (requestStatus) is counted
+    // as that instead: Claude Code says what happened, nothing needs inferring.
     const discarded = new Set([...discardedBodies(evs).keys()].map(rb => rb2rq.get(rb)).filter(Boolean));
 
     for (const e of evs) {
@@ -779,7 +835,10 @@ const Graph = (() => {
           up.n++; up.tin += tin; up.cr += cr; up.cw += cw; up.cost += cost;
           down.n++; down.tout += out;
           m.calls++; m.cost += cost;
-          if (discarded.has(a.request_id)) { up.discards++; m.discards++; }
+          const early = requestStatus(a);
+          if (early === 'failed') { up.cuts++; m.cuts++; }
+          else if (early === 'cancelled') { up.stops++; m.stops++; }
+          else if (discarded.has(a.request_id)) { up.discards++; m.discards++; }
           noteCall(m, e, who);
           const caller = node(who, () => ({ kind: 'agent' }));
           caller.calls++; caller.cost += cost;
@@ -1119,7 +1178,7 @@ const Graph = (() => {
         n.title = [`Subagent ${n.type}`, n.desc, `id: ${n.id}`, `status: ${n.status}`, `${plural(n.calls, 'model call')}, ${money(n.cost)}`, plural(toolCalls, 'tool call'), n.swap && `model switched: ${n.swap}`].filter(Boolean).join('\n');
       } else if (n.kind === 'model') {
         n.label = modelShort(n.model);
-        const trouble = { errors: n.fails, refusals: n.refusals, fallbacks: n.fallbacks, discards: n.discards, lost: n.lost };
+        const trouble = { errors: n.fails, refusals: n.refusals, fallbacks: n.fallbacks, cuts: n.cuts, stops: n.stops, discards: n.discards, lost: n.lost };
         // Only calls without a response logged: no cost is known, so none is shown.
         const unknown = !n.calls && n.lost && !n.fails && !n.refusals && !n.fallbacks;
         n.sub = unknown ? `${plural(n.lost, 'call')} · no response logged` : `${plural(n.calls, 'call')} · ${money(n.cost)}`;
@@ -1159,7 +1218,7 @@ const Graph = (() => {
             e.l1 = plural(e.lost, 'call'); e.l2 = 'no response logged';
             e.title = `${plural(e.lost, 'model request')} sent, no response logged (cancelled, dropped, or not logged): tokens and cost unknown`;
           }
-          e.w = sent; e.sig = `${e.n}:${sent}:${e.errors}:${e.refusals}:${e.fallbacks}:${e.lost}:${e.discards}`;
+          e.w = sent; e.sig = `${e.n}:${sent}:${e.errors}:${e.refusals}:${e.fallbacks}:${e.cuts}:${e.stops}:${e.lost}:${e.discards}`;
           e.pend = e.inflight;
           e.pl1 = `⏳ ${e.inflight} in flight`;
           e.ptitle = `${plural(e.inflight, 'model request')} sent, response not received yet`;
@@ -1822,7 +1881,7 @@ const Graph = (() => {
           const m = labelAt(cv, e.cls === 'tout' ? 0.66 : e.cls === 'tin' ? 0.34 : 0.5);
           labels.push(sv('text', { class: `elbl l-${e.cls}${dim ? ' dim' : ''}`, x: m.x.toFixed(1), y: (m.y - (e.l2 ? 3 : -4)).toFixed(1), style: m.anchor && 'text-anchor:' + m.anchor },
             sv('tspan', { class: 'l1', text: e.l1 }),
-            e.l2 ? sv('tspan', { class: 'l2' + (e.fails || e.errors || e.rejects || e.refusals || e.fallbacks || e.discards ? ' bad' : ''), x: m.x.toFixed(1), dy: 13, text: e.l2 }) : null,
+            e.l2 ? sv('tspan', { class: 'l2' + (e.fails || e.errors || e.rejects || e.refusals || e.fallbacks || e.cuts || e.discards ? ' bad' : ''), x: m.x.toFixed(1), dy: 13, text: e.l2 }) : null,
             sv('title', { text: e.title || '' })));
         }
       }
@@ -2182,7 +2241,8 @@ const Graph = (() => {
       if (subs.length) body.push(el('h4', { text: 'Subagents started' }), table(['subagent', 'status'], subs));
     } else if (n.kind === 'model') {
       body.push(kvGrid({ model: n.model, calls: n.calls, errors: n.fails, refused: n.refusals || null,
-        'refused, then answered by another model': n.fallbacks || null, 'discarded by Claude Code': n.discards || null, cost: money(n.cost) }));
+        'refused, then answered by another model': n.fallbacks || null, 'cut off (stream broke)': n.cuts || null,
+        'stopped by Claude Code': n.stops || null, 'discarded by Claude Code': n.discards || null, cost: money(n.cost) }));
       body.push(el('h4', { text: 'Callers' }), table(['agent', 'calls', 'sent', 'received', 'cost'], tokRows(inEdges, 'model')));
       body.push(...modelCallList(n, G.session?.rows));
     } else if (n.kind === 'tool') {
@@ -2288,10 +2348,10 @@ const Graph = (() => {
 
   // select, graphEvents, canonAgent, commandEffects, runText, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
   // supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls,
-  // discardedBodies, finishedTools, sentAt and exitedAt are shared with the list view; yourPrompt with
+  // discardedBodies, requestStatus, earlyEndBodies, finishedTools, sentAt and exitedAt are shared with the list view; yourPrompt with
   // the flow view too.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
   // toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices and agentMessage are shared with the
   // flow view (flow.js).
-  return { ARR, render, select, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, commandEffects, runText, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, yourPrompt, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, select, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, commandEffects, runText, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, yourPrompt, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, requestStatus, earlyEndBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

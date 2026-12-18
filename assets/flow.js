@@ -99,13 +99,15 @@ const Flow = (() => {
       const a = e.attrs || {}, q = a.query_source;
       if (isSide(q) && q !== 'compact' && !side) return;
       const rs = resp.get(a.request_id) || {};
+      // How Claude Code says the call ended early (request_status, 2.1.349 and later): cut off or stopped.
+      const early = e.name === 'api_request' ? Graph.requestStatus(a) : null;
       const start = running ? e.ts_ms : Graph.sentAt(e) ?? e.ts_ms, end = running ? Math.max(f.now, start) : Math.max(e.ts_ms, start);
       add({ kind: q === 'compact' ? 'compact' : 'model', lane: who, id, start, end, sort: start,
         model: a.model || e.summary?.model || rs.model || '', side: isSide(q), qsrc: q, running, noResult: !!lost, why: lost?.reason ?? null,
         failed: e.name === 'api_error', error: e.name === 'api_error' ? `${a.status_code ?? ''} ${a.error ?? ''}`.trim() || 'error' : null,
         tin: (num(a.input_tokens) || 0) + (num(a.cache_read_tokens) || 0) + (num(a.cache_creation_tokens) || 0), tout: num(a.output_tokens) || 0,
         cost: num(a.cost_usd), dur: running || lost ? null : end - start, text: rs.text || '', tools: rs.tool_uses ? rs.tool_uses.map(t => t.name) : asked.get(a.request_id) || [],
-        discarded: f.discarded.has(a.request_id) });
+        cut: early === 'failed', stopped: early === 'cancelled', discarded: !early && f.discarded.has(a.request_id) });
     };
     for (const { e, who } of f.ends) {
       const rq = e.attrs?.request_id;
@@ -316,7 +318,7 @@ const Flow = (() => {
   // (running, failed: all of its calls failed, warn: some did, done).
   const laneName = (lane, ctx) => lane === MAIN ? ctx.f.agentName : ctx.agents.get(lane)?.node.type || 'subagent';
   const base = p => /^[~.]?\//.test(String(p)) ? String(p).split('/').filter(Boolean).pop() || p : oneLine(p, 60);
-  const mark = i => i.running ? '⏳' : i.rejected ? '⊘' : i.failed ? '✗' : i.noResult ? '·' : '✓';
+  const mark = i => i.running ? '⏳' : i.rejected ? '⊘' : i.failed ? '✗' : i.cut ? '✂' : i.stopped ? '■' : i.noResult ? '·' : '✓';
   const money = (c, ctx) => ctx.noCost ? '' : fmtCost(c);
   // Names with how often each occurs, in order of first occurrence: "Read ×2, Bash".
   const counted = names => { const m = new Map(); for (const x of names) m.set(x, (m.get(x) || 0) + 1); return [...m].map(([k, n]) => n > 1 ? `${k} ×${n}` : k).join(', '); };
@@ -347,8 +349,9 @@ const Flow = (() => {
         // Calls without a response logged have no tokens or cost: a block of only those shows none.
         const lost = its.filter(i => i.noResult).length, known = lost < n;
         const cost = known ? money(sum(its, i => i.cost), ctx) : '', dur = sum(its, i => i.dur), discarded = its.filter(i => i.discarded).length;
+        const cut = its.filter(i => i.cut).length, stopped = its.filter(i => i.stopped).length;
         const foot = [plural(n, 'call'), known ? `${fmtTok(sum(its, i => i.tin))} in / ${fmtTok(sum(its, i => i.tout))} out` : '', cost,
-          dur ? fmtDur(dur) : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', discarded ? `${discarded} discarded` : '',
+          dur ? fmtDur(dur) : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', cut ? `${cut} cut off` : '', stopped ? `${stopped} stopped` : '', discarded ? `${discarded} discarded` : '',
           lost ? (known ? `${lost} without response` : 'no response logged') : ''].filter(Boolean).join(' · ');
         const detail = its.map(i => `${fmtTime(i.start)} ${mark(i)} ${Graph.modelShort(i.model)} · `
           + (i.noResult ? `no response logged (${i.why})` : `${fmtTok(i.tin)} in / ${fmtTok(i.tout)} out`)

@@ -106,6 +106,13 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .callout.discarded { border-left-style: dashed; } .callout.discarded .ct { color: var(--red); }
 /* A request you likely cancelled: nothing went wrong, nothing was logged. */
 .callout.cancelled { border-left-color: var(--muted); border-left-style: dashed; } .callout.cancelled .ct { color: var(--muted); }
+/* A call Claude Code reports as ended early (request_status): cut off when its stream broke, an
+   error it logged, so solid; stopped when Claude Code stopped reading it, nothing went wrong. */
+.b-cutoff { color: var(--red); } .b-stopped { color: var(--muted); }
+.row.k-cutoff > .r-main { box-shadow: inset 3px 0 0 var(--red); }
+.row.k-stopped > .r-main { box-shadow: inset 3px 0 0 var(--muted); }
+.s-totals .cutoff b, .s-totals .cutoff { color: var(--red); }
+.callout.cutoff .ct { color: var(--red); } .callout.stopped { border-left-color: var(--muted); } .callout.stopped .ct { color: var(--muted); }
 .s-totals .refused b, .s-totals .refused { color: var(--red); } .s-totals .fellback b, .s-totals .fellback { color: var(--yellow); }
 .callout { border: 1px solid var(--border); border-left: 4px solid var(--red); border-radius: 6px; padding: 8px 10px; margin: 4px 0 12px; background: var(--panel); }
 .callout.fallback { border-left-color: var(--yellow); }
@@ -563,6 +570,8 @@ function buildSession(s) {
     if (e.name === 'api_response_body' && e.attrs.request_id && e.attrs.request_body_id) rq2rb.set(e.attrs.request_id, e.attrs.request_body_id);
     if (e.kind === 'log' && (e.name === 'api_request' || e.name === 'api_error')) for (const k of ['request_id', 'client_request_id']) if (e.attrs[k]) logged.add(e.attrs[k]);
   }
+  // A call that ended early without a response body joins its request body's row (Graph.earlyEndBodies).
+  for (const [rq, rb] of Graph.earlyEndBodies(evs)) if (!rq2rb.has(rq)) rq2rb.set(rq, rb);
   const rows = [], byKey = new Map();
   for (const e of evs) {
     const a = e.attrs || {};
@@ -657,7 +666,7 @@ function buildSession(s) {
   const exited = Graph.exitedAt(evs);
   // A call whose response the next request of its agent left out: Claude Code discarded it.
   const discarded = Graph.discardedBodies(evs);
-  let refused = 0, fellBack = 0, nDiscarded = 0, nFailed = 0;
+  let refused = 0, fellBack = 0, nDiscarded = 0, nFailed = 0, nCutOff = 0, nStopped = 0;
   for (const r of rows) {
     // The agent of the row ('' for the main session), as whoOf names it from its first event that tells.
     r.who = r.events.map(e => whoOf(e.attrs || {})).find(Boolean) || '';
@@ -669,11 +678,16 @@ function buildSession(s) {
     r.cancelled = cancelled.has(r.key) && !r.retried;
     r.exited = exited != null;
     const rb = r.type === 'api' && r.key.startsWith('api:rb:') ? r.key.slice(7) : null;
-    r.discardedBy = rb && discarded.has(rb) ? 'api:rb:' + discarded.get(rb) : null;
+    // A call that says how it ended early (request_status, Claude Code 2.1.349 and later) needs no
+    // inference: Claude Code itself says the stream broke or that it stopped reading.
+    r.endedEarly = r.type === 'api' ? Graph.requestStatus(r.events.find(e => e.name === 'api_request' && e.kind === 'log')?.attrs) : null;
+    r.discardedBy = rb && discarded.has(rb) && !r.endedEarly ? 'api:rb:' + discarded.get(rb) : null;
     r.view = rowView(r);
     if (r.view.refusal?.kind === 'refused') refused++;
     else if (r.view.refusal?.kind === 'fallback') fellBack++;
     if (r.discardedBy) nDiscarded++;
+    if (r.endedEarly === 'failed') nCutOff++;
+    else if (r.endedEarly === 'cancelled') nStopped++;
     if (r.view.failed) nFailed++;
   }
 
@@ -710,7 +724,7 @@ function buildSession(s) {
   // ended yet. Whether a cost was reported is kept apart from the sum, which is 0 either way. A
   // session is Codex's by its events (codex.*) or by its service.name (its debug logs alone).
   const noCost = (codex || agentOf(meta.service).cls === 'codex') && !priced;
-  Object.assign(s, { rows, cost, noCost, tin, tout, tcr, tcw, prompts, apis, title, last, first, exited, models: [...models], meta, refused, fellBack, discarded: nDiscarded, failed: nFailed, linked: false, dirty: false });
+  Object.assign(s, { rows, cost, noCost, tin, tout, tcr, tcw, prompts, apis, title, last, first, exited, models: [...models], meta, refused, fellBack, discarded: nDiscarded, cutOff: nCutOff, stopped: nStopped, failed: nFailed, linked: false, dirty: false });
 }
 
 function first(row, name, kind = 'log') { return row.events.find(e => e.name === name && e.kind === kind); }
@@ -831,6 +845,12 @@ function linkRows(s) {
 
 const truthy = v => v === true || String(v) === 'true';
 const noResponse = why => `∅ no response logged (${Graph.NO_RESPONSE[why]})`;
+// A call Claude Code reports as ended early (Graph.requestStatus): its badge, its edge and the
+// line the row starts with.
+const ENDED_EARLY = {
+  failed: { badge: 'cut off', cls: 'cutoff', line: '✂ response cut off: the stream broke before the response ended (Claude Code then retries, resumes or shows an API error)' },
+  cancelled: { badge: 'stopped', cls: 'stopped', line: '■ stopped: Claude Code stopped reading the response (you pressed Esc, for example)' },
+};
 const DISCARDED_LINE = '⚠ response discarded: the next request went on without it (likely a stream cut off mid-response: Claude Code then shows an API error or retries)';
 const baseModel = m => String(m || '').replace(/\[[^\]]*\]$/, '');   // claude-opus-5-5[1m] -> claude-opus-5-5
 
@@ -946,7 +966,11 @@ function rowView(row) {
       v.modelTitle = rf.kind === 'fallback' ? `asked for ${rf.asked || '?'}, answered by ${rf.served || 'another model'}` : null;
     } else if (err) { v.cls = 'b-error'; v.badge = 'api error'; l1.push(`${err.attrs.status_code ?? ''} ${err.attrs.error ?? ''}`.trim()); }
     else if (span && !ar && String(sa.success) === 'false') { v.cls = 'b-error'; v.badge = 'api error'; l1.push(`${sa.status_code ?? ''} ${sa.error ?? ''}`.trim()); }
-    // A refusal or an error already says the call went wrong; otherwise the discard is the news.
+    // A refusal or an error already says the call went wrong; otherwise how it ended early, or the
+    // discard, is the news.
+    const early = ENDED_EARLY[row.endedEarly];
+    v.endedEarly = early ? early.cls : null;
+    if (early && v.badge === 'api') { v.cls = 'b-' + early.cls; v.badge = early.badge; l1.push(early.line); }
     v.discarded = !!row.discardedBy;
     if (v.discarded && v.badge === 'api') { v.cls = 'b-discarded'; v.badge = 'discarded'; l1.push(DISCARDED_LINE); }
     if (tools.length) l1.push('→ ' + tools.join(', '));
@@ -963,7 +987,8 @@ function rowView(row) {
     if (qs.last_user_tool_results) l2.push(`${qs.last_user_tool_results} tool result${qs.last_user_tool_results > 1 ? 's' : ''}`);
     if (ut) l2.push('“' + oneLine(ut, 200) + '”');
     v.l2 = l2.join(' · ');
-    v.search = tools.join(' ') + ' ' + (rs.text || '') + ' ' + (qs.last_user_text || '') + (rf ? ' refusal ' + (rf.asked || '') + ' ' + (rf.served || '') : '');
+    v.search = tools.join(' ') + ' ' + (rs.text || '') + ' ' + (qs.last_user_text || '') + (rf ? ' refusal ' + (rf.asked || '') + ' ' + (rf.served || '') : '')
+      + (row.endedEarly === 'cancelled' ? ' cancelled' : '');
   } else if (row.type === 'tool') {
     const d = first(row, 'tool_decision'), r = first(row, 'tool_result');
     const a = { ...(d?.attrs || {}), ...(r?.attrs || {}) };
@@ -1209,6 +1234,8 @@ function renderSessionHead(s, head) {
         : el('span', null, el('b', { text: fmtCost(s.cost) || '$0' })),
       s.refused ? el('span', { class: 'refused', title: 'Model calls that ended in a refusal (stop_reason "refusal"). Type "refused" in the filter to list them.' }, el('b', { text: s.refused }), ' refused') : null,
       s.discarded ? el('span', { class: 'discarded', title: 'Model calls whose response Claude Code discarded: the next request of the same agent went on without it (likely a stream cut off mid-response, for example by sleep). Type "discarded" in the filter to list them.' }, el('b', { text: s.discarded }), ' discarded') : null,
+      s.cutOff ? el('span', { class: 'cutoff', title: 'Model calls Claude Code reports as cut off: the response stream broke before the response ended (request_status "failed", Claude Code 2.1.349 and later). Type "cut off" in the filter to list them.' }, el('b', { text: s.cutOff }), ' cut off') : null,
+      s.stopped ? el('span', { class: 'muted', title: 'Model calls Claude Code stopped reading (request_status "cancelled", Claude Code 2.1.349 and later): you pressed Esc, for example. Type "stopped" in the filter to list them.' }, el('b', { text: s.stopped }), ' stopped') : null,
       s.failed ? el('span', { class: 'failed', title: 'Tool calls that failed (a terminal command that exited non-zero, for example) or were rejected. Type "failed" in the filter to list them.' }, el('b', { text: s.failed }), ' failed') : null,
       s.fellBack ? el('span', { class: 'fellback', title: 'Model calls that a model refused and another model then answered (server-side fallback). Type "fallback" in the filter to list them.' }, el('b', { text: s.fellBack }), ' fallback') : null,
       el('a', { class: 'btn', href: visualHref(s.id), title: 'Show this session as a diagram: a graph of its agents, models and tools, or a flow of its steps in time, whichever you viewed last (Cmd/Ctrl-click: new tab)',
@@ -1318,7 +1345,7 @@ function buildRowEl(s, r, open) {
     el('span', { class: 'num muted', text: fmtDur(v.dur) }));
   // The left edge in the colour of the row's call: its own, or that of the call that asked for it.
   const rail = r.link?.tag || r.link?.from;
-  const row = el('div', { class: 'row' + (open ? ' open' : '') + (v.refusal ? ' k-' + v.refusal.kind : '') + (v.discarded ? ' k-discarded' : '') + (v.failed ? ' k-failed' : '') + (rail ? ' lk-rail' : ''),
+  const row = el('div', { class: 'row' + (open ? ' open' : '') + (v.refusal ? ' k-' + v.refusal.kind : '') + (v.discarded ? ' k-discarded' : '') + (v.endedEarly ? ' k-' + v.endedEarly : '') + (v.failed ? ' k-failed' : '') + (rail ? ' lk-rail' : ''),
     'data-key': r.key, style: rail ? `--h:${lkHue(rail)}` : null }, mainRow);
   mainRow.addEventListener('click', () => {
     if (window.getSelection().toString()) return;   // don't toggle when selecting text
@@ -1392,6 +1419,7 @@ function overviewTab(r, evs) {
   const rf = r.view.refusal;
   if (rf?.hops) box.append(refusalCallout(rf, evs));
   if (r.discardedBy) box.append(discardCallout(r));
+  if (r.endedEarly) box.append(endedEarlyCallout(r.endedEarly));
   if (r.cancelled && r.view.l1 === noResponse('cancelled')) box.append(cancelCallout());
   if (r.type === 'api') {
     const ar = evs.find(e => e.name === 'api_request'), resp = evs.find(e => e.name === 'api_response_body'), req = evs.find(e => e.name === 'api_request_body');
@@ -1457,6 +1485,21 @@ function discardCallout(r) {
       'left out by': r.discardedBy.replace(/^api:rb:/, 'request body '),
       why: 'The next request of the same agent and query source did not build on this response: it resent the conversation up to this call\'s last message without it. Claude Code logs no error for this. It happens when a response stream is cut off (for example when the computer goes to sleep): Claude Code then shows an API error, or retries by itself. The error text is not logged.',
       partial: 'What arrived of the response is still in the Response tab, and its tokens and cost still count.',
+    }));
+}
+
+// What a call Claude Code reports as ended early (request_status) means for its numbers and body.
+function endedEarlyCallout(status) {
+  const failed = status === 'failed';
+  return el('div', { class: 'callout ' + ENDED_EARLY[status].cls },
+    el('div', { class: 'ct', text: failed ? '✂ The response stream broke: Claude Code reports this call as failed' : '■ Claude Code stopped reading this response' }),
+    kvGrid({
+      request_status: status,
+      why: failed
+        ? 'The stream was cut off before the response ended (the computer went to sleep, or the connection dropped). Claude Code then retries the request, asks the model to resume, or shows you an API error. It logs no api_error and no cause for this.'
+        : 'Claude Code stopped reading the response before it ended: you pressed Esc, for example.',
+      tokens: 'Its cost and tokens still count, but output_tokens can be an estimate.',
+      ...(failed ? { response: 'The Response tab holds what arrived, if anything. Its stop_reason was never sent by the API: Claude Code fills one in.' } : {}),
     }));
 }
 
