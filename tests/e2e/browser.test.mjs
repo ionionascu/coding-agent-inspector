@@ -115,9 +115,11 @@ after(async () => {
 const rows = sid => `[...document.querySelectorAll('section.session')].find(s => s.querySelector('.m')?.textContent.startsWith(${JSON.stringify(sid)}))`;
 const rowInfo = sid => `[...${rows(sid)}.querySelectorAll('.row')].map(r => r.querySelector('.badge').textContent + (r.classList.contains('open') ? ':open' : ''))`;
 const click = (sid, i) => page.evaluate(`${rows(sid)}.querySelectorAll('.row')[${i}].querySelector('.r-main').click()`);
-// Clicks a graph icon with the mouse, once it has stayed on top at the same place for 300 ms (the view can still refit).
-async function clickIcon(key) {
-  const [cx, cy] = await waitFor(`(() => {
+// The centre of a graph icon, once it has stayed on top at the same place for 300 ms: the view can still
+// refit, and an arrangement can still glide it away (after a reload it starts from the saved layout, which is
+// on the grid too, so a press made before it moves would land where the icon was).
+function iconSpot(key) {
+  return waitFor(`(() => {
     const node = document.querySelector('#gNodes > g[data-key=${JSON.stringify(key)}]'), r = node?.querySelector('.body').getBoundingClientRect();
     if (!r) return false;
     const x = r.x + r.width / 2, y = r.y + r.height / 2, t = performance.now(), last = window.__iconAt;
@@ -126,6 +128,10 @@ async function clickIcon(key) {
     }
     return t - last.t >= 300 && [x, y];
   })()`, `the ${key} icon staying in place`);
+}
+// Clicks a graph icon with the mouse, once it stays in place.
+async function clickIcon(key) {
+  const [cx, cy] = await iconSpot(key);
   const mouse = type => page.send('Input.dispatchMouseEvent', { type, x: cx, y: cy, button: type === 'mouseMoved' ? 'none' : 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1 });
   await mouse('mouseMoved'); await mouse('mousePressed'); await mouse('mouseReleased');
 }
@@ -571,15 +577,11 @@ test('auto-arrange puts the icons on a grid, keeps arranging new icons, and stop
   await page.send('Page.reload');
   await waitFor(`performance.timeOrigin !== ${previousDocument} && document.getElementById('conn')?.textContent === 'live' && !!${icon('tool:search')}`, 'the reloaded graph');
   assert.equal(await page.evaluate(pressed), 'true');
+  // The reload arranges the icons afresh: they glide from the saved layout, on the grid as well.
+  const [cx, cy] = await iconSpot('tool:search');
   await waitFor(onGrid, 'the icons on the grid after a reload');
 
   // Dragging an icon hands the layout back to the user: auto-arrange turns off and the icon stays where it was dropped.
-  const [cx, cy] = await waitFor(`(() => {
-    const node = ${icon('tool:search')};
-    const r = node.querySelector('.body').getBoundingClientRect();
-    const x = r.x + r.width / 2, y = r.y + r.height / 2;
-    return node.contains(document.elementFromPoint(x, y)) && [x, y];
-  })()`, 'a draggable search icon');
   const mouse = (type, x, y) => page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
   await mouse('mousePressed', cx, cy);
   for (let i = 1; i <= 5; i++) await mouse('mouseMoved', cx + i * 13, cy + i * 7);
