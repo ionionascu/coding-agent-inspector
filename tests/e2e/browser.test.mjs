@@ -859,6 +859,69 @@ test('a response Claude Code discarded is marked live in the list, the filter an
   assert.deepEqual(page.errors, []);
 });
 
+test('a call Claude Code reports as cut off or stopped is marked live in the list, the filter, the graph and the flow', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  // Claude Code 2.1.349 and later log request_status on api_request: "failed" when the stream
+  // broke, "cancelled" when it stopped reading. A stream cut while only thinking had arrived logs
+  // no response body (seen in 2.1.351): the api_request still joins its request body's row.
+  // Dated before the sessions of the tests that follow, which look for theirs among the 20 newest.
+  const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-ended-early', model = 'claude-opus-5-5', now = Date.now() - 90000;
+  const user = t => ({ role: 'user', content: [{ type: 'text', text: t }] });
+  const file = (name, v) => { fs.writeFileSync(path.join(raw, name), JSON.stringify(v)); return path.join(raw, name); };
+  const a = rb => ({ request_body_id: rb, model, query_source: 'repl_main_thread' });
+  const sent = (rb, ts, messages) => rec(sid, 'api_request_body', ts, { ...a(rb), body_ref: file(rb + '.request.json', { model, system: 'sys', messages }) });
+  const done = (rb, ts, status) => rec(sid, 'api_request', ts, { model, query_source: 'repl_main_thread', request_id: 'rq-' + rb,
+    cost_usd: 0.1, input_tokens: 2, output_tokens: 8, duration_ms: 900, ...(status ? { request_status: status } : {}) });
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'is 1001 prime?' }), sent('e1', now - 29000, [user('is 1001 prime?')]));
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  await waitFor(`${rowInfo(sid)}.join() === 'prompt,api'`, 'the call waiting');
+  // The stream breaks: the waiting row turns into the cut-off call, without a reload or a second row.
+  await post(done('e1', now - 28000, 'failed'));
+  await waitFor(`${rowInfo(sid)}.join() === 'prompt,cut off'`, 'the cut-off row');
+  const row = i => `[...${rows(sid)}.querySelectorAll('.row')][${i}]`;
+  assert.ok(await page.evaluate(`${row(1)}.classList.contains('k-cutoff')`));
+  assert.match(await page.evaluate(`${row(1)}.querySelector('.sum .l1').textContent`), /✂ response cut off: the stream broke before the response ended/);
+  assert.equal(await page.evaluate(`${row(1)}.querySelectorAll('.num')[0].textContent`), '$0.100');
+  // Claude Code retries it, then you cancel a later call: it stops reading that one.
+  await post(sent('e2', now - 27000, [user('is 1001 prime?')]), done('e2', now - 26000),
+    rec(sid, 'api_response_body', now - 26000, { ...a('e2'), request_id: 'rq-e2', body_ref: file('e2.response.json', { id: 'msg_e2', model, content: [{ type: 'text', text: 'No.' }], stop_reason: 'end_turn' }) }),
+    rec(sid, 'user_prompt', now - 20000, { prompt: 'explain at length' }), sent('e3', now - 19000, [user('is 1001 prime?'), { role: 'assistant', content: [{ type: 'text', text: 'No.' }] }, user('explain at length')]),
+    done('e3', now - 18000, 'cancelled'));
+  await waitFor(`${rowInfo(sid)}.join() === 'prompt,cut off,api,prompt,stopped'`, 'the stopped row');
+  assert.ok(await page.evaluate(`${row(4)}.classList.contains('k-stopped')`));
+  assert.match(await page.evaluate(`${rows(sid)}.querySelector('.s-totals .cutoff').textContent`), /^1 cut off$/);
+  assert.match(await page.evaluate(`[...${rows(sid)}.querySelectorAll('.s-totals span')].map(x => x.textContent).join('|')`), /\|1 stopped(\||$)/);
+  // The Overview explains it.
+  await page.evaluate(`${row(1)}.querySelector('.r-main').click()`);
+  await waitFor(`${row(1)}.querySelector('.callout.cutoff')?.textContent.includes('output_tokens can be an estimate')`, 'the cut-off callout');
+
+  // The filter finds each.
+  const filter = q => page.evaluate(`(() => { const q = document.getElementById('q'); q.value = ${JSON.stringify(q)}; q.dispatchEvent(new Event('input')); })()`);
+  await filter('cut off');
+  await waitFor(`${rowInfo(sid)}.join() === 'cut off:open'`, 'only the cut-off row');
+  await filter('stopped');
+  await waitFor(`${rowInfo(sid)}.join() === 'stopped'`, 'only the stopped row');
+  await filter('');
+
+  // The graph counts them on the model icon; nothing waits.
+  await page.evaluate(`location.hash = '#/graph/${sid}'`);
+  const icon = `document.querySelector('#gNodes > g[data-key="model:${model}"]')`;
+  const subs = `[...(${icon}?.querySelectorAll('.sub') || [])].map(t => t.textContent).join(' | ')`;
+  await waitFor(`${subs} === '3 calls · $0.300 | ✂ 1 cut off · ■ 1 stopped'`, 'the counts on the model icon');
+  const labels = `[...document.querySelectorAll('#graphView .elbl')].map(l => l.textContent)`;
+  assert.equal(await page.evaluate(`${labels}.some(t => t.includes('⏳') || t.includes('no response'))`), false, 'nothing in flight or lost');
+
+  // The flow counts them in the thinking steps.
+  await page.evaluate(`location.hash = '#/flow/${sid}'`);
+  const blocks = `[...document.querySelectorAll('#fCanvas .fb.k-model')].map(b => b.textContent).join(' || ')`;
+  await waitFor(`${blocks}.includes('1 cut off') && ${blocks}.includes('1 stopped')`, 'the thinking steps');
+  assert.equal(await page.evaluate(`${blocks}.includes('without response') || ${blocks}.includes('waiting')`), false);
+  await page.evaluate(`location.hash = '#/'`);
+  assert.deepEqual(page.errors, []);
+});
+
 test('a failed tool call stands out in the list: red badge, edge, name and failure, with its exit code, live', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   // Claude Code 2.1.339 logs a command that exits non-zero as "Shell command failed"; the next
   // request's body gives its exit code.
