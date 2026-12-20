@@ -739,7 +739,7 @@ fn sniff_model(p: &Value) -> Value {
 }
 
 /// Rebuild a Messages API response from a raw SSE stream.
-fn reconstruct_sse(s: &str) -> Option<Value> {
+pub(crate) fn reconstruct_sse(s: &str) -> Option<Value> {
     let mut msg: Option<Value> = None;
     let mut blocks: Vec<Value> = vec![];
     let mut partial: Vec<String> = vec![];
@@ -792,10 +792,12 @@ fn reconstruct_sse(s: &str) -> Option<Value> {
     }
     let mut msg = msg?;
     for (b, pj) in blocks.iter_mut().zip(partial) {
-        if !pj.is_empty()
-            && let (Value::Object(o), Ok(input)) = (b, serde_json::from_str::<Value>(&pj))
-        {
-            o.insert("input".into(), input);
+        if let (false, Value::Object(o)) = (pj.is_empty(), b) {
+            // An input cut off mid-stream is unknown: drop the empty one its block started with.
+            match serde_json::from_str::<Value>(&pj) {
+                Ok(input) => o.insert("input".into(), input),
+                Err(_) => o.remove("input"),
+            };
         }
     }
     msg.as_object_mut()?
@@ -1846,6 +1848,20 @@ mod tests {
             r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{cut"}}"#,
         ]
         .join("\n");
+        let s = summarize("api_response_body", Value::String(sse));
+        assert_eq!(s["tool_uses"][0]["input"], "");
+        // The empty input a block starts with is dropped too: the input is unknown, not empty.
+        let sse = [
+            r#"data: {"type":"message_start","message":{"id":"m","content":[]}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"X","input":{}}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{cut"}}"#,
+        ]
+        .join("\n");
+        let m = reconstruct_sse(&sse).unwrap();
+        assert_eq!(
+            m["content"][0],
+            json!({"type": "tool_use", "id": "t", "name": "X"})
+        );
         let s = summarize("api_response_body", Value::String(sse));
         assert_eq!(s["tool_uses"][0]["input"], "");
     }

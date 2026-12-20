@@ -166,7 +166,7 @@ test('requests: shared system prompts and tools, thinking and cache markers left
   assert.equal(r.time_to_first_token_ms, 300);
   // The tool call it asked for, without repeating the input the response holds.
   assert.deepEqual(c1.tool_calls, [{ tool_use_id: 'tu1', name: 'Bash', time: new Date(T(4)).toISOString(), decision: 'accept', decision_source: 'config',
-    status: 'succeeded', duration_ms: 12, result_size_bytes: 3 }]);
+    status: 'succeeded', duration_ms: 12, result_size_bytes: 3, provenance: { status: 'no_match' } }]);
   assert.ok(!JSON.stringify(out).includes(SIG));
   assert.ok(!JSON.stringify(out).includes('cache_control'));
 });
@@ -594,12 +594,14 @@ test('compactions, finished subagents, hidden prompts and tool calls whose model
   const strip = ({ time, ...rest }) => rest;
   assert.deepEqual(out.items.map(strip), [
     { type: 'user_prompt', agent: 'main', hidden: 'prompt not logged (12 characters)' },
-    { type: 'tool_call', agent: 'main', note: 'the model call that asked for this tool is not in the capture', tool_use_id: 'tu9', name: 'Edit', decision: 'reject', decision_source: 'user_reject', status: 'rejected' },
+    { type: 'tool_call', agent: 'main', note: 'the model call that asked for this tool is not in the capture', tool_use_id: 'tu9', name: 'Edit', decision: 'reject', decision_source: 'user_reject', status: 'rejected',
+      provenance: { status: 'not_checked', reason: 'no_body', reason_text: 'no response body was logged for the call that asked for it (needs OTEL_LOG_RAW_API_BODIES)' } },
     { type: 'tool_call', agent: 'main', note: 'the model call that asked for this tool is not in the capture', tool_use_id: 'tu8', name: 'Bash', input: { command: 'sleep 9' }, decision: 'accept', decision_source: 'config',
-      status: 'no_result', no_result_reason: 'no result logged (the session exited)' },
+      status: 'no_result', no_result_reason: 'no result logged (the session exited)', provenance: { status: 'not_checked', reason: 'no_body', reason_text: 'no response body was logged for the call that asked for it (needs OTEL_LOG_RAW_API_BODIES)' } },
     { type: 'compaction', agent: 'main', details: { trigger: 'auto', tokens_before: 9000, tokens_after: 900, duration_ms: 30 } },
     { type: 'subagent_completed', agent: 'main', details: { subagent: 'a77aa88bb', subagent_type: 'Explore', model: 'claude-haiku-5-5', final_model: 'claude-haiku-5-5', total_tokens: 50, total_tool_uses: 2 } },
-    { type: 'tool_call', agent: 'main', note: 'the model call that asked for this tool is not in the capture', tool_use_id: 'tu7', name: 'Read', status: 'failed', error: 'no such file' },
+    { type: 'tool_call', agent: 'main', note: 'the model call that asked for this tool is not in the capture', tool_use_id: 'tu7', name: 'Read', status: 'failed', error: 'no such file',
+      provenance: { status: 'not_applicable', reason_text: 'provenance checks only the tools rules/provenance.toml lists as sinks (terminal commands, file writes, fetches, MCP calls, …)' } },
     { type: 'user_prompt', agent: 'main', text: '/exit', command: '/exit' },
   ]);
   assert.deepEqual(out.session.totals.model_calls, 0);

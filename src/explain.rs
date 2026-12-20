@@ -367,7 +367,7 @@ fn json_text(s: &str) -> String {
 
 /// The whole command text Claude Code logged: `tool_parameters.full_command` (with
 /// OTEL_LOG_TOOL_DETAILS), else a `claude_code.tool` span's `full_command`.
-fn full_command(e: &Event) -> Option<String> {
+pub(crate) fn full_command(e: &Event) -> Option<String> {
     let params = match e.attrs.get("tool_parameters") {
         Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
         Some(v) => Some(v.clone()),

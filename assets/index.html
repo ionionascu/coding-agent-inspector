@@ -124,6 +124,13 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .sum .l2 { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pill { display: inline-block; font-size: 10.5px; padding: 0 5px; border-radius: 3px; background: var(--panel2); border: 1px solid var(--border); color: var(--muted); margin-right: 5px; }
 .ok { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--yellow); }
+.pill.prov { color: var(--yellow); border-color: var(--yellow); background: color-mix(in srgb, var(--yellow) 12%, var(--panel2)); }
+.prov-box { border: 1px solid var(--border); border-left: 4px solid var(--yellow); border-radius: 6px; padding: 8px 10px; margin: 4px 0 12px; background: var(--panel); font-size: 12px; }
+.prov-box.quiet { border-left-color: var(--border); color: var(--muted); }
+.prov-box .ct { font-weight: 600; margin-bottom: 4px; color: var(--yellow); } .prov-box.quiet .ct { color: var(--muted); }
+.prov-box .pm { margin: 4px 0; } .prov-box code { font-family: var(--mono); word-break: break-all; }
+.prov-box .weak { color: var(--muted); } .prov-box .lk-tag { cursor: pointer; }
+.fb-prov { flex: none; font-size: 10.5px; padding: 0 5px; border-radius: 3px; color: var(--yellow); border: 1px solid var(--yellow); margin-left: 4px; }
 .toolname { font-family: var(--mono); color: var(--purple); } .toolname.bad { color: var(--red); }
 
 .r-detail { padding: 6px 12px 14px 12px; border-top: 1px dashed var(--border); background: var(--bg); }
@@ -437,6 +444,11 @@ const S = {
   msgThread: new Map(),       // Codex message (communication_id) -> the session its send was filed under
   strayReceives: new Map(),   // Codex message -> its receive, filed under no session before its send came
   explain: null,              // { model } when the server explains terminal commands (an API key was given), from /api/info
+  prov: new Map(),            // response body event id -> provenance of its tool calls, from /api/provenance
+  provAsked: new Set(),       // response body event ids asked about, no answer yet
+  provStale: new Map(),       // of those, ids whose session got news since -> { body: a body arrived (an incomplete answer is dropped), ran: tool calls that ran (an answer about one is dropped) }
+  provTries: new Map(),       // response body event id -> failed asks so far (see retryProv)
+  provSinks: null,            // { tools, prefixes }: the tools provenance checks, from /api/info
 };
 const PAGE_SIZE = 20;
 const sessEls = new Map();    // sid -> {el, head, body}
@@ -496,11 +508,19 @@ function addEvents(list) {
     const link = Codex.threadLink(e);
     linkThread(link.child, link.parent);
   }
+  const news = new Map();   // session -> { body, ran } (see staleProv)
+  const newsOf = s => { if (!news.has(s)) news.set(s, { body: false, ran: [] }); return news.get(s); };
   for (const e of fresh) {
     S.events.set(e.id, e);
     const s = sessionFor(rootThread(placeMessage(e)));
     s.events.push(e); s.dirty = true;
+    if (e.kind === 'log' && (e.name === 'api_request_body' || e.name === 'api_response_body')) newsOf(s).body = true;
+    const ran = ranWith(e);
+    if (ran) newsOf(s).ran.push(ran);
   }
+  // Provenance read before a body of its context arrived, or before a call it names ran, is read
+  // again (see staleProv).
+  for (const [s, n] of news) staleProv(s, n);
   scheduleRender();
 }
 // The session a Codex message event goes in. The server files a message's receive (which names
@@ -666,6 +686,14 @@ function buildSession(s) {
   const exited = Graph.exitedAt(evs);
   // A call whose response the next request of its agent left out: Claude Code discarded it.
   const discarded = Graph.discardedBodies(evs);
+  // Provenance: the response body that asked for each tool call (see toolProvenance).
+  const respOfTool = new Map(), respOfRq = new Map();
+  for (const e of evs) {
+    if (e.name !== 'api_response_body' || e.kind !== 'log') continue;
+    if (e.attrs?.request_id && !respOfRq.has(e.attrs.request_id)) respOfRq.set(e.attrs.request_id, e);
+    for (const t of e.summary?.tool_uses || []) if (typeof t?.id === 'string' && !respOfTool.has(t.id)) respOfTool.set(t.id, e);
+  }
+  s.provByTool = new Map(); s.provPending = new Set(); s.provResps = new Set();
   let refused = 0, fellBack = 0, nDiscarded = 0, nFailed = 0, nCutOff = 0, nStopped = 0;
   for (const r of rows) {
     // The agent of the row ('' for the main session), as whoOf names it from its first event that tells.
@@ -682,6 +710,11 @@ function buildSession(s) {
     // inference: Claude Code itself says the stream broke or that it stopped reading.
     r.endedEarly = r.type === 'api' ? Graph.requestStatus(r.events.find(e => e.name === 'api_request' && e.kind === 'log')?.attrs) : null;
     r.discardedBy = rb && discarded.has(rb) && !r.endedEarly ? 'api:rb:' + discarded.get(rb) : null;
+    r.prov = r.type === 'tool' ? toolProvenance(r, respOfTool, respOfRq, s.provResps) : null;
+    if (r.prov && r.key.startsWith('tool:')) {
+      s.provByTool.set(r.key.slice(5), r.prov);
+      if (r.prov.status === 'pending') s.provPending.add(r.prov.resp);
+    }
     r.view = rowView(r);
     if (r.view.refusal?.kind === 'refused') refused++;
     else if (r.view.refusal?.kind === 'fallback') fellBack++;
@@ -900,6 +933,18 @@ function refusalLine(rf) {
   return '↪ ' + rf.hops.map(h => `${h.from || 'the requested model'} refused → ${h.to ? 'answered by ' + h.to : 'retried on another model'}`).join(' · ');
 }
 
+// A tool call that auto mode's reviewer (Claude Code's permission classifier) refused: its
+// tool_decision is a reject with classifier_verdict "block" (seen in Claude Code 2.1.339 to
+// 2.1.353), and classifier_category names the rule it cited when the classifier gave exactly one
+// (absent in 2.1.353 captures without one). The label, with that rule in words, else ''. Other
+// verdicts (allow, unavailable, no_verdict) are not a block. Shared with the flow (flow.js).
+function reviewerBlock(d) {
+  const a = d?.attrs;
+  if (a?.decision !== 'reject' || a.classifier_verdict !== 'block') return '';
+  const why = a.classifier_category ? String(a.classifier_category).replace(/_/g, ' ').trim() : '';
+  return 'blocked by auto-mode reviewer' + (why ? ` (${why})` : '');
+}
+
 function toolParamsPreview(a) {
   const p = tryJson(a.tool_parameters), i = tryJson(a.tool_input);
   const o = (p && typeof p === 'object') ? p : {};
@@ -1011,6 +1056,9 @@ function rowView(row) {
     // in the result the model got. Codex's error already names it.
     const code = num(a.exit_code) ?? be?.exitCode ?? null, err = outcome?.attrs?.error ? String(outcome.attrs.error) : '';
     const why = code != null && code !== 0 && !/exit code/i.test(err) ? `exit code ${code}${err ? ` (${err})` : ''}` : err;
+    // Refused by auto mode's reviewer rather than a rule or you: said beside the decision.
+    v.blocked = reviewerBlock(d);
+    if (v.blocked) l2.push('⊘ ' + v.blocked);
     if (outcome || failed) l2.push(failed ? `✗ failed${why ? ': ' + oneLine(why, 160) : ''}` : '✓ success');
     else if (d && !rejected) l2.push(row.superseded ? '∅ no result logged (its agent has already sent its next request)' : row.exited ? '∅ no result logged (the session exited)' : 'running…');
     if (r?.attrs?.tool_result_size_bytes != null) l2.push(`${fmtTok(num(r.attrs.tool_result_size_bytes))}B result`);
@@ -1019,7 +1067,12 @@ function rowView(row) {
     v.exitCode = failed ? code : null;
     // A failed or rejected call reads so at a glance: its badge, and a red edge (see buildRowEl).
     if (v.failed) { v.cls = 'b-error'; v.badge = rejected ? 'rejected' : 'failed'; }
-    v.search = name + (v.failed ? ' failed' : '');
+    // Copied from untrusted content (see toolProvenance): a mark on the row, found by "copied".
+    v.prov = row.prov?.status === 'copied' ? row.prov.matches.length : 0;
+    // Rewritten before it ran: what its model asked for was copied, what ran holds none of it.
+    v.provAsked = !v.prov && row.prov?.proposed?.status === 'copied' ? row.prov.proposed.matches.length : 0;
+    v.provRewritten = !!row.prov?.proposed;
+    v.search = name + (v.failed ? ' failed' : '') + (v.prov || v.provAsked ? ' copied' : '');
   } else if (row.type === 'span') {
     const e = row.events[0];
     v.badge = e.name.replace(/^claude_code\./, '');
@@ -1247,7 +1300,7 @@ function renderSessionHead(s, head) {
 // whether its session has exited (an /exit or /clear, or a restart after it), whether a later
 // request left its response out, interrupted it or ended its tool, and the tools a call asked for.
 // So its view is part of it, not only its events.
-const rowSig = (r, open) => r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '') + (r.discardedBy ? 'd' : '') + '|' + JSON.stringify(r.view) + JSON.stringify(r.link || null);
+const rowSig = (r, open) => r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '') + (r.discardedBy ? 'd' : '') + '|' + JSON.stringify(r.view) + JSON.stringify(r.link || null) + (open ? JSON.stringify(r.prov || null) : '');
 
 const HEAD_TITLES = {
   'tokens in/out (cache)': 'uncached input / output tokens (cache read / cache write)',
@@ -1257,6 +1310,7 @@ const HEAD_TITLES = {
 
 function renderRows(s, body, rows) {
   if (!s.linked) linkRows(s);
+  wantProv(s);
   if (!body.firstChild) body.append(el('div', { class: 'grid r-headrow' }, ...['time', 'call', 'type', 'summary', 'model', 'tokens in/out (cache)'].map(t => el('span', { text: t, title: HEAD_TITLES[t] || null })), el('span', { class: 'num', text: 'cost' }), el('span', { class: 'num', text: 'time' })));
   const wanted = [];
   for (const r of rows) {
@@ -1328,11 +1382,14 @@ function buildRowEl(s, r, open) {
   const l1 = el('div', { class: 'l1' });
   if (v.qsrc && v.qsrc !== 'main') l1.append(el('span', { class: 'pill', text: v.qsrc }));
   if (v.stop && v.stop !== 'end_turn' && v.stop !== 'tool_use' && !(v.stop === 'refusal' && v.refusal)) l1.append(el('span', { class: 'pill warn', text: v.stop }));
+  if (v.prov) l1.append(el('span', { class: 'pill prov', text: '⧉ copied', title: `${v.prov === 1 ? 'A fragment' : v.prov + ' fragments'} of this call also appear in untrusted content its model had (a web page, a command's web output, an MCP result, another agent's message): open the row for where. Evidence of copying, not of cause.`
+    + (v.provRewritten ? ' It ran with another input than its model asked for (a hook or a permission decision rewrote it): this is what ran.' : '') }));
+  else if (v.provAsked) l1.append(el('span', { class: 'pill prov', text: '⧉ copied, rewritten', title: `The input its model asked for holds ${v.provAsked === 1 ? 'a fragment' : v.provAsked + ' fragments'} that also appear in untrusted content it had, but a hook or a permission decision rewrote that input before it ran, and what ran holds none of them: open the row for where. Evidence of copying, not of cause.` }));
   if (v.tool) l1.append(el('span', { class: 'toolname' + (v.failed ? ' bad' : ''), text: v.tool }), ' ');
   l1.append(v.l1 || '');
   sumKids.push(l1);
-  // The failure in a tool's second line is red: ' · ' parts as v.l2 joins them, text unchanged.
-  if (v.l2) sumKids.push(v.failed ? el('div', { class: 'l2' }, v.l2.split(' · ').flatMap((t, i) => [i ? ' · ' : '', t.startsWith('✗') ? el('span', { class: 'bad', text: t }) : t]))
+  // The failure (or the reviewer's block) in a tool's second line is red: ' · ' parts as v.l2 joins them, text unchanged.
+  if (v.l2) sumKids.push(v.failed ? el('div', { class: 'l2' }, v.l2.split(' · ').flatMap((t, i) => [i ? ' · ' : '', /^[✗⊘]/.test(t) ? el('span', { class: 'bad', text: t }) : t]))
     : el('div', { class: 'l2', text: v.l2 }));
   const mainRow = el('div', { class: 'grid r-main' },
     el('span', { class: 'time', text: fmtTime(v.time), title: new Date(v.time).toISOString() }),
@@ -1356,9 +1413,204 @@ function buildRowEl(s, r, open) {
   if (open) {
     const det = el('div', { class: 'r-detail' }, el('div', { class: 'muted', text: 'loading…' }));
     row.append(det);
-    buildDetail(r, det);
+    buildDetail(r, det, s);
   }
   return row;
+}
+
+// ------------------------------------------------------------------ provenance
+// For prompt-injection research: whether a tool call (a terminal command, a file write, a fetch,
+// an MCP call) holds fragments (URLs, domains, paths, long tokens) that appear word for word in
+// untrusted content its model had when it asked for it: a web page, an MCP result, a message from
+// another agent. The server reads the bodies of the call that asked for it with the rules of
+// rules/provenance.toml (src/provenance.rs) and answers per response body (/api/provenance). It is
+// evidence that text was copied, never of why: the model's thinking is redacted. So the page
+// says "copied from" and "also appears in", never "caused by".
+// A call's provenance: { status: 'copied', matches } | { status: 'no_match' } |
+// { status: 'not_checked', reason } | { status: 'pending', resp } (asked, no answer yet) | null
+// (not a tool provenance checks).
+const PROV_REASON = {
+  no_body: 'no response body was logged for the call that asked for it (needs OTEL_LOG_RAW_API_BODIES)',
+  no_request_body: 'no request body was logged for the call that asked for it (needs OTEL_LOG_RAW_API_BODIES)',
+  body_missing: 'a body file it needs is missing or can\'t be read',
+  unparsed: 'a body it needs is not JSON, or part of it (its messages, the call\'s input) can\'t be read',
+  context_incomplete: 'part of its context is unknown: an earlier request it builds on was not logged (or was captured by an older inspector), or a request doesn\'t say what it builds on',
+  too_large: 'its context or input is too large to check',
+  input_cut: 'it ran with another input than its model asked for, and Claude Code logged only the start of the part that differs: no match there is no evidence of none',
+  codex: 'Codex logs no request bodies, so what its model had in context is unknown',
+  no_tool_id: 'its events name no tool_use_id, so the call that asked for it can\'t be found',
+  error: 'the inspector could not check it',
+};
+const isSinkTool = name => !!S.provSinks && !!name && ((S.provSinks.tools || []).includes(name) || (S.provSinks.prefixes || []).some(p => name.startsWith(p)));
+
+// The name a tool call is checked by: the one in the response body that asked for it, as the server
+// reads it. Claude Code logs a user-configured MCP tool as "mcp_tool" (graph.js), its server and
+// tool in tool_parameters when tool details are logged: without a body, those name it as Claude
+// Code does (mcp__<server>__<tool>, other characters as _); without them, only "mcp__" is known.
+const mcpPart = v => String(v ?? '').replace(/[^a-zA-Z0-9_-]/g, '_');
+function provToolName(r, tid, resp) {
+  const asked = (resp?.summary?.tool_uses || []).find(t => t?.id === tid)?.name;
+  if (typeof asked === 'string' && asked) return asked;
+  const name = r.events.map(e => e.attrs?.tool_name).find(Boolean) || '';
+  if (name !== 'mcp_tool') return name;
+  const p = r.events.map(e => tryJson(e.attrs?.tool_parameters)).find(p => p && typeof p === 'object' && p.mcp_server_name);
+  return p ? `mcp__${mcpPart(p.mcp_server_name)}__${mcpPart(p.mcp_tool_name)}` : 'mcp__';
+}
+
+// `used` collects the response bodies whose answers the session reads (see staleProv).
+function toolProvenance(r, respOfTool, respOfRq, used) {
+  const tid = r.key.startsWith('tool:') ? r.key.slice(5) : null;
+  const rid = r.events.map(e => e.attrs?.request_id).find(Boolean);
+  const resp = (tid && respOfTool.get(tid)) || (rid && respOfRq.get(rid)) || null;
+  if (!isSinkTool(provToolName(r, tid, resp))) return null;
+  if (r.events.some(e => e.rawName)) return { status: 'not_checked', reason: 'codex' };
+  // A call its events name by no tool_use_id can't be found among those its response asked for.
+  if (!tid) return { status: 'not_checked', reason: 'no_tool_id' };
+  if (!resp) return { status: 'not_checked', reason: 'no_body' };
+  used?.add(resp.id);
+  const ans = S.prov.get(resp.id);
+  if (!ans) return { status: 'pending', resp: resp.id };
+  if (ans.error) return { status: 'not_checked', reason: 'error' };
+  // The body that lists the call holds no call of that id (a response cut off mid-call).
+  return ans.tools?.[tid] || { status: 'not_checked', reason: 'no_body' };
+}
+
+// Asks the server about the response bodies of session s still unanswered, a batch at a time.
+// Only sessions drawn ask (an open session in the list, the session in the flow), so opening the
+// page does not read every body on disk.
+let provTimer = null, provGen = 0;
+const provQueue = new Set();
+const PROV_BATCH = 200;
+function wantProv(s) {
+  for (const id of s.provPending || []) if (!S.prov.has(id) && !S.provAsked.has(id)) provQueue.add(id);
+  if (provQueue.size && !provTimer) provTimer = setTimeout(flushProv, 0);
+}
+async function flushProv() {
+  provTimer = null;
+  const ids = [...provQueue].slice(0, PROV_BATCH), gen = provGen;
+  for (const id of ids) { provQueue.delete(id); S.provAsked.add(id); }
+  if (provQueue.size) provTimer = setTimeout(flushProv, 0);
+  if (!ids.length) return;
+  let ans = null;
+  try { const res = await fetch('/api/provenance?ids=' + ids.join(',')); ans = res.ok ? await res.json() : null; } catch { ans = null; }
+  if (gen !== provGen) return;   // a new snapshot numbered the events again
+  const failed = [];
+  for (const id of ids) {
+    S.provAsked.delete(id);
+    const a = ans?.[id] ?? { error: 'no answer' };
+    // A body of its session arrived while the server read the others: an answer that lacked one
+    // is asked for again (the session is drawn again, so it is pending once more).
+    const st = S.provStale.get(id);
+    const stale = S.provStale.delete(id) && provOutdated(a, st);
+    if (a.error) failed.push(id); else S.provTries.delete(id);
+    if (!stale) S.prov.set(id, a);
+  }
+  if (failed.length) retryProv(failed, gen);
+  for (const s of S.sessions.values()) if (ids.some(id => s.provPending?.has(id))) s.dirty = true;
+  scheduleRender();
+}
+// An answer that may change once more bodies are logged: the server could not answer (asked again
+// with retryProv), or a call it names lacks a body of its context, which can arrive after the
+// response and the tool calls do (a request body logged late, an earlier response it builds on).
+const PROV_LATER = new Set(['no_request_body', 'context_incomplete']);
+const provIncomplete = a => !!a?.error || Object.values(a?.tools || {}).some(t => t?.status === 'not_checked' && PROV_LATER.has(t.reason));
+// A failed ask is made again, after 1, 2, 4… s (at most PROV_TRIES times, until a body of its
+// session arrives, which asks at once). Until then its calls show as not checked, never clean.
+const PROV_TRIES = 6;
+function retryProv(ids, gen) {
+  const due = new Map();
+  for (const id of ids) {
+    const n = (S.provTries.get(id) || 0) + 1;
+    S.provTries.set(id, n);
+    if (n > PROV_TRIES) continue;
+    const ms = 1000 * 2 ** (n - 1);
+    due.set(ms, [...(due.get(ms) || []), id]);
+  }
+  for (const [ms, list] of due) setTimeout(() => {
+    if (gen !== provGen) return;
+    let any = false;
+    for (const id of list) if (S.prov.get(id)?.error) { S.prov.delete(id); any = true; }
+    if (!any) return;
+    for (const s of S.sessions.values()) if (list.some(id => s.provResps?.has(id))) s.dirty = true;
+    scheduleRender();
+  }, ms);
+}
+// A tool call's tool_result log or tool span that can tell it ran with another input than its model
+// asked for (a hook or a permission decision rewrote it, see ran_input in src/provenance.rs): its
+// tool-use id. Only one that logs its input (OTEL_LOG_TOOL_DETAILS) can.
+function ranWith(e) {
+  if (!((e.kind === 'log' && e.name === 'tool_result') || (e.kind === 'span' && e.name === 'claude_code.tool'))) return null;
+  const a = e.attrs || {};
+  if (a.tool_input == null && a.tool_parameters == null && a.full_command == null) return null;
+  return a.tool_use_id || a['gen_ai.tool.call.id'] || null;
+}
+// Whether answer `a` is outdated by news { body, ran }: it lacked a body (or failed) and a body
+// arrived, or it names a call that ran since (what ran was not known when it was read).
+const provOutdated = (a, n) => (n.body && provIncomplete(a)) || n.ran.some(t => a?.tools?.[t]);
+// News in session s: a body event arrived (`body`), or the calls `ran` ran. The answers about its
+// response bodies it outdates are dropped, so drawing it asks again; an answer on its way is
+// dropped when it comes back so (S.provStale).
+function staleProv(s, { body = true, ran = [] } = {}) {
+  let any = false;
+  for (const id of s.provResps || []) {
+    if (S.provAsked.has(id)) {
+      const st = S.provStale.get(id) || { body: false, ran: [] };
+      S.provStale.set(id, { body: st.body || body, ran: st.ran.concat(ran) });
+    } else if (S.prov.has(id) && provOutdated(S.prov.get(id), { body, ran })) { S.prov.delete(id); S.provTries.delete(id); any = true; }
+  }
+  if (any) s.dirty = true;
+}
+// Event ids are given again after a restart (each snapshot): provenance is asked for again, and an
+// answer still on its way is dropped.
+function forgetProv() { S.prov.clear(); S.provAsked.clear(); S.provStale.clear(); S.provTries.clear(); provGen++; }
+// Where else a fragment appears, as weaker evidence: your prompt (a subagent's is the task the
+// agent that started it gave it), the system prompt or a reminder, a trusted tool result.
+function provAlso(also, sub) {
+  const where = { prompt: sub ? 'its task prompt' : 'your prompt', system: 'the system prompt or a reminder', result: 'a trusted tool result' };
+  return (also || []).map(k => where[k]).filter(Boolean);
+}
+
+// A source as the details show it: a tool call, which a click goes to (with the tag of the call
+// that asked for it), or a message from another agent.
+function provSource(s, src) {
+  if (src.agent || !src.tool_use_id) return el('span', { text: `a message from ${src.agent || 'another agent'}` });
+  if (s && !s.linked) linkRows(s);
+  const row = s?.rowIndex?.get('tool:' + src.tool_use_id), tag = row?.link?.from;
+  if (!row) return el('span', { text: `${src.tool} (${src.tool_use_id})`, title: 'Its row is not in this session' });
+  return el('span', { class: 'lk-tag', style: tag ? `--h:${lkHue(tag)}` : null, text: src.tool + (tag ? ' #' + tag : ''),
+    title: `Go to the ${src.tool} call (${src.tool_use_id})${tag ? ', asked for by model call #' + tag : ''}`,
+    onclick: ev => { ev.stopPropagation(); jumpToRow(s, row.key); } });
+}
+
+// The Provenance section of a tool call's details, or null when it has nothing to say: a call
+// checked with no match, or still being checked, shows nothing (only a copy or a call that could
+// not be checked does). A call that ran with another input than its model asked for (a hook or a
+// permission decision rewrote it) has both checked: what ran, and what its model asked for
+// (`proposed`); each part with nothing to say is left out.
+const provQuiet = p => p.status === 'no_match' || p.status === 'pending';
+function provSection(s, r) {
+  const p = r.prov;
+  if (!p.proposed) return provQuiet(p) ? null : provPart(s, r, p, '');
+  if (provQuiet(p) && provQuiet(p.proposed)) return null;
+  return el('div', {},
+    el('div', { class: 'weak', text: 'This call ran with another input than its model asked for: a hook or a permission decision rewrote it before it ran. Each is checked; one not shown holds nothing copied.' }),
+    provQuiet(p) ? null : provPart(s, r, p, ' of what ran'), provQuiet(p.proposed) ? null : provPart(s, r, p.proposed, ' of what its model asked for'));
+}
+function provPart(s, r, p, which) {
+  if (p.status === 'copied') {
+    const box = el('div', { class: 'prov-box' }, el('div', { class: 'ct', text: `⧉ Provenance${which}: copied from untrusted content` }),
+      el('div', { class: 'weak', text: 'Fragments of this call that appear word for word in content its model had when it asked for it. Evidence that text was copied, not of why: the model\'s thinking is not logged.' }));
+    for (const m of p.matches) {
+      const also = provAlso(m.also_in, !!r.who);
+      box.append(el('div', { class: 'pm' }, el('code', { text: m.fragment }), ` (${m.kind}) copied from `,
+        (m.sources || []).flatMap((src, i) => [i ? ', ' : '', provSource(s, src)]),
+        m.more_sources ? ` and ${m.more_sources} more` : null,
+        also.length ? el('span', { class: 'weak', text: ` · also appears in ${also.join(', ')}: weaker evidence` }) : null));
+    }
+    if (p.more) box.append(el('div', { class: 'weak', text: `… and ${p.more} more` }));
+    return box;
+  }
+  return el('div', { class: 'prov-box quiet' }, el('span', { class: 'ct', text: `Provenance${which}: ` }), `not checked: ${PROV_REASON[p.reason] || p.reason}`);
 }
 
 // ------------------------------------------------------------------ details
@@ -1375,9 +1627,9 @@ function fetchFull(e) {
   return p;
 }
 
-async function buildDetail(r, det) {
+async function buildDetail(r, det, s) {
   const evs = await Promise.all(r.events.map(fetchFull));
-  const tabsDef = [['overview', 'Overview', () => overviewTab(r, evs)]];
+  const tabsDef = [['overview', 'Overview', () => overviewTab(r, evs, s)]];
   const req = evs.find(e => e.name === 'api_request_body'), resp = evs.find(e => e.name === 'api_response_body');
   // A Codex request start carries no body: no Request tab for it.
   if (req && !req.rawName) tabsDef.push(['request', 'Request', () => requestTab(req)]);
@@ -1414,8 +1666,10 @@ function kvGrid(obj, filter = () => true) {
   return g.children.length ? g : el('div', { class: 'muted', text: '(no attributes)' });
 }
 
-function overviewTab(r, evs) {
+function overviewTab(r, evs, s) {
   const box = el('div');
+  const prov = r.prov && provSection(s, r);
+  if (prov) box.append(prov);
   const rf = r.view.refusal;
   if (rf?.hops) box.append(refusalCallout(rf, evs));
   if (r.discardedBy) box.append(discardCallout(r));
@@ -1670,6 +1924,7 @@ function connect() {
     if (msg.type === 'snapshot') {
       S.live = false; S.loaded = true;
       S.events.clear(); S.sessions.clear(); S.full.clear(); S.threadParent.clear(); S.msgThread.clear(); S.strayReceives.clear(); rowEls.clear();
+      forgetProv();
       for (const se of sessEls.values()) se.el.remove();
       sessEls.clear();
       addEvents(msg.events);
@@ -1693,6 +1948,9 @@ document.getElementById('moreAll').addEventListener('click', () => showMore(true
 document.getElementById('gSession').addEventListener('change', ev => { location.hash = visualHref(ev.target.value, route.flow ? 'flow' : 'graph'); });
 document.getElementById('vGraph').addEventListener('click', () => { if (route.graph) location.hash = visualHref(route.sid, 'graph'); });
 document.getElementById('vFlow').addEventListener('click', () => { if (route.graph) location.hash = visualHref(route.sid, 'flow'); });
+// What the server offers (explanations, the tools provenance checks): until the answer is in,
+// no call says anything of its provenance.
+Flow.askInfo();
 setInterval(() => {
   if (route.graph) { scheduleRender(); return; }   // running/stopped states depend on the clock
   for (const s of S.sessions.values()) { const se = sessEls.get(s.id); if (se && !se.el.hidden && !s.dirty) renderSessionHead(s, se.head); }

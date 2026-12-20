@@ -123,7 +123,10 @@ const Flow = (() => {
     // the background ends its call when the call returns: the call's block says it still runs, but
     // later steps don't run beside it.
     const handed = new Map();
+    // What each tool call worked on, to name the calls provenance gives as sources.
+    const callPreview = new Map();
     for (const c of f.calls) {
+      callPreview.set(c.id, toolParamsPreview(c.a));
       if (Graph.AGENT_TOOLS.has(c.name) && !c.rejected) continue;
       if (Graph.HANDBACK_TOOLS.has(c.name) && !c.rejected) {
         const m = Graph.field(c.a.tool_input, 'message');
@@ -140,7 +143,11 @@ const Flow = (() => {
       add({ kind: ask ? 'ask' : 'tool', lane: c.who, id: 't:' + c.id, start, end: Math.max(end, sort), sort, run: [start, end], name: c.label,
         cat: ask ? { key: 'ask:' + c.name, label: ask } : Graph.toolGroup(c.name, c.params), running, bg: !!c.bg,
         failed: !!c.rejected || c.ok === false, rejected: !!c.rejected, noResult: !c.result && !running && !c.rejected,
-        preview: ask ? question(c) : toolParamsPreview(c.a), dur: c.result ? dur : null });
+        // Refused by auto mode's reviewer (reviewerBlock in index.html): its label, else ''.
+        blocked: reviewerBlock(c.decision),
+        preview: ask ? question(c) : toolParamsPreview(c.a), dur: c.result ? dur : null,
+        // What the list found it copied from untrusted content (toolProvenance in index.html).
+        prov: s.provByTool?.get(c.id) ?? null });
     }
 
     // Subagents: each starts where its Agent call was made (or at its first event) and joins its
@@ -166,7 +173,7 @@ const Flow = (() => {
 
     // At the same time, a prompt goes before the thinking it starts, and thinking before its actions.
     for (const list of lanes.values()) list.sort((x, y) => x.sort - y.sort || RANK[x.kind] - RANK[y.kind] || x.start - y.start);
-    return { s, g, f, lanes, agents, noCost: !!s.noCost };
+    return { s, g, f, lanes, agents, noCost: !!s.noCost, callPreview };
   }
 
   // The question an AskUserQuestion (or a plan an ExitPlanMode) put to you.
@@ -361,13 +368,31 @@ const Flow = (() => {
       }
       case 'tool': {
         const labels = uniq(its.map(i => i.cat.label));
+        // Calls with fragments copied from untrusted content: a mark on the block, and under each
+        // call in its details, what was copied from where. A call rewritten before it ran (a hook
+        // or a permission decision) was checked as it ran and as its model asked for it.
+        const isCopied = p => p?.status === 'copied';
+        const copied = its.filter(i => isCopied(i.prov) || isCopied(i.prov?.proposed)).length;
+        // Each source is a call of its own (the server lists each once): named by what it worked
+        // on, so that two fetches stay two.
+        const src = x => x.agent || !x.tool_use_id ? `a message from ${x.agent || 'another agent'}`
+          : `${x.tool} (${oneLine(ctx.callPreview?.get(x.tool_use_id) || x.tool_use_id, 60)})`;
+        const matchLines = (p, which) => !isCopied(p) ? [] : p.matches.map(m => `    ⧉ ${oneLine(m.fragment, 100)}${which} copied from ${(m.sources || []).map(src).join(', ')}`
+          + (m.more_sources ? ` and ${m.more_sources} more` : '')
+          + (m.also_in?.length ? ` (also appears in ${provAlso(m.also_in, b.lane !== MAIN).join(', ')})` : ''));
+        const provLines = i => !i.prov?.proposed ? matchLines(i.prov, '')
+          : ['    ↻ ran with another input than its model asked for (a hook or a permission decision rewrote it)',
+            ...matchLines(i.prov, ' (in what ran)'), ...matchLines(i.prov.proposed, ' (in what its model asked for)')];
         const running = its.filter(i => i.running).length, bg = its.filter(i => i.running && i.bg).length, rejected = its.filter(i => i.rejected).length;
+        // Of the rejected, those auto mode's reviewer blocked: said so in the foot and in each detail line.
+        const blocked = its.filter(i => i.blocked).length;
         const dur = sum(its, i => i.dur);
         v = { chip: 'action', title: labels.join(' + '),
           text: n === 1 ? oneLine(last.preview, 600) : its.map(i => base(i.preview)).filter(Boolean).join(' · '),
-          foot: [plural(n, 'call'), running - bg ? `${running - bg} running` : '', bg ? `${bg} in background` : '', rejected ? `${rejected} rejected` : '',
-            nFailed - rejected ? `${nFailed - rejected} failed` : '', dur ? fmtDur(dur) : ''].filter(Boolean).join(' · '),
-          detail: its.map(i => `${fmtTime(i.start)} ${mark(i)} ${i.name}: ${oneLine(i.preview, 160)}`) };
+          foot: [plural(n, 'call'), running - bg ? `${running - bg} running` : '', bg ? `${bg} in background` : '', rejected - blocked ? `${rejected - blocked} rejected` : '',
+            blocked ? `${blocked} blocked by auto-mode reviewer` : '', nFailed - rejected ? `${nFailed - rejected} failed` : '', dur ? fmtDur(dur) : ''].filter(Boolean).join(' · '),
+          detail: its.flatMap(i => [`${fmtTime(i.start)} ${mark(i)} ${i.name}: ${oneLine(i.preview, 160)}${i.blocked ? ' · ' + i.blocked : ''}`, ...provLines(i)]) };
+        if (copied) { v.prov = copied; v.foot = [v.foot, `${copied} copied from untrusted content`].join(' · '); }
         break;
       }
       case 'ask':
@@ -929,7 +954,9 @@ const Flow = (() => {
     const e = el('div', { class: `fb k-${b.kind} st-${v.status}${b.open ? ' open' : ''}`, 'data-id': b.id, role: 'button', tabindex: '0',
       'aria-expanded': String(b.open), title: v.tip, style: `left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px` },
     el('div', { class: 'fb-h' }, el('span', { class: 'fb-chip', text: v.chip }), el('span', { class: 'fb-t', text: v.title }),
-      v.badge ? el('span', { class: 'fb-n', text: v.badge }) : null, askButton(b)),
+      v.badge ? el('span', { class: 'fb-n', text: v.badge }) : null,
+      v.prov ? el('span', { class: 'fb-prov', text: '⧉ copied', title: `${v.prov === 1 ? 'A call' : v.prov + ' calls'} of this block hold fragments that also appear in untrusted content their model had (open the block for which). Evidence of copying, not of cause.` }) : null,
+      askButton(b)),
     b.lines ? el('div', { class: 'fb-x', style: `-webkit-line-clamp:${b.lines};line-clamp:${b.lines};max-height:${b.lines * L.LH}px`, text: v.text }) : null,
     v.foot ? el('div', { class: 'fb-f', text: v.foot }) : null,
     b.open && v.detail.length ? el('div', { class: 'fb-d' }, v.detail.map(d => el('div', { text: d, title: d }))) : null);
@@ -1013,17 +1040,24 @@ const Flow = (() => {
   // as a session does the first time.
   function leave() { F.sid = null; }
 
-  // Whether the server explains terminal commands (an API key was given): asked once, the first
-  // time the flow is shown; the Explain buttons appear once the answer is in.
+  // Whether the server explains terminal commands (an API key was given), and which tools
+  // provenance checks: asked once, when the page loads (and again when the flow is shown, if that
+  // failed). The Explain buttons and the provenance of calls appear once the answer is in.
   function askInfo() {
     if (F.info) return;
-    F.info = fetch('/api/info').then(r => r.json()).then(info => { S.explain = info.explain || null; if (S.explain) scheduleRender(); })
-      .catch(() => { F.info = null; });
+    F.info = fetch('/api/info').then(r => r.json()).then(info => {
+      S.explain = info.explain || null;
+      S.provSinks = info.provenance?.sinks || null;
+      if (S.provSinks) for (const s of S.sessions.values()) s.dirty = true;
+      if (S.explain || S.provSinks) scheduleRender();
+    }).catch(() => { F.info = null; });
   }
 
   function render(list, sid) {
     bindOnce();
     askInfo();
+    const shown = S.sessions.get(sid);
+    if (shown) wantProv(shown);
     if (sid !== F.sid) {
       F.sid = sid; F.open.clear(); F.sig = '';
       const stage = $('fStage'); stage.scrollTop = 0; stage.scrollLeft = 0;
@@ -1054,6 +1088,6 @@ const Flow = (() => {
     draw(lay);
   }
 
-  return { L, NOTE, MAX_BRANCHES, isSide, counted, steps, build, cluster, parallel, mergeUnits, layout, elbow, blockHeight, textLines, render, leave, toggle,
+  return { L, NOTE, MAX_BRANCHES, isSide, counted, steps, build, cluster, parallel, mergeUnits, layout, elbow, blockHeight, textLines, render, leave, toggle, askInfo,
     isTerminal, peers, statusOf, askFor, explain, dismiss, toggleNote, placeNotes, noteHeight, needsMore, coverage, evidence, outputSources, fnv64, F };
 })();

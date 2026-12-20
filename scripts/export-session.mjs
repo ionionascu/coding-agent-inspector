@@ -12,13 +12,19 @@
 //   --tool-names-only        list the tools offered to the model by name, without their schemas
 //   --max-chars <n>          cut every string longer than n characters (default: no limit)
 //   --compact                no indentation
+//   --inspector <path>       the inspector binary that checks provenance (default: $INSPECTOR_BIN,
+//                            the newer of target/release and target/debug, else on the PATH)
 //
 // It reads the stored events (data/events/*.jsonl) and raw bodies, saved to files or inside the
 // events, directly, so the inspector need not run. Calls are told apart and judged (errors,
 // refusals, discarded responses, calls with no end) by the page's own code (assets/*.js), so the
 // export says what the session list shows. It therefore runs from a source checkout (Node 22 or
 // later): the release archives hold the binary, with the page built in, not assets/.
+// Each tool call's provenance (what of it was copied from untrusted content its model had, see
+// src/provenance.rs) is read by the inspector binary itself (--provenance-stdin), so the export
+// and the page apply the same rules.
 import vm from 'node:vm';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -28,7 +34,7 @@ const RECENT_CALLS = 30;   // how many earlier calls of an agent a full request 
 const ASSETS = fileURLToPath(new URL('../assets/', import.meta.url));
 
 // ------------------------------------------------------------------ the page's logic
-// Runs assets/codex.js, assets/graph.js and the inline script of assets/index.html in a context
+// Runs assets/codex.js, assets/graph.js, assets/flow.js and the inline script of assets/index.html in a context
 // whose browser globals do nothing, as tests/js/harness.mjs does, and returns what the export uses.
 function stub() {
   return new Proxy(function () {}, {
@@ -38,17 +44,21 @@ function stub() {
 }
 export function loadPage(assetsDir = ASSETS) {
   const read = name => fs.readFileSync(path.join(assetsDir, name), 'utf8');
-  const inline = [...read('index.html').matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+  const html = read('index.html');
+  const inline = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
   if (inline.length !== 1) throw new Error(`expected one inline script in index.html, found ${inline.length}`);
+  // The page above the script is blanked out (its line breaks kept), so that a line or offset in the
+  // script is the same in index.html: in error messages, and for coverage.
+  const code = html.slice(0, inline[0].index + '<script>'.length).replace(/[^\n]/g, ' ') + inline[0][1];
   const ctx = vm.createContext({
     console, document: stub(), window: stub(), navigator: stub(), localStorage: stub(),
     location: { hash: '', protocol: 'http:', host: '127.0.0.1:7070' },
     WebSocket: class { close() {} }, fetch: () => new Promise(() => {}),
     requestAnimationFrame: () => 0, setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {},
   });
-  for (const f of ['codex.js', 'graph.js']) vm.runInContext(read(f), ctx, { filename: path.join(assetsDir, f) });
-  vm.runInContext(inline[0], ctx, { filename: path.join(assetsDir, 'index.html') });
-  return vm.runInContext('({ S, addEvents, buildSession, rootThread, agentOf, Graph, Codex })', ctx);
+  for (const f of ['codex.js', 'graph.js', 'flow.js']) vm.runInContext(read(f), ctx, { filename: path.join(assetsDir, f) });
+  vm.runInContext(code, ctx, { filename: path.join(assetsDir, 'index.html') });
+  return vm.runInContext('({ S, addEvents, buildSession, rootThread, agentOf, PROV_REASON, Graph, Codex })', ctx);
 }
 
 // ------------------------------------------------------------------ stored events
@@ -138,6 +148,65 @@ export function fromSse(text) {
   return msg;
 }
 
+// ------------------------------------------------------------------ provenance
+// The inspector binary to read provenance with: the one named, else $INSPECTOR_BIN, else the one
+// built last in this checkout (release or debug), else one on the PATH.
+const ROOT = fileURLToPath(new URL('../', import.meta.url));
+export function inspectorBinary(named, env = process.env) {
+  if (named) return named;
+  if (env.INSPECTOR_BIN) return env.INSPECTOR_BIN;
+  const exe = process.platform === 'win32' ? 'coding-agent-inspector.exe' : 'coding-agent-inspector';
+  const built = ['release', 'debug'].map(p => path.join(ROOT, 'target', p, exe)).filter(f => fs.existsSync(f))
+    .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+  return built[0] ?? 'coding-agent-inspector';
+}
+// Runs `bin --provenance-stdin` on `input`; its answer, or an Error saying why there is none.
+export function runInspector(bin) {
+  return input => {
+    const r = spawnSync(bin, ['--provenance-stdin'], { input: JSON.stringify(input), maxBuffer: 1 << 30, encoding: 'utf8' });
+    if (r.error) return new Error(r.error.code === 'ENOENT' ? `inspector binary not found: ${bin}` : `${bin}: ${r.error.message}`);
+    if (r.status !== 0) return new Error(`${bin} --provenance-stdin failed: ${String(r.stderr || '').trim().split('\n').pop() || 'exit code ' + r.status}`);
+    try { return JSON.parse(r.stdout); } catch { return new Error(`${bin} --provenance-stdin answered no JSON`); }
+  };
+}
+// The body events of a session with their bodies inline, as the inspector reads them, and the
+// response bodies to check. A body that can't be read is sent without one: the inspector says
+// so (not checked), never "no match". With them, the events that tell what a tool call ran with
+// (its tool_result and claude_code.tool span, when they log its input), for a call whose input was
+// rewritten before it ran: only the attributes the inspector reads of them.
+const RUN_ATTRS = ['tool_use_id', 'gen_ai.tool.call.id', 'tool_input', 'tool_parameters', 'full_command'];
+function provenanceInput(events, rawDir) {
+  const out = [], check = [];
+  for (const e of events) {
+    const isRun = (e.kind === 'log' && e.name === 'tool_result') || (e.kind === 'span' && e.name === 'claude_code.tool');
+    if (isRun && RUN_ATTRS.slice(2).some(k => e.attrs?.[k] != null)) {
+      const attrs = Object.fromEntries(RUN_ATTRS.filter(k => e.attrs[k] != null).map(k => [k, e.attrs[k]]));
+      out.push({ id: e.id, kind: e.kind, name: e.name, ts_ms: e.ts_ms, session_id: e.session_id, received_ms: e.received_ms ?? 0, attrs });
+    }
+    if (isRun) continue;
+    if (e.kind !== 'log' || (e.name !== 'api_request_body' && e.name !== 'api_response_body')) continue;
+    const b = bodyOf(e, rawDir);
+    out.push({ id: e.id, kind: 'log', name: e.name, ts_ms: e.ts_ms, session_id: e.session_id, received_ms: e.received_ms ?? 0,
+      attrs: { request_body_id: e.attrs?.request_body_id ?? null }, summary: e.summary ?? null, ...(b?.body != null ? { payload: b.body } : {}) });
+    if (e.name === 'api_response_body') check.push(e.id);
+  }
+  return { events: out, check };
+}
+// A tool call's provenance in the export: as the page shows it, with the reason in words.
+// Every tool call says something of its provenance: a tool provenance does not check (a read, a
+// search: see sinks in rules/provenance.toml) is `not_applicable`.
+const NOT_APPLICABLE = { status: 'not_applicable', reason_text: 'provenance checks only the tools rules/provenance.toml lists as sinks (terminal commands, file writes, fetches, MCP calls, …)' };
+function provenanceOut(p, app) {
+  if (!p) return { ...NOT_APPLICABLE };
+  // Still unknown once the inspector answered: it said nothing of this call.
+  if (p.status === 'pending') p = { status: 'not_checked', reason: 'error' };
+  // Rewritten before it ran: the answer is about what ran, and `proposed` about what its model asked for.
+  const proposed = p.proposed ? provenanceOut(p.proposed, app) : undefined;
+  if (p.status === 'not_checked') return drop({ status: 'not_checked', reason: p.reason, reason_text: p.reason_text ?? app.PROV_REASON[p.reason], proposed });
+  if (p.status === 'no_match') return drop({ status: 'no_match', proposed });
+  return drop({ status: 'copied', matches: p.matches.map(m => drop({ fragment: m.fragment, kind: m.kind, sources: m.sources, more_sources: m.more_sources, also_in: m.also_in?.length ? m.also_in : undefined })), more: p.more, proposed });
+}
+
 // ------------------------------------------------------------------ content, made readable
 // Content blocks without what only the API needs: cache markers, thinking signatures (the thinking
 // itself is redacted by Claude Code) and base64 data of images and documents.
@@ -170,7 +239,7 @@ const drop = o => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== u
 
 // ------------------------------------------------------------------ the export
 // sessionId: a session (or Codex thread) id, or a unique prefix of one.
-export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessages = false, toolNamesOnly = false, maxChars = 0, assetsDir } = {}) {
+export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessages = false, toolNamesOnly = false, maxChars = 0, assetsDir, inspector, provenance } = {}) {
   rawDir ??= path.join(dataDir, 'raw-bodies');
   const eventsDir = path.join(dataDir, 'events');
   if (!fs.existsSync(eventsDir)) throw new Error(`no events folder at ${eventsDir}`);
@@ -179,9 +248,20 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
   app.addEvents(events);
   const sid = findSession(app, events, sessionId);
   const s = app.S.sessions.get(sid);
-  app.buildSession(s);
   const notes = [];
+  // Provenance, by the inspector binary: the tools it checks, and each response body's answer.
+  // (Codex logs no bodies: the page says so of its calls.)
+  let provFailed = null;
+  const ans = (provenance ?? runInspector(inspectorBinary(inspector)))(provenanceInput(s.events, rawDir));
+  if (ans instanceof Error || !ans?.sinks) provFailed = ans instanceof Error ? ans.message : 'the inspector gave no answer';
+  else {
+    app.S.provSinks = ans.sinks;
+    for (const [id, v] of Object.entries(ans.results || {})) app.S.prov.set(Number(id), v);
+  }
+  app.buildSession(s);
   if (bad) notes.push(`${bad} unreadable stored line(s) were skipped.`);
+  if (provFailed) notes.push(`Provenance was not checked: ${provFailed}. Build the inspector (cargo build) or name it with --inspector.`);
+  else notes.push('provenance (on tool calls) names the untrusted content (web pages, MCP results, other agents\' messages) that a call\'s URLs, domains, paths or long tokens also appear in, word for word, in what its model had when it asked for it: evidence of copying, not of cause. Matches also found in trusted content (your prompt, the system prompt, other tool results) list it under also_in.');
   if (sid !== sessionId && app.rootThread(sessionId) === sid && sessionId !== sid) notes.push(`${sessionId} is a subagent thread of this session; the whole session is exported.`);
 
   const evs = s.cevents;
@@ -213,8 +293,10 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
   // Tool calls, by the model call that asked for them.
   // Those whose call is not in the capture stay items of their own.
   const toolsByRequest = new Map(), toolRows = new Map(), placed = new Set();
+  const notChecked = provFailed ? { status: 'not_checked', reason: 'no_inspector', reason_text: provFailed } : null;
   for (const r of s.rows.filter(r => r.type === 'tool')) {
     const t = toolCall(r, isCodex);
+    t.provenance = provenanceOut(notChecked ?? r.prov, app);
     toolRows.set(t, r);
     const rq = r.events.map(e => e.attrs.request_id).find(Boolean);
     if (rq) { if (!toolsByRequest.has(rq)) toolsByRequest.set(rq, []); toolsByRequest.get(rq).push(t); }
@@ -496,6 +578,7 @@ export function parseArgs(argv) {
     else if (a === '--full-messages') o.fullMessages = true;
     else if (a === '--tool-names-only') o.toolNamesOnly = true;
     else if (a === '--compact') o.compact = true;
+    else if (a === '--inspector') o.inspector = val();
     else if (a === '--max-chars') { o.maxChars = Number(val()); if (!(o.maxChars > 0)) throw new Error('--max-chars needs a positive number'); }
     else if (a === '-h' || a === '--help') o.help = true;
     else if (a.startsWith('-')) throw new Error(`unknown option ${a}`);
@@ -504,7 +587,7 @@ export function parseArgs(argv) {
   }
   return o;
 }
-const USAGE = 'usage: node scripts/export-session.mjs <session id> [--data-dir data] [--raw-bodies-dir dir] [--out file] [--full-messages] [--tool-names-only] [--max-chars n] [--compact]';
+const USAGE = 'usage: node scripts/export-session.mjs <session id> [--data-dir data] [--raw-bodies-dir dir] [--out file] [--full-messages] [--tool-names-only] [--max-chars n] [--compact] [--inspector path]';
 
 export function main(argv, { stdout = process.stdout, stderr = process.stderr } = {}) {
   let o;
