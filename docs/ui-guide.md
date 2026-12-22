@@ -128,6 +128,10 @@ The server works it out when the page asks for a session it shows (`/api/provena
 
 Codex sessions are shown the same way as Claude Code's: the same rows, details and diagrams, with Codex's `>_` mark in the list and on its icons, its icon in the diagram in Codex's colour rather than Claude Code's orange, and **gpt** on the icons of GPT models. Codex logs less, so a few parts differ; see [Limitations](limitations.md#codex). Codex's own start-up and connection events, and events that belong to no conversation, are minor events, hidden until you tick **minor events**.
 
+## Compare sessions
+
+`session-compare` is a program of its own that shows two to four captured sessions side by side, a row per model request. See [Compare sessions](compare.md).
+
 ## Export a session
 
 `scripts/export-session.mjs` writes one captured session as a JSON timeline of its model calls, for example to have another model review how the agent behaved. Each call lists its request, then its responses or why it has none, with the tool calls it asked for. It reads `data/` directly, so the inspector need not run, and judges calls with the page's own code in `assets/`. It therefore runs from a source checkout ([Build from source](install.md#build-from-source)) with Node 22 or later, and is not included in the release archives.

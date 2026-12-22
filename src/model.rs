@@ -777,7 +777,7 @@ pub(crate) fn reconstruct_sse(s: &str) -> Option<Value> {
 /// A response rebuilt from its event stream: the message, as the provider sent it, and what the
 /// inspector found of the stream's integrity (`stream_integrity`), kept apart so that nothing it
 /// says reads as if the API or Claude Code had logged it.
-pub(crate) struct Rebuilt {
+pub struct Rebuilt {
     pub msg: Value,
     pub integrity: Option<Value>,
 }
@@ -847,7 +847,7 @@ fn stream_integrity(indices: impl Iterator<Item = u64>) -> Option<Value> {
 /// an index past the next one leaves no empty blocks for the gap, so what is kept grows with the
 /// stream's own lines, never with the number an index names.
 /// No block the stream sent is lost to a gap, but the gap itself is said (`stream_integrity`).
-pub(crate) fn rebuild_sse(s: &str) -> Option<Rebuilt> {
+pub fn rebuild_sse(s: &str) -> Option<Rebuilt> {
     /// A block, its input's JSON as it arrived, and whether the stream ended it: a call's input
     /// is whole only once its block ended.
     struct Block {

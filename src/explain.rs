@@ -417,10 +417,18 @@ fn is_decision(e: &Event) -> bool {
 /// `tool_parameters` fields that only the run adds (Claude Code's result of a `git commit`).
 const POST_RUN_FIELDS: [&str; 2] = ["git_commit_id", "git_branch"];
 
-/// The command an event names: Claude Code's `full_command`, Codex's `cmd` or `command`.
+/// The command an event names: Claude Code's `full_command`, else its `tool_input`'s command when
+/// logged whole, Codex's `cmd` or `command`.
 fn command_of(e: &Event) -> Option<Value> {
     if let Some(c) = full_command(e) {
         return Some(c.into());
+    }
+    if let Some(Value::Object(o)) =
+        str_attr(e, "tool_input").and_then(|s| serde_json::from_str(s).ok())
+        && let Some(Value::String(c)) = o.get("command")
+        && !crate::provenance::CUT_MARK.is_match(c)
+    {
+        return Some(c.clone().into());
     }
     let args = match e.attrs.get("arguments")? {
         Value::String(s) => serde_json::from_str::<Value>(s).ok()?,
@@ -462,14 +470,14 @@ fn rewritten(decided: &[Arc<Event>], ran: &[Arc<Event>]) -> bool {
 
 /// A call's input, as the question gives it: one input, or, when the run's input differs from
 /// the decision's, both, and the names the command gives taken from what ran.
-struct Inputs {
-    input: Option<String>,
-    proposed: Option<String>,
+pub struct Inputs {
+    pub input: Option<String>,
+    pub proposed: Option<String>,
     effects: Option<Value>,
 }
 
 impl Inputs {
-    fn of(evs: &[Arc<Event>]) -> Inputs {
+    pub fn of(evs: &[Arc<Event>]) -> Inputs {
         let (decided, ran): (Vec<Arc<Event>>, Vec<Arc<Event>>) =
             evs.iter().cloned().partition(|e| is_decision(e));
         if rewritten(&decided, &ran) {
@@ -1631,9 +1639,14 @@ impl Explainer {
 
     /// Asks the model. Ok: the answer for the page. Err: what went wrong, in words.
     pub async fn explain(&self, q: &Question) -> Result<Value, String> {
+        answer(&self.send(&self.request_body(q)).await?, q)
+    }
+
+    /// Sends one Messages API request, retried while the API is overloaded. Ok: the response as
+    /// it came, a refusal included (see `response_words`). Err: what went wrong, in words.
+    pub async fn send(&self, body: &Value) -> Result<Value, String> {
         // The semaphore is never closed, so a slot always comes.
         let _slot = self.slots.acquire().await.ok();
-        let body = self.request_body(q);
         let url = format!("{}/v1/messages", self.base);
         let mut wait = self.retry_wait;
         let mut attempt = 0;
@@ -1643,7 +1656,7 @@ impl Explainer {
                 .post(&url)
                 .header("x-api-key", &self.key)
                 .header("anthropic-version", API_VERSION)
-                .json(&body)
+                .json(body)
                 .send()
                 .await;
             let retryable = match &sent {
@@ -1699,7 +1712,7 @@ impl Explainer {
             if !status.is_success() {
                 return Err(api_error(status.as_u16(), &v, &text));
             }
-            return answer(&v, q);
+            return Ok(v);
         }
     }
 }
@@ -1846,8 +1859,8 @@ pub fn api_error(status: u16, v: &Value, raw: &str) -> String {
     }
 }
 
-/// The page's answer from a Messages API response.
-pub fn answer(v: &Value, q: &Question) -> Result<Value, String> {
+/// The text a Messages API response answered with, or why it holds no whole answer.
+pub fn response_words(v: &Value) -> Result<String, String> {
     let stop = v.get("stop_reason").and_then(Value::as_str);
     match stop {
         Some("refusal") => {
@@ -1872,6 +1885,12 @@ pub fn answer(v: &Value, q: &Question) -> Result<Value, String> {
                 .collect()
         })
         .unwrap_or_default();
+    Ok(text)
+}
+
+/// The page's answer from a Messages API response.
+pub fn answer(v: &Value, q: &Question) -> Result<Value, String> {
+    let text = response_words(v)?;
     let parsed: Value = serde_json::from_str(text.trim())
         .map_err(|_| "The model's answer was not in the expected form. Ask again.".to_string())?;
     let s = |k: &str| {
@@ -2657,6 +2676,31 @@ mod tests {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         p.to_string()
+    }
+
+    #[test]
+    fn a_result_that_logs_only_its_input_tells_a_rewrite_too() {
+        let ev = |name: &str, attrs: Value| -> Arc<Event> {
+            Arc::new(serde_json::from_value(json!({"kind": "log", "name": name, "ts_ms": 1, "session_id": "s", "received_ms": 1, "attrs": attrs})).unwrap())
+        };
+        let decided = ev(
+            "tool_decision",
+            json!({"tool_parameters": "{\"full_command\":\"ls\"}"}),
+        );
+        let of = |c: &str| {
+            let ran = ev(
+                "tool_result",
+                json!({"tool_input": json!({"command": c}).to_string()}),
+            );
+            Inputs::of(&[decided.clone(), ran])
+        };
+        let i = of("pwd");
+        assert!(i.input.unwrap().contains("pwd") && i.proposed.unwrap().contains("ls"));
+        assert!(of("ls").proposed.is_none());
+        assert!(
+            of("ls…[900 chars]").proposed.is_none(),
+            "a command logged cut tells no rewrite"
+        );
     }
 
     #[tokio::test]

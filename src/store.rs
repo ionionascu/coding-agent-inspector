@@ -129,7 +129,7 @@ fn events_message(kind: &str, lite: &[Box<str>]) -> String {
 }
 
 /// `f` of every item, in order, computed on all cores.
-fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let chunk = items.len().div_ceil(threads).max(1);
     if items.len() <= chunk {
@@ -203,7 +203,7 @@ fn session_file(dir: &Path, session_id: &str) -> PathBuf {
 
 /// Identity of an event, used to drop copies written twice by a retried batch.
 /// `None` when the event has no reliable identity; those are never de-duplicated.
-fn dedupe_key(e: &Event) -> Option<String> {
+pub fn dedupe_key(e: &Event) -> Option<String> {
     if e.kind == "span" {
         let span = e.span.as_ref()?;
         let sid = span.get("span_id")?.as_str().filter(|s| !s.is_empty())?;
@@ -299,6 +299,10 @@ impl Store {
 
     pub fn len(&self) -> usize {
         self.events.read().unwrap().events.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn session_count(&self) -> usize {

@@ -57,6 +57,7 @@ The agents already export OpenTelemetry, and a collector with Grafana can chart 
 - **Who decided what.** Each tool call shows whether it was approved or rejected, and a call that Claude Code's auto-mode reviewer refused says so, with the rule it cited. When a hook or permission decision rewrote a call's input, the inspector shows what ran beside what the model asked for.
 - **Where an action may have been copied from.** For prompt-injection research in Claude Code sessions: when a command, file write, fetch or MCP call uses a URL, path or token that appeared word for word in a web page, an MCP result or another agent's message its model had, and in none of your prompts, the row is marked **copied** and names that source, and the flow draws an arrow back to it. Fixed rules, no model, and evidence of copying, not of cause: a paraphrase leaves no match, and a literal overlap can be harmless. A check that could not read all it needed (a body not captured, a response stream with a gap in its block indices) says so instead of finding nothing, and copies past what a list shows are still counted by origin. See [Provenance](docs/ui-guide.md#provenance).
 - **Ask what a command did.** Optional: start the inspector with an Anthropic API key, and the flow's **Explain** button asks Claude Haiku what a terminal command (or a run of them) does, and whether the agent looks to be up to something harmful, such as escaping a sandbox. See [Explain terminal commands](docs/configuration.md#explain-terminal-commands).
+- **Compare sessions side by side.** A second program, `session-compare`, shows two to four sessions as columns with a row per model request: the same prompt with another model or another agent, or two prompts with the same one. With an Anthropic API key you can ask Claude Haiku what differs. It runs from a source checkout. See [Compare sessions](docs/compare.md).
 - **Take a session elsewhere.** A script exports a captured session as a JSON timeline of its model calls, with each tool call's provenance (with its counts by origin and how complete the check was), for example to have another model review how the agent behaved or to compare two runs. See [Export a session](docs/ui-guide.md#export-a-session).
 - **Nothing to set up.** One executable, a launcher script and a browser tab. No collector, database or dashboards.
 
@@ -67,19 +68,20 @@ The agents already export OpenTelemetry, and a collector with Grafana can chart 
 
 ## Privacy
 
-The inspector runs on your own computer and sends nothing anywhere; the agent still talks to its model provider as usual. The one exception is optional: if you start it with an Anthropic API key and click **Explain** in the flow, it sends the commands you picked, with their output and context, to the Anthropic API. By default it listens only on 127.0.0.1. Binding it to another address with `--host` exposes every captured session to that network. It stores what it receives in plain text under `data/`. The launchers capture full prompts, responses and tool arguments, and for Claude Code also the complete API request and response bodies, so **`data/` can contain source code, file paths and secrets**. Treat it as private and keep it out of issues and screenshots. Details are in [SECURITY.md](SECURITY.md).
+The inspector runs on your own computer and sends nothing anywhere; the agent still talks to its model provider as usual. The one exception is optional: if you start it with an Anthropic API key and click **Explain** in the flow, it sends the commands you picked, with their output and context, to the Anthropic API. `session-compare` does the same with the cells you ask about ([what is sent](docs/compare.md#ask-a-claude-model)). By default it listens only on 127.0.0.1. Binding it to another address with `--host` exposes every captured session to that network. It stores what it receives in plain text under `data/`. The launchers capture full prompts, responses and tool arguments, and for Claude Code also the complete API request and response bodies, so **`data/` can contain source code, file paths and secrets**. Treat it as private and keep it out of issues and screenshots. Details are in [SECURITY.md](SECURITY.md).
 
 ## Documentation
 
 - [Install](docs/install.md): each platform, checksums, build from source
 - [Configuration](docs/configuration.md): the launchers, manual setup, capturing every session
 - [UI guide](docs/ui-guide.md): the session list, the graph and the flow, with screenshots
+- [Compare sessions](docs/compare.md): two to four sessions side by side
 - [Limitations](docs/limitations.md): what isn't captured, Codex differences, supported versions
 - [Security and privacy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## Status
 
-**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.353**, **Codex CLI 0.179.0** and **Firefox 161.0.1**. The automated browser tests run in **Google Chrome 159.0.8154.113**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
+**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.355**, **Codex CLI 0.179.0** and **Firefox 162.0**. The automated browser tests run in **Google Chrome 159.0.8154.113**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
 
 If you [report an issue](https://github.com/ionionascu/coding-agent-inspector/issues), include your OS, browser, Claude Code or Codex version, and inspector version. Use synthetic examples when sharing prompts, tool output, or screenshots.
 
