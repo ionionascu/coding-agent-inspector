@@ -936,7 +936,8 @@ function linkRows(s) {
     if (again) r.link.again = again.link.tag;
   }
   for (const r of apis) if (r.who && r.link.tag) r.link.sub = true;
-  s.tagKeys = tagKeys; s.rowIndex = byKey; s.linked = true;
+  // turnOf: row -> the prompt row that heads its turn (session-compare reads it too).
+  s.tagKeys = tagKeys; s.rowIndex = byKey; s.turnOf = turnOf; s.linked = true;
 }
 
 const truthy = v => v === true || String(v) === 'true';

@@ -1914,7 +1914,8 @@ pub fn tells_run(e: &Event) -> bool {
 /// How Claude Code ends a value it cut in a logged `tool_input`: its start, then "…[N chars]", N
 /// its whole length in UTF-16 units (seen on every long string value, such as Bash's `command`,
 /// Write's `content` and Edit's `new_string`, in Claude Code 2.1.335 to 2.1.353).
-static CUT_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"…\[(\d+) chars\]$").unwrap());
+pub(crate) static CUT_MARK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"…\[(\d+) chars\]$").unwrap());
 
 /// An attribute that holds JSON, as JSON: an object, or text that is one.
 fn json_attr(e: &Event, k: &str) -> Option<Value> {
@@ -2199,6 +2200,32 @@ fn ran_input(
     Some((Value::Object(out), cut))
 }
 
+/// What `ran_input` tells of one tool call, for session-compare: the input it ran with when that
+/// differs from `proposed`, and the keys of its values that were not logged whole. `events` are the
+/// call's, in the order stored; those that tell no run are passed by. Not for a rejected call.
+pub fn executed_input(
+    tool: &str,
+    proposed: &Map<String, Value>,
+    events: &[Arc<Event>],
+) -> Option<(Value, Vec<String>)> {
+    let (logs, spans) = events
+        .iter()
+        .filter(|e| run_call(e).is_some())
+        .cloned()
+        .partition(|e| e.kind == "log");
+    let reads = match RULES.sink(tool) {
+        Some(rule) => RULES.sink_reads(rule, tool),
+        None => Reads {
+            not_recorded: RULES.not_recorded(tool),
+            ..Reads::default()
+        },
+    };
+    let (ran, cut) = ran_input(proposed, &reads, &Runs { logs, spans })?;
+    let mut cut: Vec<String> = cut.into_iter().collect();
+    cut.sort();
+    Some((ran, cut))
+}
+
 /// What of a value logged under the key `k` is known, and whether all of it is: its keys,
 /// and its text logged whole; a cut value by its start (`start`), a placeholder ("<nested>", or
 /// text not recorded) as `null`. Its work grows with the value's size, and its depth is the
@@ -2422,8 +2449,8 @@ impl Bodies {
         b
     }
 
-    /// How many request bodies, response bodies and tool calls with run events it holds (tests).
-    #[cfg(test)]
+    /// How many request bodies, response bodies and tool calls with run events it holds. Not
+    /// `cfg(test)`: the inspector's own tests, a crate apart, read it.
     pub fn counts(&self) -> (usize, usize, usize) {
         (self.requests.len(), self.responses.len(), self.runs.len())
     }
@@ -11632,5 +11659,30 @@ mod tests {
         let ids = run_ids(&b, "t");
         assert_eq!(ids.len(), 200_001);
         assert_eq!((ids[0], ids[199_999], ids[200_000]), (1, 1, 2));
+    }
+
+    #[test]
+    fn a_call_is_told_as_it_ran_also_for_a_tool_without_a_rule() {
+        let ev = |kind: &str, name: &str, path: &str| -> Arc<Event> {
+            let input = json!({"file_path": path}).to_string();
+            let e = json!({"kind": kind, "name": name, "ts_ms": 1, "session_id": "s", "received_ms": 1,
+                "attrs": {"tool_use_id": "t", "tool_name": "Read", "tool_input": input}});
+            Arc::new(serde_json::from_value(e).unwrap())
+        };
+        let asked = json!({"file_path": "/a"});
+        let of = |evs: &[Arc<Event>]| executed_input("Read", asked.as_object().unwrap(), evs);
+        assert!(RULES.sink("Read").is_none(), "no rule names it");
+        let (span, log) = ("claude_code.tool", "tool_result");
+        assert_eq!(
+            of(&[ev("span", span, "/span"), ev("log", log, "/b")]),
+            Some((json!({"file_path": "/b"}), vec![])),
+            "the result comes before the span"
+        );
+        assert_eq!(of(&[ev("log", log, "/a")]), None, "it ran as asked for");
+        assert_eq!(
+            of(&[ev("log", "tool_decision", "/b")]),
+            None,
+            "a decision tells no run"
+        );
     }
 }

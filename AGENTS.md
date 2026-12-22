@@ -38,6 +38,23 @@ Prioritize the model, request data and prompt on requests, and content, tool cal
 - Draw an arrow back from a block of calls that provenance found copied from untrusted content to each block they copied from: the source call's block, or the result block of the subagent whose message (or Agent call result) it was. None to a source in the copying block itself, merged with it.
 - Never scroll the flow by itself: keep the scroll position across live updates, and open a session at the top, also when coming back to it from the list or the graph. Keep a block's id while its steps go on, also a Codex call's from its request to its end, so an open block stays open.
 
+## Session compare
+
+- `session-compare` (`src/compare/`, page in `assets/compare/`, [docs/compare.md](docs/compare.md)) shows 2 to 4 stored sessions as columns, a row per model request. It is a server of its own: it only reads the data folder, and makes no page per comparison. The page fetches the sessions as JSON and draws them, from ES modules without a build step.
+- Judge calls with the inspector's own page logic (`/logic.js`), never with rules written again. The server only adds what cells need of the raw bodies (`cell`) and where an event is stored (`at`).
+- All cells of a row are equally high and cut nothing they show half off, on any screen: `plan` in `sizes.js` gives out a cell's lines, notes and counts included, and `sizes.js` counts what surrounds a cell's texts in `style.css`, so change the two together.
+- A session file can hold several sessions, since the store writes an id's odd characters as `_`: list each, and never let one's events reach another's column, details or question.
+- Key a cell by an id its agent logged, or by where its event is stored, never by an event's number: a reload renumbers events, and a question must go out with the request you selected.
+- A prompt goes with the first request of its turn, as `linkRows` links them (`turnOf`). Hide as side calls only what a known agent (Claude Code, Codex) or Claude Code's own names mark as such: show every other request.
+- Tell a tool call's input as the inspector does (`executed_input` in `src/provenance.rs`, `Inputs` in `src/explain.rs`): when it was rewritten before it ran, both what was asked for and what ran. Read a Codex call's subagent, duration and cost as `assets/codex.js` does (`src/codex.rs`).
+- Read a prompt under either name (`prompt`, `prompt_text`). One logged hidden, or not at all, is what its request adds: without a prompt event, only for a main-agent request that adds text and no tool result, before any prompt was logged.
+- When a tool call's end was not logged, the result a later request gave the model says how it ended. An output only its span or event holds makes it *returned*, never a call without a result.
+- Closing the panel keeps the selection, with a bar to open it again. Where the panel covers the grid, selecting doesn't open it. Forget what is selected or open in a session no longer shown, also after Back.
+- Mark two prompts as the same only by the hash of their whole texts, spacing included (but for blank ends, line-end style and reminders). A question about a whole session has all its requests, whatever the grid hides.
+- Only a model request, and the session's end, takes a row. A tool call whose own request was not captured goes with the next captured request of its agent, else the session's end, as a `stray`: apart from the tools that request asked for, in the cell, the details and a question's evidence. It counts in the totals.
+- Mark each request of a subagent as its own. A session's end, and what an agent of your own logged there, has a cell too.
+- Questions go to the Anthropic API only when you ask, from the page itself (`Origin`), with evidence the server reads from the capture. The page sends only where events are stored, outcomes as fixed words and what you typed. Leave out account attributes.
+
 ## Call correlation
 
 - **Model retries.** Compare the full request `fingerprint` (model, system prompt, tools and all messages). Parallel requests sharing only their last user message stay in flight independently. Claude Code logs nothing for an attempt whose stream failed before anything usable arrived, then sends the identical request again (seen in Claude Code 2.1.340). Show an earlier attempt with no end as sent again, before the cancelled and superseded rules, in the list, graph and flow, unless a prompt of yours was logged between two main-session requests: you then cancelled the first and sent the same prompt again.
@@ -72,7 +89,7 @@ Prioritize the model, request data and prompt on requests, and content, tool cal
 
 ## Development and tests
 
-Rebuild after editing the embedded UI in `assets/index.html`, `assets/graph.js` (graph route `#/graph/<session id>`) or `assets/flow.js` (flow route `#/flow/<session id>`), or the rules in `rules/*.toml`. For manual checks, run a separate instance on unused ports with a scratch directory, e.g. `--ui-port 17171 --otlp-port 14419 --data-dir <tmp>`. Leave existing instances and captures alone.
+Rebuild after editing the embedded UI in `assets/compare/` (or serve it with `--web-dir`), `assets/index.html`, `assets/graph.js` (graph route `#/graph/<session id>`) or `assets/flow.js` (flow route `#/flow/<session id>`), or the rules in `rules/*.toml`. For manual checks, run a separate instance on unused ports with a scratch directory, e.g. `--ui-port 17171 --otlp-port 14419 --data-dir <tmp>`. Leave existing instances and captures alone.
 
 Every change ships with tests. Cover each product requirement and invariant, including normal, edge and error paths for new behavior. Start bug fixes with a failing regression test. Verify each new test detects its intended breakage by reverting the fix or disabling the relevant check once. Preserve existing assertions unless the requirement changes.
 
@@ -81,8 +98,9 @@ Every change ships with tests. Cover each product requirement and invariant, inc
 | End of each `src/*.rs` in `#[cfg(test)] mod tests` | Decoding, summaries, storage, paths and header checks, and shell syntax. Use `src/test_util.rs` for scratch folders. |
 | `examples` in `rules/*.toml` | What a command names, per program, cmdlet or language: one example at least for each entry, checked by `cargo test`. |
 | `tests/server.rs` | Reproduce reported backend scenarios with real OTLP POSTs. Use the binary and real WebSockets for HTTP, disk and process behavior, including retries, restarts and shutdown. |
+| `tests/compare.rs` | The `session-compare` binary over HTTP, with a stand-in for the Messages API. |
 | `tests/js/*.test.mjs` | Cover new page logic with Node’s built-in runner and `tests/js/harness.mjs`. Keep row builders and graph functions callable from the harness and export needed functions from `Graph`. |
-| `tests/e2e/browser.test.mjs` | Verify UI changes in headless Chrome through the DevTools protocol. Automate checks for live updates, row order and toggles, routes, SVG rendering and DOM handlers. |
+| `tests/e2e/browser.test.mjs`, `tests/e2e/compare.test.mjs` | Verify UI changes in headless Chrome through the DevTools protocol. Automate checks for live updates, row order and toggles, routes, SVG rendering and DOM handlers. |
 
 Use synthetic data only, free ports and scratch directories. Clean up after tests. Poll for expected state with a deadline. Use a fixed clock in JS tests (`load({ now })`).
 

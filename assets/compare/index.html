@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Session Compare</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header id="bar">
+  <h1>Session Compare</h1>
+  <form id="add">
+    <input id="addId" type="search" autocomplete="off" spellcheck="false" placeholder="Add a session: id, or search" aria-label="Add a session by id, or search" role="combobox" aria-expanded="false" aria-controls="found">
+    <div id="found" role="listbox" hidden></div>
+  </form>
+  <span class="group" role="group" aria-label="Line up rows by">
+    <button data-by="request" title="Row n holds the nth request of each session">By request</button><button data-by="prompt" title="Each of your prompts starts on the same row in every session">By prompt</button>
+  </span>
+  <span class="group" role="group" aria-label="Row height">
+    <button data-density="compact" title="Lower rows">S</button><button data-density="normal" title="Medium rows">M</button><button data-density="roomy" title="Higher rows">L</button>
+  </span>
+  <label title="Show the requests of subagents, in time order among those of the main agent"><input type="checkbox" id="subagents"> Subagents</label>
+  <label title="Also show the requests an agent makes on its own: session titles, prompt suggestions, web page summaries"><input type="checkbox" id="side"> Side calls</label>
+  <button id="reload" title="Read the sessions again, with what was captured since">Reload</button>
+</header>
+<div id="work">
+  <main id="grid" tabindex="-1"></main>
+  <aside id="panel" hidden aria-label="Details and questions">
+    <div class="p-head"><h2 id="pTitle"></h2><button id="pClose" aria-label="Close details">✕</button></div>
+    <section id="askBox">
+      <div id="scope"></div>
+      <form id="askForm">
+        <textarea id="question" rows="2" aria-label="Your question"></textarea>
+        <button id="askBtn"></button>
+      </form>
+      <p id="askOff" class="dim" hidden></p>
+      <div id="answers" aria-live="polite"></div>
+    </section>
+    <div id="details"></div>
+  </aside>
+  <div id="picks" role="region" aria-label="Selected cells" hidden>
+    <span id="picksText" aria-live="polite"></span><button id="picksOpen"></button><button id="picksClear">Clear</button>
+  </div>
+</div>
+</body>
+</html>

@@ -79,6 +79,72 @@ fn patch_files(patch: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The thread an event belongs to, as `threadOf` in assets/codex.js reads it.
+fn thread_of(e: &Event) -> &str {
+    e.attrs
+        .get("conversation.id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&e.session_id)
+}
+
+/// The subagent whose thread an event of the session `root` belongs to; none for the main agent's
+/// or another agent's event.
+pub fn subagent_thread<'a>(e: &'a Event, root: &str) -> Option<&'a str> {
+    let t = thread_of(e);
+    (e.name.starts_with("codex.") && t != root).then_some(t)
+}
+
+/// The name of each thread's agent: the last part of its path (`/root/<name>`), from the first
+/// event that tells it.
+pub fn agent_names<'a>(events: impl IntoIterator<Item = &'a Event>) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for e in events {
+        let path = e.attrs.get("agent_name").and_then(Value::as_str);
+        if e.name.starts_with("codex.")
+            && let Some(p) = path.filter(|p| !p.is_empty())
+        {
+            let last = p.split('/').rfind(|s| !s.is_empty()).unwrap_or(p);
+            names
+                .entry(thread_of(e).to_string())
+                .or_insert_with(|| last.to_string());
+        }
+    }
+    names
+}
+
+/// How long a model call took, from its events in order, as assets/codex.js tells it: from its
+/// request to its end. The `duration_ms` Codex logs with a request is only how long sending it
+/// took, so it counts for a request that failed, which is its own end, and never for one that waits.
+pub fn call_duration<'a>(events: impl IntoIterator<Item = &'a Event>) -> Option<i64> {
+    let calls: Vec<&Event> = events
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e.name.as_str(),
+                "codex.websocket_request"
+                    | "codex.api_request"
+                    | "codex.sse_event"
+                    | "codex.websocket_event"
+            )
+        })
+        .collect();
+    let failed = |e: &Event| {
+        let ok = e.attrs.get("success");
+        ok.is_some_and(|v| v != &json!(true) && v != "true")
+            || e.attrs.get("error.message").is_some_and(|v| v != "")
+    };
+    match calls[..] {
+        [] => None,
+        [e] if e.name.ends_with("_request") && !failed(e) => None,
+        [e] => match e.attrs.get("duration_ms")? {
+            Value::String(s) => s.parse().ok(),
+            v => v.as_i64(),
+        },
+        [first, .., last] => Some(last.ts_ms - first.ts_ms),
+    }
+}
+
 #[derive(Default)]
 pub struct Messages {
     session_of: Mutex<HashMap<String, String>>,
@@ -326,5 +392,66 @@ mod tests {
         let mut r = receive("new");
         m.resolve(&mut r);
         assert_eq!(r.session_id, "t2");
+    }
+
+    fn call(name: &str, ts_ms: i64, attrs: Value) -> Event {
+        serde_json::from_value(json!({"kind": "log", "name": name, "ts_ms": ts_ms, "session_id": "root", "received_ms": 1, "attrs": attrs}))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_call_lasts_from_its_request_to_its_end() {
+        let sent = |a| call("codex.websocket_request", 1_000, a);
+        let done = call(
+            "codex.sse_event",
+            3_000,
+            json!({"event.kind": "response.completed"}),
+        );
+        let ok = json!({"success": "true", "duration_ms": "0"});
+        let prompt = call("codex.user_prompt", 1, json!({"duration_ms": 9}));
+        assert_eq!(
+            call_duration([&prompt, &sent(ok.clone()), &done]),
+            Some(2_000)
+        );
+        assert_eq!(call_duration([&sent(ok)]), None, "it still waits");
+        assert_eq!(call_duration([&prompt]), None, "no call");
+        // A request that failed is its own end.
+        for failed in [
+            json!({"success": "false", "duration_ms": "40"}),
+            json!({"success": false, "duration_ms": 40}),
+            json!({"error.message": "no route", "duration_ms": 40}),
+        ] {
+            assert_eq!(call_duration([&sent(failed)]), Some(40));
+        }
+        assert_eq!(call_duration([&done]), None, "its request was not captured");
+    }
+
+    #[test]
+    fn a_subagent_is_a_thread_apart_named_by_its_path() {
+        let on = |thread: &str, a: Value| {
+            let mut e = call("codex.tool_result", 1, a);
+            e.attrs.insert("conversation.id".into(), thread.into());
+            e
+        };
+        let own = call("codex.tool_result", 1, json!({}));
+        let other = call("api_request", 1, json!({"conversation.id": "kid"}));
+        assert_eq!(subagent_thread(&on("kid", json!({})), "root"), Some("kid"));
+        assert_eq!(subagent_thread(&on("root", json!({})), "root"), None);
+        assert_eq!(subagent_thread(&own, "root"), None);
+        assert_eq!(subagent_thread(&other, "root"), None, "not Codex's");
+        let names = agent_names(&[
+            on("kid", json!({"agent_name": ""})),
+            on("kid", json!({"agent_name": "/root/helper"})),
+            on("kid", json!({"agent_name": "/root/late"})),
+            on("odd", json!({"agent_name": "/"})),
+            other,
+        ]);
+        assert_eq!(
+            names,
+            HashMap::from([
+                ("kid".to_string(), "helper".to_string()),
+                ("odd".to_string(), "/".to_string())
+            ])
+        );
     }
 }

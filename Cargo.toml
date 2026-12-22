@@ -6,7 +6,18 @@ authors = ["Ion Ionascu"]
 description = "An open-source observability and security research tool for coding agents: reconstructs Claude Code and Codex sessions from their OpenTelemetry, live and locally. Alpha preview."
 repository = "https://github.com/ionionascu/coding-agent-inspector"
 license = "MIT"
-include = ["src/*.rs", "rules/*.toml", "assets/index.html", "assets/graph.js", "assets/flow.js", "assets/codex.js", "claude-with-inspector.sh", "claude-with-inspector.cmd", "codex-with-inspector.sh", "codex-with-inspector.cmd", "Cargo.lock", "README.md", "LICENSE"]
+default-run = "coding-agent-inspector"
+include = ["src/*.rs", "src/compare/*.rs", "rules/*.toml", "assets/compare/*", "assets/index.html", "assets/graph.js", "assets/flow.js", "assets/codex.js", "claude-with-inspector.sh", "claude-with-inspector.cmd", "codex-with-inspector.sh", "codex-with-inspector.cmd", "Cargo.lock", "README.md", "LICENSE"]
+
+[[bin]]
+name = "coding-agent-inspector"
+path = "src/main.rs"
+
+# Two to four stored sessions side by side (docs/compare.md). A server of its own, which only reads
+# the inspector's data folder.
+[[bin]]
+name = "session-compare"
+path = "src/compare/main.rs"
 
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"] }

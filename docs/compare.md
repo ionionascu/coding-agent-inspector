@@ -1,0 +1,60 @@
+# Compare sessions
+
+`session-compare` shows two to four captured sessions side by side: a column per session, a row per model request. Use it to see how the same prompt went with another model or another agent, how two prompts went with the same one, or how agents of your own differ.
+
+It is a program apart from the inspector. It reads the inspector's `data/` folder, never writes to it, and works whether or not the inspector is running. It runs from a source checkout ([Build from source](install.md#build-from-source)) and is not included in the release archives.
+
+## Start it
+
+```sh
+cargo build --release
+./target/release/session-compare <session id> <session id> [<session id> [<session id>]]
+```
+
+Open the link it prints. The start of an id is enough when no other session's id starts the same way. Without ids, the page opens empty: add sessions there by id, or by searching their first prompt, agent or model. The address names the sessions and the view, so a comparison can be bookmarked.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--data-dir` | `./data` | The inspector's data folder |
+| `--raw-bodies-dir` | `<data-dir>/raw-bodies` | Folder of the raw API bodies, if the inspector uses another one |
+| `--port`, `--host` | `7071`, `127.0.0.1` | Where the page is served |
+| `--allow-host` | | Another host name to accept |
+| `--explain-model` | `claude-haiku-5-5` | The Claude model that answers questions |
+| `--web-dir` | | Serve the page's files from this folder, see [Change the page](#change-the-page) |
+
+## Read the page
+
+- **The first cell** of a column describes the session: its id, title, first prompt, agent, models, requests, tool calls, tokens, cost, time, what went wrong, and its subagents. Sessions given the same first prompt are marked. The whole prompts are compared, from the log or else the request body, and spacing counts, since code indented otherwise is another program. When neither was captured, nothing is marked. A prompt that was logged hidden or not at all is read from the body of its request.
+- **Each next cell** is one model request, in time order: what it was given (your prompt, or a subagent's task), what the model answered, its tool calls with the start of each result, then when it was sent, how long it took, its tokens and its cost. Refused, failed, cut off, discarded and cancelled requests are marked, as are failed, rejected and blocked tool calls, by the same [rules](limitations.md) as in the inspector. When the end of a tool call was not logged, the result a later request gave the model tells how it ended. *Returned* means that its output was captured but not whether it succeeded.
+- **All cells of a row are equally high.** They show the start of long texts. Click a cell for everything captured of that request. A tool call that a hook or a permission decision rewrote shows both what ran and what the model asked for. **S**, **M** and **L** set how high rows may get.
+- **Subagents** have a colour and their name on each of their requests, which stand in time order among those of the main agent. Turn off **Subagents** to compare only the main agents.
+- **A tool call whose own request was not captured** (its log was lost, say) takes no row, so that the requests after it stay beside those of the other sessions. It shows as *request not captured* with the next request of the same agent, or in the column's last cell, which then opens too. It counts among the tool calls, and a question names it apart from what that request asked for.
+- **By request** puts the nth request of each session on row n. **By prompt** starts each of your prompts on the same row in every session, so that a longer turn in one doesn't shift the rest. A prompt you sent while the agent was still working shows with the turn it starts, as in the inspector. One that no request answered shows in the column's last cell.
+- **Side calls** are requests an agent makes on its own, such as session titles and prompt suggestions. They are hidden at first, but count in the totals. For an agent the inspector doesn't know, only titles and suggestions as Claude Code names them count as side calls: every other request shows.
+- An agent the inspector doesn't know can log events of its own. They show with the next request, and those after the last request in the column's last cell.
+
+Columns share the width of the window. When that leaves too little for each, they keep a readable width and the grid scrolls sideways. The page doesn't update by itself: **Reload** reads the sessions again.
+
+## Ask a Claude model
+
+With an Anthropic API key, you can ask Claude Haiku (or the model set with `--explain-model`) about what you see:
+
+```sh
+INSPECTOR_ANTHROPIC_API_KEY=... ./target/release/session-compare <session id> <session id>
+```
+
+Click a cell to have it explained. To compare, tick cells, or select a whole row with **⇄** beside its number. Tick a column's first cell to ask about the whole session: all its requests, also the side calls and subagents the grid hides. Closing the panel keeps what you selected: a bar at the bottom opens it again or clears the selection. On a small screen, where the panel covers the grid, ticking a cell shows only that bar. Type a question or leave it empty, and ask on below the answer.
+
+**What is sent.** Asking sends the captured content of the selected cells to the Anthropic API, billed to your key: prompts, answers, thinking, tool inputs and results, tokens and costs. That can include source code and secrets that the session saw. Account attributes such as your email are left out, unless a captured text contains them. Nothing is sent until you ask. The key stays in the server. When a selection is too long for one question, every text is shortened to the same length, and long sessions may keep only their first and last requests. The page says when that happened.
+
+An answer is a model's reading of the evidence and can be wrong. Sessions that differ in model, agent and prompt at once don't show which of these made the difference, and neither does a single run of each.
+
+## Change the page
+
+The page is plain HTML, CSS and JavaScript modules in [`assets/compare/`](../assets/compare), with no build step. The server never makes a page for a comparison: the browser fetches the sessions as JSON and draws them. To change the page without rebuilding, serve its files from the checkout and reload the browser:
+
+```sh
+cargo run --bin session-compare -- --web-dir assets/compare
+```
+
+`sizes.js` sets the sizes, `cells.js` turns a session into cells and lines columns up, `app.js` draws them. `logic.js` hands the page the inspector's own page logic, built into the binary: rebuild after changing that.

@@ -1,12 +1,3 @@
-mod codex;
-mod effects;
-mod explain;
-mod model;
-mod otlp;
-mod provenance;
-mod rules;
-mod shell;
-mod store;
 #[cfg(test)]
 mod test_util;
 
@@ -14,25 +5,30 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, Path as AxPath, Query, Request, State, WebSocketUpgrade, ws::Message,
+        DefaultBodyLimit, Path as AxPath, Query, State, WebSocketUpgrade, ws::Message,
         ws::WebSocket,
     },
     http::{HeaderMap, StatusCode, header},
-    middleware::{self, Next},
+    middleware,
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use clap::Parser;
+use coding_agent_inspector::bodies::{
+    BodyErr, confine, full_payload, incoming_candidate, load_body, read_body_file, stored_candidate,
+};
+use coding_agent_inspector::model::Event;
+use coding_agent_inspector::store::Store;
+use coding_agent_inspector::web::{self, check_host};
+use coding_agent_inspector::{codex, explain, model, otlp, provenance};
 use futures_util::{SinkExt, StreamExt};
-use model::Event;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use store::Store;
 use tokio::sync::broadcast::error::RecvError;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -264,56 +260,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     outcome
 }
 
-/// `host:port` values accepted in the Host header. Checking it defeats DNS rebinding, where a
-/// web page's own domain is pointed at 127.0.0.1 to read from local servers.
+/// The Host names each server accepts (see `web::allowed_hosts`).
 fn allowed_hosts(args: &Args, port: u16) -> HashSet<String> {
-    let mut names = vec![
-        "127.0.0.1".to_string(),
-        "localhost".to_string(),
-        "[::1]".to_string(),
-    ];
-    let bind = args.host.to_ascii_lowercase();
-    if bind != "0.0.0.0" && bind != "::" {
-        names.push(if bind.contains(':') && !bind.starts_with('[') {
-            format!("[{bind}]")
-        } else {
-            bind
-        });
-    }
-    let mut set: HashSet<String> = names.into_iter().map(|n| format!("{n}:{port}")).collect();
-    for extra in &args.allow_host {
-        let e = extra.to_ascii_lowercase();
-        let has_port = e.rsplit_once(':').is_some_and(|(h, p)| {
-            !h.is_empty()
-                && !p.is_empty()
-                && p.bytes().all(|b| b.is_ascii_digit())
-                && (!e.starts_with('[') || h.ends_with(']'))
-        });
-        set.insert(if has_port { e } else { format!("{e}:{port}") });
-    }
-    set
-}
-
-async fn check_host(
-    State(allowed): State<Arc<HashSet<String>>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_ascii_lowercase);
-    match host {
-        Some(h) if allowed.contains(&h) => next.run(req).await,
-        other => {
-            eprintln!(
-                "refused request with Host {:?} (use --allow-host to permit it)",
-                other.unwrap_or_default()
-            );
-            (StatusCode::FORBIDDEN, "host not allowed").into_response()
-        }
-    }
+    web::allowed_hosts(&args.host, &args.allow_host, port)
 }
 
 fn env_vars(endpoint: &str, raw_dir: &Path) -> Vec<(&'static str, String)> {
@@ -599,37 +548,6 @@ fn file_stamp(path: &Path) -> Option<[u64; 4]> {
     ])
 }
 
-/// A stored body event's body for provenance, when it is no larger than `max` bytes: inline, or
-/// read from its file inside the raw-bodies folder (symlinks resolved).
-fn load_body(e: &Event, raw_dir: &Path, max: u64) -> Result<Value, provenance::Reason> {
-    use provenance::Reason;
-    if let Some(b) = provenance::inline_body(e, max) {
-        return b;
-    }
-    let r = e.payload_ref.as_deref().ok_or(Reason::BodyMissing)?;
-    let candidate = stored_candidate(r, raw_dir).map_err(|_| Reason::BodyMissing)?;
-    let real = confine(raw_dir, &candidate).map_err(|_| Reason::BodyMissing)?;
-    // A file gone since it was found fails to be read just below.
-    let len = std::fs::metadata(&real).map_or(0, |m| m.len());
-    if len > max {
-        return Err(Reason::TooLarge);
-    }
-    let text = std::fs::read_to_string(&real).map_err(|_| Reason::BodyMissing)?;
-    Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
-}
-
-/// The raw API body of an event: inline, or read from its file in the raw-bodies folder.
-async fn full_payload(ev: Arc<Event>, raw_dir: PathBuf) -> Option<Value> {
-    if let Some(p) = &ev.payload {
-        return Some(p.clone());
-    }
-    let candidate = stored_candidate(ev.payload_ref.as_deref()?, &raw_dir).ok()?;
-    read_body_file(&candidate, &raw_dir, 1)
-        .await
-        .ok()
-        .map(|(_, v)| v)
-}
-
 /// Explains terminal commands of the flow view (see explain.rs). Each question spends the API
 /// key, so a browser request from another origin (which browsers always mark with Origin on a
 /// POST) is refused, as is one with no Origin at all. That keeps other web pages out, but it is
@@ -637,33 +555,8 @@ async fn full_payload(ev: Arc<Event>, raw_dir: PathBuf) -> Option<Value> {
 /// bounded instead: a question names stored events of one session, bound to their calls, and
 /// holds no text of the caller's (see `explain::questions`).
 async fn explain_handler(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
-    let origin_ok = headers
-        .get(header::ORIGIN)
-        .and_then(|o| o.to_str().ok())
-        .is_some_and(|o| st.ui_origins.contains(&o.to_ascii_lowercase()));
-    if !origin_ok {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "refused: not from the inspector's page"})),
-        )
-            .into_response();
-    }
-    let json_body = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|c| c.to_str().ok())
-        .is_some_and(|c| {
-            c.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("application/json")
-        });
-    if !json_body {
-        return (
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Json(json!({"error": "expected application/json"})),
-        )
-            .into_response();
+    if let Err(refused) = web::from_own_page(&headers, &st.ui_origins, "the inspector's page") {
+        return refused;
     }
     let Some(x) = st.explainer.clone() else {
         return (StatusCode::NOT_FOUND, Json(json!({"error": format!("explanations are off: start the inspector with {} set", explain::KEY_VAR)}))).into_response();
@@ -1001,123 +894,6 @@ async fn attach_payload(e: &mut Event, raw_dir: &Path) {
             eprintln!("warning: ignoring body_ref: {err}");
             e.summary = Some(json!({"unavailable": err}));
         }
-    }
-}
-
-enum BodyErr {
-    /// The file does not exist (yet); worth retrying.
-    NotYet(String),
-    /// Not allowed or not readable; never retried.
-    Refused(String),
-}
-
-impl BodyErr {
-    fn message(self) -> String {
-        match self {
-            BodyErr::NotYet(m) | BodyErr::Refused(m) => m,
-        }
-    }
-}
-
-fn only_normal_components(p: &Path) -> bool {
-    p.components().all(|c| matches!(c, Component::Normal(_)))
-}
-
-/// A `body_ref` from an incoming (untrusted) event: an absolute path, or a path relative to the
-/// raw-bodies folder that cannot climb out of it. `confine` still checks where it really leads.
-fn incoming_candidate(r: &str, raw_dir: &Path) -> Result<PathBuf, String> {
-    let r = r.strip_prefix("file://").unwrap_or(r);
-    let p = Path::new(r);
-    if p.is_absolute() {
-        Ok(p.to_path_buf())
-    } else if only_normal_components(p) {
-        Ok(raw_dir.join(p))
-    } else {
-        Err(format!("invalid body_ref {r:?}"))
-    }
-}
-
-/// A reference stored in our own event files. Relative ones are resolved in the raw-bodies
-/// folder. Absolute ones (written by older versions) keep only their file name, so they cannot
-/// point elsewhere and still resolve after the data folder is moved.
-fn stored_candidate(r: &str, raw_dir: &Path) -> Result<PathBuf, String> {
-    let p = Path::new(r);
-    if p.is_absolute() {
-        p.file_name()
-            .map(|n| raw_dir.join(n))
-            .ok_or_else(|| format!("invalid body reference {r:?}"))
-    } else if only_normal_components(p) {
-        Ok(raw_dir.join(p))
-    } else {
-        Err(format!("invalid body reference {r:?}"))
-    }
-}
-
-/// Returns the real path of `candidate` if it is a `.json` file inside `raw_dir` (which must be
-/// canonical). Symlinks and `..` are resolved before the check, so neither can escape the folder.
-fn confine(raw_dir: &Path, candidate: &Path) -> Result<PathBuf, BodyErr> {
-    if candidate.extension().and_then(|e| e.to_str()) != Some("json") {
-        return Err(BodyErr::Refused(format!(
-            "not a .json file: {}",
-            candidate.display()
-        )));
-    }
-    let outside = || {
-        BodyErr::Refused(format!(
-            "outside the raw-bodies folder {}: {}",
-            raw_dir.display(),
-            candidate.display()
-        ))
-    };
-    match candidate.canonicalize() {
-        Ok(real) if real.starts_with(raw_dir) && real.is_file() => Ok(real),
-        Ok(_) => Err(outside()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Not written yet. If its folder already lies outside raw_dir, refuse right away.
-            match candidate.parent().map(Path::canonicalize) {
-                Some(Ok(parent)) if !parent.starts_with(raw_dir) => Err(outside()),
-                _ => Err(BodyErr::NotYet(format!(
-                    "{}: not found",
-                    candidate.display()
-                ))),
-            }
-        }
-        Err(e) => Err(BodyErr::Refused(format!("{}: {e}", candidate.display()))),
-    }
-}
-
-/// Read a raw API body file, confined to `raw_dir`. Returns its real path and content.
-async fn read_body_file(
-    candidate: &Path,
-    raw_dir: &Path,
-    attempts: u32,
-) -> Result<(PathBuf, Value), BodyErr> {
-    let mut last_err = BodyErr::NotYet(format!("{}: not found", candidate.display()));
-    let mut last_text = None;
-    for i in 0..attempts.max(1) {
-        if i > 0 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let real = match confine(raw_dir, candidate) {
-            Ok(real) => real,
-            Err(BodyErr::Refused(m)) => return Err(BodyErr::Refused(m)),
-            Err(not_yet) => {
-                last_err = not_yet;
-                continue;
-            }
-        };
-        match tokio::fs::read_to_string(&real).await {
-            Ok(s) => match serde_json::from_str::<Value>(&s) {
-                Ok(v) => return Ok((real, v)),
-                // Possibly still being written, or not JSON (e.g. a raw SSE stream).
-                Err(_) => last_text = Some((real, s)),
-            },
-            Err(err) => last_err = BodyErr::Refused(format!("{}: {err}", real.display())),
-        }
-    }
-    match last_text {
-        Some((real, s)) => Ok((real, Value::String(s))),
-        None => Err(last_err),
     }
 }
 
