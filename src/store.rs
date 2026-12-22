@@ -14,9 +14,14 @@
 //!   `dedupe_key`) are never skipped.
 //!   `open` also drops duplicates, for files written by older versions.
 //! - `shutdown` stops accepting batches, finishes every queued write and joins the writer thread.
+//!
+//! Speed: each event's light JSON for the browser (`Event::lite_json`, which reads terminal
+//! commands with the rules) is made once, when the event is loaded or added, and kept beside it
+//! in memory (never on disk, so a restart reads stored events with the current rules). A browser
+//! connecting then gets its snapshot by joining those strings. Loading reads the session files,
+//! and makes the light JSON, on all cores.
 
 use crate::model::{Event, fnv64, is_codex};
-use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -32,8 +37,140 @@ struct WriteJob {
     done: oneshot::Sender<Result<(), String>>,
 }
 
+/// The events shown, in order, each with its light JSON for the browser (same index), and where
+/// each session's events are, in order (`by_session`), so a question about a few sessions does
+/// not read every event.
+#[derive(Default)]
+struct Shown {
+    events: Vec<Arc<Event>>,
+    lite: Vec<Box<str>>,
+    by_session: HashMap<String, Vec<usize>>,
+}
+
+impl Shown {
+    fn new(events: Vec<Arc<Event>>, lite: Vec<Box<str>>) -> Shown {
+        let mut by_session: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, e) in events.iter().enumerate() {
+            by_session.entry(e.session_id.clone()).or_default().push(i);
+        }
+        Shown {
+            events,
+            lite,
+            by_session,
+        }
+    }
+    fn push(&mut self, e: Arc<Event>, lite: Box<str>) {
+        let at = self.events.len();
+        match self.by_session.get_mut(&e.session_id) {
+            Some(v) => v.push(at),
+            None => {
+                self.by_session.insert(e.session_id.clone(), vec![at]);
+            }
+        }
+        self.events.push(e);
+        self.lite.push(lite);
+    }
+}
+
+/// The events stored, read while the store is locked: by id, and each session's in order.
+pub struct EventsView<'a> {
+    shown: &'a Shown,
+}
+
+impl<'a> EventsView<'a> {
+    /// The event of id `id`.
+    pub fn get(&self, id: u64) -> Option<&'a Arc<Event>> {
+        let evs = &self.shown.events;
+        // ids are assigned in increasing order, so binary search works.
+        evs.binary_search_by_key(&id, |e| e.id)
+            .ok()
+            .map(|i| &evs[i])
+    }
+    /// How many events session `sid` has, and those past its first `from`, in order: its events
+    /// are only ever added to, so a reader that keeps what it read asks for the rest alone.
+    pub fn session_since(
+        &self,
+        sid: &str,
+        from: usize,
+    ) -> (usize, impl Iterator<Item = &'a Arc<Event>> + use<'a>) {
+        let evs = &self.shown.events;
+        let ix = self
+            .shown
+            .by_session
+            .get(sid)
+            .map_or(&[][..], Vec::as_slice);
+        let rest = ix.get(from..).unwrap_or(&[]);
+        (ix.len(), rest.iter().map(move |&i| &evs[i]))
+    }
+}
+
+/// An event's light JSON for the browser, serialized.
+fn lite_text(e: &Event) -> Box<str> {
+    #[cfg(test)]
+    tests::LITE_MADE.with(|n| n.set(n.get() + 1));
+    e.lite_json().to_string().into_boxed_str()
+}
+
+/// A websocket message `{"type": <kind>, "events": [...]}` from serialized events.
+fn events_message(kind: &str, lite: &[Box<str>]) -> String {
+    let len = lite.iter().map(|l| l.len() + 1).sum::<usize>();
+    let mut msg = String::with_capacity(len + kind.len() + 32);
+    msg.push_str("{\"type\":\"");
+    msg.push_str(kind);
+    msg.push_str("\",\"events\":[");
+    for (i, l) in lite.iter().enumerate() {
+        if i > 0 {
+            msg.push(',');
+        }
+        msg.push_str(l);
+    }
+    msg.push_str("]}");
+    msg
+}
+
+/// `f` of every item, in order, computed on all cores.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let chunk = items.len().div_ceil(threads).max(1);
+    if items.len() <= chunk {
+        return items.iter().map(&f).collect();
+    }
+    let f = &f;
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().map(f).collect::<Vec<R>>()))
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|h| h.join().expect("par_map worker panicked"))
+            .collect()
+    })
+}
+
+/// The records of one session file, and how many of its lines could not be read.
+fn read_session_file(path: &Path) -> std::io::Result<(Vec<Event>, usize)> {
+    let mut events = Vec::new();
+    let mut bad = 0usize;
+    // Split on raw bytes, not `lines()`: a write cut off inside a multi-byte character leaves
+    // invalid UTF-8, which `lines()` reports as an I/O error that would stop the whole load.
+    // Here it is just one more record that fails to parse.
+    for line in BufReader::new(File::open(path)?).split(b'\n') {
+        let line = line?;
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice::<Event>(&line) {
+            Ok(e) => events.push(e),
+            // e.g. a line cut short by a failed write
+            Err(_) => bad += 1,
+        }
+    }
+    Ok((events, bad))
+}
+
 pub struct Store {
-    events: RwLock<Vec<Arc<Event>>>,
+    events: RwLock<Shown>,
     /// Dedupe keys of the events in `events`. Locked only while `events` is write-locked.
     shown: Mutex<HashSet<String>>,
     /// The writer, and the next `ingest_seq`: numbers are handed out while it is locked, so they
@@ -99,33 +236,26 @@ impl Store {
         let mut dupes = 0usize;
         let mut seen = HashSet::new();
         let mut last_ingest = 0u64;
+        let mut paths = Vec::new();
         for entry in fs::read_dir(&events_dir)? {
             let path = entry?.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
+            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                paths.push(path);
             }
-            // Split on raw bytes, not `lines()`: a write cut off inside a multi-byte character
-            // leaves invalid UTF-8, which `lines()` reports as an I/O error that would stop the
-            // whole load. Here it is just one more record that fails to parse.
-            for line in BufReader::new(File::open(&path)?).split(b'\n') {
-                let line = line?;
-                if line.iter().all(u8::is_ascii_whitespace) {
+        }
+        // Files are read in parallel, then de-duplicated in the order they were listed.
+        for file in par_map(&paths, |p| read_session_file(p)) {
+            let (file_events, file_bad) = file?;
+            bad += file_bad;
+            for e in file_events {
+                last_ingest = last_ingest.max(e.ingest_seq);
+                if let Some(k) = dedupe_key(&e)
+                    && !seen.insert(k)
+                {
+                    dupes += 1;
                     continue;
                 }
-                match serde_json::from_slice::<Event>(&line) {
-                    Ok(e) => {
-                        last_ingest = last_ingest.max(e.ingest_seq);
-                        if let Some(k) = dedupe_key(&e)
-                            && !seen.insert(k)
-                        {
-                            dupes += 1;
-                            continue;
-                        }
-                        events.push(e)
-                    }
-                    // e.g. a line cut short by a failed write
-                    Err(_) => bad += 1,
-                }
+                events.push(e)
             }
         }
         if bad > 0 {
@@ -146,6 +276,7 @@ impl Store {
                 Arc::new(e)
             })
             .collect();
+        let lite = par_map(&events, |e| lite_text(e));
 
         let (wtx, wrx) = mpsc::channel::<WriteJob>();
         let handle = std::thread::Builder::new()
@@ -156,7 +287,7 @@ impl Store {
             })?;
         let (tx, _) = broadcast::channel(4096);
         Ok(Arc::new(Store {
-            events: RwLock::new(events),
+            events: RwLock::new(Shown::new(events, lite)),
             shown: Mutex::new(seen),
             writer: Mutex::new(Some(wtx)),
             next_ingest: AtomicU64::new(last_ingest + 1),
@@ -167,15 +298,11 @@ impl Store {
     }
 
     pub fn len(&self) -> usize {
-        self.events.read().unwrap().len()
+        self.events.read().unwrap().events.len()
     }
 
     pub fn session_count(&self) -> usize {
-        let evs = self.events.read().unwrap();
-        evs.iter()
-            .map(|e| e.session_id.as_str())
-            .collect::<HashSet<_>>()
-            .len()
+        self.events.read().unwrap().by_session.len()
     }
 
     /// Persist a batch, then make it visible. Returns an error if any part of the batch could
@@ -213,11 +340,11 @@ impl Store {
             .map_err(|_| "event writer stopped".to_string())??;
 
         let total = new.len();
-        let added: Vec<Arc<Event>> = {
+        let msg = {
             let mut evs = self.events.write().unwrap();
             let mut shown = self.shown.lock().unwrap();
-            let mut next = evs.last().map(|e| e.id).unwrap_or(0) + 1;
-            let mut added = Vec::with_capacity(total);
+            let mut next = evs.events.last().map(|e| e.id).unwrap_or(0) + 1;
+            let from = evs.events.len();
             for mut e in new {
                 if let Some(k) = dedupe_key(&e)
                     && !shown.insert(k)
@@ -226,23 +353,23 @@ impl Store {
                 }
                 e.id = next;
                 next += 1;
-                let e = Arc::new(e);
-                evs.push(e.clone());
-                added.push(e);
+                let lite = lite_text(&e);
+                evs.push(Arc::new(e), lite);
             }
-            added
+            let added = evs.events.len() - from;
+            if added < total {
+                eprintln!(
+                    "note: ignored {} event(s) received before (exporter retry)",
+                    total - added
+                );
+            }
+            if added == 0 {
+                return Ok(());
+            }
+            // Made while the lock is held, so no snapshot can come between and contain these
+            // events after a later batch's message (the page de-duplicates by id anyway).
+            events_message("events", &evs.lite[from..])
         };
-        if added.len() < total {
-            eprintln!(
-                "note: ignored {} event(s) received before (exporter retry)",
-                total - added.len()
-            );
-        }
-        if added.is_empty() {
-            return Ok(());
-        }
-        let lite: Vec<_> = added.iter().map(|e| e.lite_json()).collect();
-        let msg = json!({"type": "events", "events": lite}).to_string();
         let _ = self.tx.send(Arc::new(msg));
         Ok(())
     }
@@ -258,21 +385,23 @@ impl Store {
 
     /// Read every event, in order.
     pub fn with_events<R>(&self, f: impl FnOnce(&[Arc<Event>]) -> R) -> R {
-        f(&self.events.read().unwrap())
+        f(&self.events.read().unwrap().events)
+    }
+
+    /// Read events by id and by session, without reading every event.
+    pub fn with_view<R>(&self, f: impl FnOnce(&EventsView) -> R) -> R {
+        f(&EventsView {
+            shown: &self.events.read().unwrap(),
+        })
     }
 
     pub fn get(&self, id: u64) -> Option<Arc<Event>> {
-        let evs = self.events.read().unwrap();
-        // ids are assigned in increasing order, so binary search works.
-        evs.binary_search_by_key(&id, |e| e.id)
-            .ok()
-            .map(|i| evs[i].clone())
+        self.with_view(|v| v.get(id).cloned())
     }
 
+    /// Every event, for a browser that connects (or fell behind).
     pub fn snapshot_message(&self) -> String {
-        let evs = self.events.read().unwrap();
-        let lite: Vec<_> = evs.iter().map(|e| e.lite_json()).collect();
-        json!({"type": "snapshot", "events": lite}).to_string()
+        events_message("snapshot", &self.events.read().unwrap().lite)
     }
 }
 
@@ -371,7 +500,12 @@ fn end_with_newline(f: &mut File) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::test_util::TempDir;
-    use serde_json::{Map, Value};
+    use serde_json::{Map, Value, json};
+
+    thread_local! {
+        /// How many events' light JSON this thread made (`lite_text`).
+        pub(super) static LITE_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn log(session: &str, name: &str, ts: i64, seq: Option<i64>) -> Event {
         Event {
@@ -415,6 +549,7 @@ mod tests {
             .events
             .read()
             .unwrap()
+            .events
             .iter()
             .map(|e| e.name.clone())
             .collect()
@@ -542,6 +677,63 @@ mod tests {
         // An empty batch is a no-op.
         store.add(vec![]).await.unwrap();
         assert!(rx.try_recv().is_err());
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn each_sessions_events_are_found_in_order_after_load_and_adds() {
+        let tmp = TempDir::new();
+        let dir = tmp.path().join("events");
+        let store = Store::open(dir.clone()).unwrap();
+        let names = |st: &Store, sid: &str| -> Vec<(u64, String)> {
+            st.with_view(|v| {
+                let (n, evs) = v.session_since(sid, 0);
+                let all: Vec<(u64, String)> = evs.map(|e| (e.id, e.name.clone())).collect();
+                assert_eq!(n, all.len());
+                all
+            })
+        };
+        store
+            .add(vec![
+                log("s1", "a", 10, Some(1)),
+                log("s2", "b", 20, Some(1)),
+            ])
+            .await
+            .unwrap();
+        // A retried event is indexed once.
+        store
+            .add(vec![
+                log("s1", "a", 10, Some(1)),
+                log("s1", "c", 30, Some(2)),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            names(&store, "s1"),
+            vec![(1, "a".to_string()), (3, "c".to_string())]
+        );
+        assert_eq!(names(&store, "s2"), vec![(2, "b".to_string())]);
+        assert!(names(&store, "nope").is_empty());
+        // Past a count already read: only the rest, and nothing past the end.
+        store.with_view(|v| {
+            let (n, rest) = v.session_since("s1", 1);
+            assert_eq!((n, rest.map(|e| e.id).collect::<Vec<_>>()), (2, vec![3]));
+            assert_eq!(v.session_since("s1", 5).1.count(), 0);
+            assert_eq!(v.session_since("nope", 3).0, 0);
+        });
+        store.with_view(|v| {
+            assert_eq!(v.get(3).unwrap().name, "c");
+            assert!(v.get(4).is_none());
+        });
+        store.shutdown();
+        // Loaded again: events are numbered by time, and each session's still found in order.
+        let store = Store::open(dir).unwrap();
+        assert_eq!(store.session_count(), 2);
+        assert_eq!(
+            names(&store, "s1"),
+            vec![(1, "a".to_string()), (3, "c".to_string())]
+        );
+        assert_eq!(names(&store, "s2"), vec![(2, "b".to_string())]);
         store.shutdown();
     }
 
@@ -726,8 +918,120 @@ mod tests {
             sent.windows(2).all(|w| w[0] < w[1]),
             "out of order: {sent:?}"
         );
-        let evs = store.events.read().unwrap();
+        let evs = &store.events.read().unwrap().events;
         assert!(evs.windows(2).all(|w| w[0].ingest_seq < w[1].ingest_seq));
+    }
+
+    #[test]
+    fn events_message_is_the_json_of_the_events() {
+        let one = json!({"id": 1, "name": "a\"b", "attrs": {"k": [1, 2]}});
+        let two = json!({"id": 2, "summary": null});
+        let lite: Vec<Box<str>> = [&one, &two]
+            .iter()
+            .map(|v| v.to_string().into_boxed_str())
+            .collect();
+        for n in 0..=2 {
+            let msg: Value = serde_json::from_str(&events_message("snapshot", &lite[..n])).unwrap();
+            let want: Vec<&Value> = [&one, &two][..n].to_vec();
+            assert_eq!(msg, json!({"type": "snapshot", "events": want}));
+        }
+    }
+
+    #[test]
+    fn par_map_keeps_the_order() {
+        let none: Vec<u32> = vec![];
+        assert!(par_map(&none, |x| x * 2).is_empty());
+        assert_eq!(par_map(&[3], |x| x * 2), vec![6]);
+        let many: Vec<u64> = (0..1001).collect();
+        assert_eq!(
+            par_map(&many, |x| x * x),
+            many.iter().map(|x| x * x).collect::<Vec<_>>()
+        );
+    }
+
+    fn snapshot_events(store: &Store) -> Vec<Value> {
+        let snap: Value = serde_json::from_str(&store.snapshot_message()).unwrap();
+        assert_eq!(snap["type"], "snapshot");
+        snap["events"].as_array().unwrap().clone()
+    }
+
+    /// What the snapshot must hold: each event's light JSON, as made now.
+    fn lite_of_all(store: &Store) -> Vec<Value> {
+        store.with_events(|evs| evs.iter().map(|e| e.lite_json()).collect())
+    }
+
+    #[tokio::test]
+    async fn snapshot_holds_each_events_light_json_after_load_and_adds() {
+        let tmp = TempDir::new();
+        let dir = tmp.path().join("events");
+        fs::create_dir_all(&dir).unwrap();
+        // A terminal command: its targets are read with the rules when the store loads.
+        let mut cmd = log("s1", "tool_decision", 10, Some(1));
+        cmd.attrs.insert("tool_name".into(), json!("Bash"));
+        cmd.attrs.insert(
+            "tool_parameters".into(),
+            json!({"full_command": "cat notes.txt"}).to_string().into(),
+        );
+        let long = log("s2", &"x".repeat(2000), 5, Some(1));
+        let mut files: Vec<(String, String)> = vec![];
+        for (sid, e) in [("s1", &cmd), ("s2", &long)] {
+            files.push((sid.into(), serde_json::to_string(e).unwrap()));
+        }
+        // Enough files that they are read on several threads.
+        for i in 0..40 {
+            files.push((
+                format!("f{i}"),
+                serde_json::to_string(&log(&format!("f{i}"), "e", 20 + i, Some(1))).unwrap(),
+            ));
+        }
+        for (sid, line) in &files {
+            fs::write(dir.join(format!("{sid}.jsonl")), format!("{line}\n")).unwrap();
+        }
+
+        let store = Store::open(dir).unwrap();
+        assert_eq!(store.len(), 42);
+        let snap = snapshot_events(&store);
+        assert_eq!(snap, lite_of_all(&store));
+        assert_eq!(snap[0]["id"], 1);
+        assert_eq!(snap[0]["truncated"], true);
+        assert!(
+            snap[1]["command_effects"].is_object(),
+            "the command's targets are in the snapshot: {}",
+            snap[1]
+        );
+
+        // A batch with a copy of an event already shown: the snapshot stays one entry per event.
+        let mut rx = store.tx.subscribe();
+        store
+            .add(vec![
+                log("s1", "tool_decision", 10, Some(1)),
+                log("s3", "new", 99, Some(1)),
+            ])
+            .await
+            .unwrap();
+        let sent = events_in(&rx.try_recv().unwrap());
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["name"], "new");
+        assert_eq!(sent[0]["id"], 43);
+        let snap = snapshot_events(&store);
+        assert_eq!(snap.len(), 43);
+        assert_eq!(snap, lite_of_all(&store));
+        assert_eq!(snap[42], sent[0]);
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_browser_connecting_does_not_make_any_events_json_again() {
+        let tmp = TempDir::new();
+        let store = Store::open(tmp.path().join("events")).unwrap();
+        let batch = (0..50).map(|i| log("s", "e", i, Some(i))).collect();
+        store.add(batch).await.unwrap();
+        LITE_MADE.with(|n| n.set(0));
+        for _ in 0..3 {
+            assert_eq!(snapshot_events(&store).len(), 50);
+        }
+        assert_eq!(LITE_MADE.with(|n| n.get()), 0);
+        store.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

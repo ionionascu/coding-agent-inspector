@@ -567,6 +567,7 @@ test('a background flag cut off in the browser is read from the full stored even
     fetched.push(url);
     return Promise.resolve({ ok: true, json: () => Promise.resolve({ id: 2, attrs: { tool_input: input } }) });
   } });
+  fetched.length = 0;   // the page's own request when it loads (/api/info)
   const res = log('tool_result', { tool_use_id: 'b1', tool_name: 'Bash', success: 'true', tool_input: input.slice(0, 30) + '…' }, { ts: T(1), id: 2 });
   res.truncated = true;
   const s = { id: 's1', events: [res], dirty: true };
@@ -578,6 +579,7 @@ test('a background flag cut off in the browser is read from the full stored even
   assert.equal(fetched.length, 1, 'fetched once');
   // A cut-off input that is not missing the flag needs no fetch.
   const app3 = load({ now: NOW, fetch: url => { fetched.push(url); return new Promise(() => {}); } });
+  fetched.length = 1;
   const r3 = log('tool_result', { tool_use_id: 'b1', tool_name: 'Bash', success: 'true', tool_input: '{"run_in_background":false,"command":"ls","description":"li…' }, { ts: T(1), id: 3 });
   r3.truncated = true;
   assert.equal(app3.Graph.buildGraph(session(app3, [r3])).edges.get('main>tool:terminal').bg, 0);
@@ -592,6 +594,7 @@ const fullPage = (full, now = NOW) => {
     const ev = full[url.split('/').pop()];
     return Promise.resolve(ev ? { ok: true, json: () => Promise.resolve(ev) } : { ok: false, statusText: 'Not Found' });
   } });
+  fetched.length = 0;   // the page's own request when it loads (/api/info)
   return { app, fetched };
 };
 // A tool_result whose input reached the browser cut off after `keep` characters.
@@ -1239,6 +1242,8 @@ test('a cut-off tool_input still yields the fields that arrived whole', () => {
 test('terminal arrows come from what the server read in the whole command, also when the page got it cut off', () => {
   const fetched = [];
   const app2 = load({ now: NOW, fetch: url => { fetched.push(url); return new Promise(() => {}); } });
+  // What the page asks once it loads (/api/info) is not for drawing.
+  fetched.length = 0;
   const dec = log('tool_decision', { tool_use_id: 't', tool_name: 'Bash', decision: 'accept',
     tool_parameters: '{"full_command":"cat a.txt && cat b.t…' }, { ts: T(0), id: 1, effects: { read: ['a.txt', 'b.txt'], write: ['out.txt'] } });
   dec.truncated = true;

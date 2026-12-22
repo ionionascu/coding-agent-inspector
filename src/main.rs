@@ -3,6 +3,7 @@ mod effects;
 mod explain;
 mod model;
 mod otlp;
+mod provenance;
 mod rules;
 mod shell;
 mod store;
@@ -13,7 +14,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, Path as AxPath, Request, State, WebSocketUpgrade, ws::Message,
+        DefaultBodyLimit, Path as AxPath, Query, Request, State, WebSocketUpgrade, ws::Message,
         ws::WebSocket,
     },
     http::{HeaderMap, StatusCode, header},
@@ -25,7 +26,7 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use model::Event;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -70,6 +71,10 @@ struct Args {
     /// INSPECTOR_ANTHROPIC_API_KEY environment variable holds an Anthropic API key.
     #[arg(long, env = "INSPECTOR_EXPLAIN_MODEL", default_value = explain::DEFAULT_MODEL)]
     explain_model: String,
+    /// Reads stored events (bodies inline) from standard input, writes the provenance of their
+    /// tool calls to standard output, and exits. Used by scripts/export-session.mjs.
+    #[arg(long, hide = true)]
+    provenance_stdin: bool,
 }
 
 struct AppState {
@@ -83,6 +88,10 @@ struct AppState {
     messages: codex::Messages,
     /// Explains terminal commands (see explain.rs); None without an API key.
     explainer: Option<Arc<explain::Explainer>>,
+    /// The contexts of tool calls already read for /api/provenance (see provenance.rs).
+    provenance: provenance::Cache,
+    /// Each session's bodies asked about by /api/provenance, kept and added to.
+    prov_bodies: ProvBodies,
 }
 
 type St = State<Arc<AppState>>;
@@ -90,6 +99,12 @@ type St = State<Arc<AppState>>;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    if args.provenance_stdin {
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)?;
+        println!("{}", provenance::run_stdin(&input)?);
+        return Ok(());
+    }
     std::fs::create_dir_all(&args.data_dir)?;
     let data_dir = args.data_dir.canonicalize()?;
     let raw_dir = args
@@ -120,6 +135,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui_origins,
         messages: store.with_events(|evs| codex::Messages::new(evs.iter().map(|e| &**e))),
         explainer: explainer.clone(),
+        provenance: provenance::Cache::default(),
+        prov_bodies: ProvBodies::default(),
     });
 
     let ui = Router::new()
@@ -154,6 +171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/ws", get(ws_handler))
         .route("/api/events/{id}", get(get_event))
         .route("/api/info", get(info))
+        .route("/api/provenance", get(provenance_handler))
         .route("/api/explain", post(explain_handler))
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(ui_hosts, check_host));
@@ -381,7 +399,223 @@ async fn info(State(st): St) -> Json<Value> {
         "codex": codex,
         "codex_toml": codex_toml(&st.otlp_endpoint),
         "explain": st.explainer.as_ref().map(|x| json!({"model": x.model})),
+        // The tools whose calls provenance checks (see provenance.rs).
+        "provenance": {
+            "sinks": provenance::RULES.sink_names(),
+        },
     }))
+}
+
+/// Most response bodies one /api/provenance request asks about.
+const MAX_PROVENANCE_IDS: usize = 500;
+
+#[derive(serde::Deserialize)]
+struct ProvenanceQuery {
+    ids: String,
+}
+
+/// The provenance of the tool calls of the response bodies `ids` (event ids, comma-separated):
+/// `{id: {"tools": {tool_use_id: …}}}` (see provenance.rs). Read from the bodies with the current
+/// rules, never stored. An id that is no response body gets `{"error": …}`.
+async fn provenance_handler(State(st): St, Query(q): Query<ProvenanceQuery>) -> Response {
+    let ids: Vec<u64> = q
+        .ids
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .take(MAX_PROVENANCE_IDS)
+        .collect();
+    // A check that panicked answers nothing: the page shows its calls as not checked.
+    let v = tokio::task::spawn_blocking(move || provenance_of(&st, &ids)).await;
+    Json(v.unwrap_or_default()).into_response()
+}
+
+fn provenance_of(st: &AppState, ids: &[u64]) -> Value {
+    // The response bodies asked about and their sessions' bodies, taken while the store is
+    // locked; the files are read after, so ingestion never waits for them. A session's bodies
+    // are kept from one question to the next, and only the events stored since are read (see
+    // `ProvBodies`): asking about a long session a batch at a time reads each event once.
+    let mut asked: Vec<(u64, Option<Arc<Event>>)> = vec![];
+    let mut bodies: HashMap<String, Arc<provenance::Bodies>> = HashMap::new();
+    st.store.with_view(|evs| {
+        for id in ids {
+            let e = evs
+                .get(*id)
+                .filter(|e| e.kind == "log" && e.name == "api_response_body")
+                .cloned();
+            if let Some(e) = &e
+                && !bodies.contains_key(&e.session_id)
+            {
+                let sid = e.session_id.clone();
+                let b = st
+                    .prov_bodies
+                    .get(&sid, |from| evs.session_since(&sid, from));
+                bodies.insert(sid, b);
+            }
+            asked.push((*id, e));
+        }
+    });
+    let limits = provenance::Limits::default();
+    let load = BodyFiles {
+        raw_dir: &st.raw_dir,
+        max: limits.body_bytes,
+    };
+    // Each session's responses are checked together, so the links they share are read once.
+    let mut out = serde_json::Map::new();
+    let mut by_session: HashMap<&str, Vec<(u64, &Event)>> = HashMap::new();
+    for (id, e) in &asked {
+        match e {
+            Some(e) => by_session
+                .entry(e.session_id.as_str())
+                .or_default()
+                .push((*id, e)),
+            None => {
+                out.insert(id.to_string(), json!({"error": "not a response body"}));
+            }
+        }
+    }
+    for (sid, list) in by_session {
+        let resps: Vec<&Event> = list.iter().map(|(_, e)| *e).collect();
+        let answers = provenance::check_all(
+            &provenance::RULES,
+            &resps,
+            &bodies[sid],
+            &load,
+            &st.provenance,
+            &limits,
+        );
+        for ((id, _), v) in list.into_iter().zip(answers) {
+            out.insert(id.to_string(), v);
+        }
+    }
+    Value::Object(out)
+}
+
+/// Each session's bodies for provenance (`provenance::Bodies`), with how many of its stored
+/// events they were read from. A session's events are only ever added to, in order, so a question
+/// reads only those stored since the last one about it.
+#[derive(Default)]
+struct ProvBodies(std::sync::Mutex<HashMap<String, (usize, Arc<provenance::Bodies>)>>);
+
+impl ProvBodies {
+    /// The bodies of session `sid`: `since(n)` gives how many events it has stored and those
+    /// past its first `n`.
+    fn get<'e, I: Iterator<Item = &'e Arc<Event>>>(
+        &self,
+        sid: &str,
+        since: impl FnOnce(usize) -> (usize, I),
+    ) -> Arc<provenance::Bodies> {
+        let mut g = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (seen, b) = g.entry(sid.to_string()).or_default();
+        let (len, new) = since(*seen);
+        if len > *seen {
+            // Copied only when a question still being answered holds the bodies as they were.
+            let m = Arc::make_mut(b);
+            for e in new {
+                m.add(e);
+            }
+            *seen = len;
+        }
+        b.clone()
+    }
+}
+
+/// Body files read for provenance (`load_body`), each stamped by what identifies it on disk, so
+/// a link read from a file replaced or removed since is read again (see provenance.rs, `Stamp`).
+struct BodyFiles<'a> {
+    raw_dir: &'a Path,
+    max: u64,
+}
+
+impl provenance::Loader for BodyFiles<'_> {
+    fn load(&self, e: &Event) -> Result<Value, provenance::Reason> {
+        load_body(e, self.raw_dir, self.max)
+    }
+    fn stamp(&self, e: &Event) -> provenance::Stamp {
+        body_stamp(e, self.raw_dir)
+    }
+}
+
+/// What identifies a body event's body as it is now: an inline one never changes; a file, by its
+/// size and modification time and, on Unix, its inode and change time (a file replaced by one of
+/// the same size within the same instant is another inode).
+fn body_stamp(e: &Event, raw_dir: &Path) -> provenance::Stamp {
+    use provenance::Stamp;
+    if e.payload.is_some() {
+        return Stamp::Fixed;
+    }
+    let Some(r) = e.payload_ref.as_deref() else {
+        return Stamp::Gone;
+    };
+    let Some(real) = stored_candidate(r, raw_dir)
+        .ok()
+        .and_then(|c| confine(raw_dir, &c).ok())
+    else {
+        return Stamp::Gone;
+    };
+    file_stamp(&real).map_or(Stamp::Gone, Stamp::File)
+}
+
+/// A file's size, modification time and identity (inode and change time).
+#[cfg(not(windows))]
+fn file_stamp(path: &Path) -> Option<[u64; 4]> {
+    let m = std::fs::metadata(path).ok()?;
+    let mtime = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64);
+    #[cfg(unix)]
+    let (ino, ctime) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            m.ino(),
+            (m.ctime() as u64)
+                .wrapping_mul(1_000_000_000)
+                .wrapping_add(m.ctime_nsec() as u64),
+        )
+    };
+    #[cfg(not(unix))]
+    let (ino, ctime) = (0, 0);
+    Some([m.len(), mtime, ino, ctime])
+}
+
+/// A file's size, last write time and identity (file index and volume). Times alone can't tell a
+/// file replaced within one tick of the system clock (milliseconds) from the one it replaced.
+#[cfg(windows)]
+fn file_stamp(path: &Path) -> Option<[u64; 4]> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Opened only to read its attributes: no read access needed, and the default sharing lets
+    // others go on writing, renaming or deleting it.
+    let f = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+    let i = winapi_util::file::information(&f).ok()?;
+    Some([
+        i.file_size(),
+        i.last_write_time().unwrap_or(0),
+        i.file_index(),
+        i.volume_serial_number(),
+    ])
+}
+
+/// A stored body event's body for provenance, when it is no larger than `max` bytes: inline, or
+/// read from its file inside the raw-bodies folder (symlinks resolved).
+fn load_body(e: &Event, raw_dir: &Path, max: u64) -> Result<Value, provenance::Reason> {
+    use provenance::Reason;
+    if let Some(b) = provenance::inline_body(e, max) {
+        return b;
+    }
+    let r = e.payload_ref.as_deref().ok_or(Reason::BodyMissing)?;
+    let candidate = stored_candidate(r, raw_dir).map_err(|_| Reason::BodyMissing)?;
+    let real = confine(raw_dir, &candidate).map_err(|_| Reason::BodyMissing)?;
+    // A file gone since it was found fails to be read just below.
+    let len = std::fs::metadata(&real).map_or(0, |m| m.len());
+    if len > max {
+        return Err(Reason::TooLarge);
+    }
+    let text = std::fs::read_to_string(&real).map_err(|_| Reason::BodyMissing)?;
+    Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
 }
 
 /// The raw API body of an event: inline, or read from its file in the raw-bodies folder.
@@ -480,6 +714,9 @@ async fn get_event(State(st): St, AxPath(id): AxPath<u64>) -> Response {
             }
         }
     }
+    // What a response stream's block indices say of it, read from the body itself: a summary
+    // stored before the inspector looked for gaps says it too.
+    ev.refresh_stream_integrity();
     Json(ev).into_response()
 }
 
@@ -1320,6 +1557,116 @@ mod tests {
                 .unwrap()
                 .contains("not found")
         );
+    }
+
+    #[test]
+    fn provenance_reads_bodies_inside_the_raw_bodies_folder_up_to_a_size() {
+        use provenance::Reason;
+        let raw = raw_dir();
+        let mut inline = body_event("api_request_body", json!({}));
+        inline.payload = Some(json!({"inline": true}));
+        // An inline body has the limit of a body file: `{"inline":true}` is 15 bytes.
+        assert_eq!(
+            load_body(&inline, &raw.raw, 15),
+            Ok(json!({"inline": true}))
+        );
+        assert_eq!(load_body(&inline, &raw.raw, 14), Err(Reason::TooLarge));
+        fs::write(raw.raw.join("b.json"), r#"{"file":true}"#).unwrap();
+        fs::write(raw.raw.join("s.json"), "data: {}").unwrap();
+        fs::write(raw.root.join("out.json"), "{}").unwrap();
+        let mut file = body_event("api_request_body", json!({}));
+        let at = |f: &mut Event, r: &str, max| {
+            f.payload_ref = Some(r.into());
+            load_body(f, &raw.raw, max)
+        };
+        assert_eq!(at(&mut file, "b.json", 100), Ok(json!({"file": true})));
+        assert_eq!(at(&mut file, "s.json", 100), Ok(json!("data: {}")));
+        assert_eq!(at(&mut file, "b.json", 5), Err(Reason::TooLarge));
+        assert_eq!(at(&mut file, "gone.json", 100), Err(Reason::BodyMissing));
+        assert_eq!(at(&mut file, "../out.json", 100), Err(Reason::BodyMissing));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(raw.root.join("out.json"), raw.raw.join("l.json")).unwrap();
+            assert_eq!(at(&mut file, "l.json", 100), Err(Reason::BodyMissing));
+        }
+        let none = body_event("api_request_body", json!({}));
+        assert_eq!(load_body(&none, &raw.raw, 100), Err(Reason::BodyMissing));
+    }
+
+    #[test]
+    fn provenance_reads_each_stored_event_of_a_session_once_however_many_questions() {
+        // A session asked about a batch at a time: each question reads only the events
+        // stored since the one before, not the whole session again.
+        let ev = |id: u64, name: &str, rb: &str| {
+            let mut e = body_event(name, json!({"request_body_id": rb}));
+            e.id = id;
+            e.session_id = "s".into();
+            if name == "api_response_body" {
+                e.summary = Some(json!({"id": format!("msg_{id}")}));
+            }
+            Arc::new(e)
+        };
+        let mut evs: Vec<Arc<Event>> = (0..1000u64)
+            .map(|i| {
+                ev(
+                    i + 1,
+                    ["api_request_body", "api_response_body", "api_request"][i as usize % 3],
+                    "rb",
+                )
+            })
+            .collect();
+        let kept = ProvBodies::default();
+        let read = std::cell::Cell::new(0usize);
+        let ask = |evs: &[Arc<Event>]| {
+            kept.get("s", |from| {
+                (
+                    evs.len(),
+                    evs[from.min(evs.len())..]
+                        .iter()
+                        .inspect(|_| read.set(read.get() + 1)),
+                )
+            })
+        };
+        let first = ask(&evs);
+        for _ in 0..20 {
+            ask(&evs);
+        }
+        assert_eq!(read.get(), 1000);
+        // Events stored since are added; the bodies of a question still answered stay as they were.
+        evs.push(ev(1001, "api_request_body", "rb2"));
+        let later = ask(&evs);
+        assert_eq!(read.get(), 1001);
+        assert_eq!(first.counts(), (1, 333, 0));
+        assert_eq!(later.counts(), (2, 333, 0));
+    }
+
+    #[test]
+    fn a_body_file_s_stamp_changes_when_it_is_replaced_or_removed() {
+        use provenance::Stamp;
+        let raw = raw_dir();
+        let mut inline = body_event("api_request_body", json!({}));
+        inline.payload = Some(json!({}));
+        assert_eq!(body_stamp(&inline, &raw.raw), Stamp::Fixed);
+        let none = body_event("api_request_body", json!({}));
+        assert_eq!(body_stamp(&none, &raw.raw), Stamp::Gone);
+        let mut file = body_event("api_request_body", json!({}));
+        file.payload_ref = Some("b.json".into());
+        assert_eq!(body_stamp(&file, &raw.raw), Stamp::Gone);
+        fs::write(raw.raw.join("b.json"), r#"{"a":1}"#).unwrap();
+        let one = body_stamp(&file, &raw.raw);
+        assert!(matches!(one, Stamp::File(_)));
+        assert_eq!(body_stamp(&file, &raw.raw), one);
+        // Replaced by another file of the same size, as an editor or a copy would, often within
+        // one tick of the clock that stamps file times (on Windows): only its identity tells.
+        fs::write(raw.raw.join("c.json"), r#"{"b":2}"#).unwrap();
+        fs::rename(raw.raw.join("c.json"), raw.raw.join("b.json")).unwrap();
+        assert_ne!(body_stamp(&file, &raw.raw), one);
+        fs::remove_file(raw.raw.join("b.json")).unwrap();
+        assert_eq!(body_stamp(&file, &raw.raw), Stamp::Gone);
+        // Outside the folder: as if gone.
+        file.payload_ref = Some("../out.json".into());
+        fs::write(raw.root.join("out.json"), "{}").unwrap();
+        assert_eq!(body_stamp(&file, &raw.raw), Stamp::Gone);
     }
 
     #[tokio::test]

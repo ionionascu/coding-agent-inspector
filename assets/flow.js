@@ -28,8 +28,31 @@ const Flow = (() => {
   const MAIN = 'main';
   // A parallel group wider than this many branches merges its steps by kind, one branch per kind.
   const MAX_BRANCHES = 4;
-  // Block details list at most this many of a block's calls.
-  const MAX_DETAIL = 30;
+  // Block details list at most this many of a block's calls. What was copied into a block's calls
+  // (⧉ copied, opened on its own) lists at most MAX_PROV_DETAIL lines.
+  const MAX_DETAIL = 30, MAX_PROV_DETAIL = 200;
+  // Of a block's details, the lines that fit in `max`: a group per call ({ copied, lines }), lines
+  // a text or { text, tip }. When they don't all fit, the lines of calls marked copied go first, so
+  // the evidence behind the block's mark is never left out for other calls, then the rest, all in
+  // time order; a last line says how many were left out.
+  function fitDetail(groups, max) {
+    const all = groups.reduce((n, g) => n + g.lines.length, 0);
+    if (all <= max) return groups.flatMap(g => g.lines);
+    const take = new Map();
+    let room = max;
+    for (const copied of [true, false]) for (const g of groups) if (!!g.copied === copied && room > 0) {
+      const n = Math.min(g.lines.length, room);
+      take.set(g, n);
+      room -= n;
+    }
+    const out = groups.flatMap(g => g.lines.slice(0, take.get(g) || 0));
+    const hidden = groups.filter(g => g.copied && (take.get(g) || 0) < g.lines.length).length;
+    out.push(`… ${all - out.length} more` + (hidden ? ` (${plural(hidden, 'copied call')} among them: click ⧉ copied to list what was copied)` : ''));
+    return out;
+  }
+  // Detail lines as drawn: their texts, and each one's full text when it has more (`tip`).
+  const lineText = d => typeof d === 'string' ? d : d.text;
+  const lineTip = d => typeof d === 'string' ? d : d.tip || d.text;
   const EXIT_COMMANDS = new Set(['exit', 'quit', 'clear']);
   // Tools that put a question to you, and how their block is titled.
   const ASK = { AskUserQuestion: 'Question to you', ExitPlanMode: 'Plan for your approval', request_user_input: 'Question to you' };
@@ -107,7 +130,9 @@ const Flow = (() => {
         failed: e.name === 'api_error', error: e.name === 'api_error' ? `${a.status_code ?? ''} ${a.error ?? ''}`.trim() || 'error' : null,
         tin: (num(a.input_tokens) || 0) + (num(a.cache_read_tokens) || 0) + (num(a.cache_creation_tokens) || 0), tout: num(a.output_tokens) || 0,
         cost: num(a.cost_usd), dur: running || lost ? null : end - start, text: rs.text || '', tools: rs.tool_uses ? rs.tool_uses.map(t => t.name) : asked.get(a.request_id) || [],
-        cut: early === 'failed', stopped: early === 'cancelled', discarded: !early && f.discarded.has(a.request_id) });
+        cut: early === 'failed', stopped: early === 'cancelled', discarded: !early && f.discarded.has(a.request_id),
+        // The inspector found the block indices of its saved stream discontinuous.
+        gap: rs.stream_integrity?.status === 'incomplete' });
     };
     for (const { e, who } of f.ends) {
       const rq = e.attrs?.request_id;
@@ -123,7 +148,10 @@ const Flow = (() => {
     // the background ends its call when the call returns: the call's block says it still runs, but
     // later steps don't run beside it.
     const handed = new Map();
+    // What each tool call worked on, to name the calls provenance gives as sources.
+    const callPreview = new Map();
     for (const c of f.calls) {
+      callPreview.set(c.id, toolParamsPreview(c.a));
       if (Graph.AGENT_TOOLS.has(c.name) && !c.rejected) continue;
       if (Graph.HANDBACK_TOOLS.has(c.name) && !c.rejected) {
         const m = Graph.field(c.a.tool_input, 'message');
@@ -140,7 +168,22 @@ const Flow = (() => {
       add({ kind: ask ? 'ask' : 'tool', lane: c.who, id: 't:' + c.id, start, end: Math.max(end, sort), sort, run: [start, end], name: c.label,
         cat: ask ? { key: 'ask:' + c.name, label: ask } : Graph.toolGroup(c.name, c.params), running, bg: !!c.bg,
         failed: !!c.rejected || c.ok === false, rejected: !!c.rejected, noResult: !c.result && !running && !c.rejected,
-        preview: ask ? question(c) : toolParamsPreview(c.a), dur: c.result ? dur : null });
+        // Refused by auto mode's reviewer (reviewerBlock in index.html): its label, else ''.
+        blocked: reviewerBlock(c.decision),
+        preview: ask ? question(c) : toolParamsPreview(c.a), dur: c.result ? dur : null,
+        // What the list found it copied from untrusted content (toolProvenance in index.html).
+        prov: s.provByTool?.get(c.id) ?? null });
+    }
+    // A call provenance checks that only the response asking for it lists, with no tool event (the
+    // list's row of it, buildSession in index.html): an action whose run is unknown, with what was
+    // found copied into what its model asked for.
+    for (const r of s.rows.filter(r => r.proposal)) {
+      const e = r.proposal.resp, id = r.key.slice(5), name = r.view.tool, preview = r.view.l1;
+      const start = e.ts_ms, sort = Math.max(start, rqEnd.get(e.attrs.request_id) ?? start);
+      callPreview.set(id, preview);
+      add({ kind: 'tool', lane: f.keyOf(f.agentId(e)), id: 't:' + id, start, end: sort, sort, run: [start, start], name,
+        cat: Graph.toolGroup(name, {}), running: false, bg: false, failed: false, rejected: false, noResult: true, unknown: true,
+        blocked: '', preview, dur: null, prov: r.prov });
     }
 
     // Subagents: each starts where its Agent call was made (or at its first event) and joins its
@@ -166,7 +209,7 @@ const Flow = (() => {
 
     // At the same time, a prompt goes before the thinking it starts, and thinking before its actions.
     for (const list of lanes.values()) list.sort((x, y) => x.sort - y.sort || RANK[x.kind] - RANK[y.kind] || x.start - y.start);
-    return { s, g, f, lanes, agents, noCost: !!s.noCost };
+    return { s, g, f, lanes, agents, noCost: !!s.noCost, callPreview };
   }
 
   // The question an AskUserQuestion (or a plan an ExitPlanMode) put to you.
@@ -318,7 +361,7 @@ const Flow = (() => {
   // (running, failed: all of its calls failed, warn: some did, done).
   const laneName = (lane, ctx) => lane === MAIN ? ctx.f.agentName : ctx.agents.get(lane)?.node.type || 'subagent';
   const base = p => /^[~.]?\//.test(String(p)) ? String(p).split('/').filter(Boolean).pop() || p : oneLine(p, 60);
-  const mark = i => i.running ? '⏳' : i.rejected ? '⊘' : i.failed ? '✗' : i.cut ? '✂' : i.stopped ? '■' : i.noResult ? '·' : '✓';
+  const mark = i => i.running ? '⏳' : i.rejected ? '⊘' : i.failed ? '✗' : i.cut ? '✂' : i.stopped ? '■' : i.unknown ? '?' : i.noResult ? '·' : '✓';
   const money = (c, ctx) => ctx.noCost ? '' : fmtCost(c);
   // Names with how often each occurs, in order of first occurrence: "Read ×2, Bash".
   const counted = names => { const m = new Map(); for (const x of names) m.set(x, (m.get(x) || 0) + 1); return [...m].map(([k, n]) => n > 1 ? `${k} ×${n}` : k).join(', '); };
@@ -349,25 +392,96 @@ const Flow = (() => {
         // Calls without a response logged have no tokens or cost: a block of only those shows none.
         const lost = its.filter(i => i.noResult).length, known = lost < n;
         const cost = known ? money(sum(its, i => i.cost), ctx) : '', dur = sum(its, i => i.dur), discarded = its.filter(i => i.discarded).length;
-        const cut = its.filter(i => i.cut).length, stopped = its.filter(i => i.stopped).length;
+        const cut = its.filter(i => i.cut).length, stopped = its.filter(i => i.stopped).length, gaps = its.filter(i => i.gap).length;
         const foot = [plural(n, 'call'), known ? `${fmtTok(sum(its, i => i.tin))} in / ${fmtTok(sum(its, i => i.tout))} out` : '', cost,
-          dur ? fmtDur(dur) : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', cut ? `${cut} cut off` : '', stopped ? `${stopped} stopped` : '', discarded ? `${discarded} discarded` : '',
+          dur ? fmtDur(dur) : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', cut ? `${cut} cut off` : '', stopped ? `${stopped} stopped` : '', discarded ? `${discarded} discarded` : '', gaps ? plural(gaps, 'incomplete stream') : '',
           lost ? (known ? `${lost} without response` : 'no response logged') : ''].filter(Boolean).join(' · ');
         const detail = its.map(i => `${fmtTime(i.start)} ${mark(i)} ${Graph.modelShort(i.model)} · `
           + (i.noResult ? `no response logged (${i.why})` : `${fmtTok(i.tin)} in / ${fmtTok(i.tout)} out`)
-          + (i.dur != null ? ` · ${fmtDur(i.dur)}` : '') + (i.failed ? ` · ${i.error}` : i.text ? ` · ${oneLine(i.text, 100)}` : i.tools.length ? ` · → ${counted(i.tools)}` : ''));
+          + (i.dur != null ? ` · ${fmtDur(i.dur)}` : '') + (i.failed ? ` · ${i.error}` : i.text ? ` · ${oneLine(i.text, 100)}` : i.tools.length ? ` · → ${counted(i.tools)}` : '')
+          + (i.gap ? ' · ⚠ incomplete response stream (block indices discontinuous)' : ''));
         v = { chip, title, text, foot, detail };
         break;
       }
       case 'tool': {
         const labels = uniq(its.map(i => i.cat.label));
+        // Calls with fragments copied from untrusted content: a mark on the block, and under each
+        // call in its details, what was copied from where. A call rewritten before it ran (a hook
+        // or a permission decision) was checked as it ran and as its model asked for it.
+        const isCopied = p => p?.status === 'copied';
+        const copied = its.filter(i => isCopied(i.prov) || isCopied(i.prov?.proposed)).length;
+        // Each source is a call of its own (the server lists each once): named by what it worked
+        // on, so that two fetches stay two. Two calls that worked on the same thing (two fetches
+        // of one page) are told apart by their ids, in the line and in its tip. A source only in
+        // the history the call's request builds on is marked inherited (direct ones are in that
+        // request itself).
+        const what = x => ctx.callPreview?.get(x.tool_use_id) || x.tool_use_id;
+        const ids = new Map();   // a label as drawn -> the calls it names
+        for (const i of its) for (const p of [i.prov, i.prov?.proposed]) if (isCopied(p)) {
+          for (const m of p.matches) for (const x of m.sources || []) if (!isAgentMessage(x) && x.tool_use_id) {
+            for (const label of [`${x.tool} (${oneLine(what(x), 60)})`, `${x.tool} (${what(x)})`]) {
+              if (!ids.has(label)) ids.set(label, new Set());
+              ids.get(label).add(x.tool_use_id);
+            }
+          }
+        }
+        const named = (x, w) => { const label = `${x.tool} (${w})`; return ids.get(label)?.size > 1 && w !== x.tool_use_id ? `${x.tool} (${w} · ${x.tool_use_id})` : label; };
+        const origin = x => (x.origin === 'inherited' ? ' [inherited]' : '');
+        // A message from another agent by its kind; a tool's result whose call id was not logged
+        // by its tool alone.
+        const unnamed = x => (isAgentMessage(x) ? `a message from ${x.agent || 'another agent'}` : !x.tool_use_id ? `${x.tool} (${NO_SOURCE_ID})` : null);
+        const src = x => (unnamed(x) ?? named(x, oneLine(what(x), 60))) + origin(x);
+        // Each line is cut to fit the block; its tip holds the whole fragment and sources.
+        const srcFull = x => (unnamed(x) ?? named(x, what(x))) + origin(x);
+        // Sources left out: how many, and of which origin when the answer counts them.
+        const matchLine = (m, which, frag, from) => `    ⧉ ${frag}${which} copied from ${(m.sources || []).map(from).join(', ')}`
+          + (m.more_sources ? ` and ${m.more_sources} more` + (provMoreSources(m) ? ` sources (${provMoreSources(m)})` : '') : '')
+          + (m.also_in?.length ? ` (also appears in ${provAlso(m.also_in, b.lane !== MAIN).join(', ')})` : '');
+        // A check that left part unread: the matches hold, but others may be missing.
+        const partial = (p, which) => p.completeness !== 'partial' ? []
+          : [`    ⚠ partial check${which}: ${p.gaps.map(g => PROV_GAP[g] || g).join(', ')}; other copies may be missing`];
+        // A call not checked says why: no match is not
+        // claimed, and no copied mark either. The tip holds the whole reason.
+        const unchecked = (p, which) => [{ text: `    ⚠ not checked${which}: ${provWhy(p).map(g => PROV_GAP[g] || g).join(', ')}`,
+          tip: `Not checked${which}: ${provWhy(p).map(g => PROV_REASON[g] || g).join('; ')}.` }];
+        // Matches left out: how many were found, listed and of which origins, right after the
+        // call's line, so a block's details cut short still say it; and the origins of those left
+        // out on the last line. An older answer without counts says only how many more.
+        const counts = (p, which) => {
+          const c = provMatchCounts(p);
+          return c ? [{ text: `    ⧉ ${c.total} fragments copied${which}, ${c.shown} listed: ${c.split}`,
+            tip: `${c.total} fragments copied${which}, ${c.shown} listed. By origin: ${c.split}. Not listed: ${c.left}. ${PROV_ORIGINS_TIP}` }] : [];
+        };
+        const moreLine = (p, which) => {
+          const c = provMatchCounts(p);
+          return `    … and ${plural(p.more, 'more fragment')} copied${which}` + (c ? `: ${c.left}` : '');
+        };
+        const matchLines = (p, which) => p?.status === 'not_checked' ? unchecked(p, which) : !isCopied(p) ? [] : [
+          ...partial(p, which), ...counts(p, which),
+          ...p.matches.map(m => ({ text: matchLine(m, which, oneLine(m.fragment, 100), src), tip: matchLine(m, which, m.fragment, srcFull) })),
+          ...(p.more ? [moreLine(p, which)] : [])];
+        const provLines = i => !i.prov?.proposed ? matchLines(i.prov, '')
+          : ['    ↻ ran with another input than its model asked for (a hook or a permission decision rewrote it)',
+            ...matchLines(i.prov, ' (in what ran)'), ...matchLines(i.prov.proposed, ' (in what its model asked for)')];
+        const groups = its.map(i => ({ copied: isCopied(i.prov) || isCopied(i.prov?.proposed),
+          lines: [`${fmtTime(i.start)} ${mark(i)} ${i.name}: ${oneLine(i.preview, 160)}${i.blocked ? ' · ' + i.blocked : ''}`, ...provLines(i)] }));
         const running = its.filter(i => i.running).length, bg = its.filter(i => i.running && i.bg).length, rejected = its.filter(i => i.rejected).length;
+        // Of the rejected, those auto mode's reviewer blocked: said so in the foot and in each detail line.
+        const blocked = its.filter(i => i.blocked).length;
+        // Calls only their response lists: asked for, with no event that tells their run.
+        const unknown = its.filter(i => i.unknown).length;
         const dur = sum(its, i => i.dur);
         v = { chip: 'action', title: labels.join(' + '),
           text: n === 1 ? oneLine(last.preview, 600) : its.map(i => base(i.preview)).filter(Boolean).join(' · '),
-          foot: [plural(n, 'call'), running - bg ? `${running - bg} running` : '', bg ? `${bg} in background` : '', rejected ? `${rejected} rejected` : '',
-            nFailed - rejected ? `${nFailed - rejected} failed` : '', dur ? fmtDur(dur) : ''].filter(Boolean).join(' · '),
-          detail: its.map(i => `${fmtTime(i.start)} ${mark(i)} ${i.name}: ${oneLine(i.preview, 160)}`) };
+          foot: [plural(n, 'call'), running - bg ? `${running - bg} running` : '', bg ? `${bg} in background` : '', rejected - blocked ? `${rejected - blocked} rejected` : '',
+            blocked ? `${blocked} blocked by auto-mode reviewer` : '', nFailed - rejected ? `${nFailed - rejected} failed` : '',
+            unknown ? `${unknown} with no tool event logged (run unknown)` : '', dur ? fmtDur(dur) : ''].filter(Boolean).join(' · '),
+          detail: fitDetail(groups, MAX_DETAIL), fitted: true };
+        if (copied) {
+          v.prov = copied; v.foot = [v.foot, `${copied} copied from untrusted content`].join(' · ');
+          // Opened from its mark: the copied calls alone, each with all that was copied.
+          v.provDetail = fitDetail(groups.filter(g => g.copied).map(g => ({ lines: g.lines })), MAX_PROV_DETAIL);
+        }
         break;
       }
       case 'ask':
@@ -401,7 +515,13 @@ const Flow = (() => {
     // A block of terminal commands can be explained: how many there are, and which, so that a note
     // can tell when its block changed after it was asked for.
     if (isTerminal(b)) { v.explain = n; v.acts = its.map(i => i.id); }
-    if (v.detail.length > MAX_DETAIL) v.detail = [...v.detail.slice(0, MAX_DETAIL), `… ${v.detail.length - MAX_DETAIL} more`];
+    if (!v.fitted && v.detail.length > MAX_DETAIL) v.detail = [...v.detail.slice(0, MAX_DETAIL), `… ${v.detail.length - MAX_DETAIL} more`];
+    delete v.fitted;
+    // Lines with a longer text to show on hover keep it apart: `detail` stays the lines' texts.
+    for (const k of ['detail', 'provDetail']) if (v[k]?.some(d => typeof d !== 'string')) {
+      v[k + 'Tips'] = v[k].map(lineTip);
+      v[k] = v[k].map(lineText);
+    }
     v.tip = [v.title, v.text, v.foot].filter(Boolean).join('\n');
     b.view = v;
   }
@@ -414,9 +534,10 @@ const Flow = (() => {
     if (!t) return 0;
     return Math.min(open ? 10 : b.kind === 'prompt' ? 3 : 2, Math.ceil(t.length / L.CHARS));
   }
-  function blockHeight(b, open) {
+  // `detail`: the lines it shows open (its details, or what was copied when opened from its mark).
+  function blockHeight(b, open, detail = b.view.detail) {
     const v = b.view;
-    return L.BPAD * 2 + L.HEAD + textLines(b, open) * L.LH + (v.foot ? L.LH : 0) + (open && v.detail.length ? v.detail.length * L.LH + 4 : 0);
+    return L.BPAD * 2 + L.HEAD + textLines(b, open) * L.LH + (v.foot ? L.LH : 0) + (open && detail.length ? detail.length * L.LH + 4 : 0);
   }
 
   // A line from p down to q, turning at height midY with rounded corners when they are not in line.
@@ -430,9 +551,11 @@ const Flow = (() => {
   // Where everything goes. The diagram is centred: each sequence runs down one axis, and a parallel
   // group spreads its branches evenly to both sides of it, then joins them at a circle back on the
   // axis. The lines between steps end in arrows. Returns { w, h, blocks: [{id, kind, x, y, w, h,
-  // lines, open, view}], edges: [{d, kind, live}], joins: [{id, x, y, r, live}], lanes: [{id, x, y,
-  // w, h}] }. An edge is live (drawn moving) while the step it leads to runs.
-  function layout(root, open = new Set()) {
+  // lines, open, prov, detail, tips, view}], edges: [{d, kind, live}], joins: [{id, x, y, r, live}],
+  // lanes: [{id, x, y, w, h}] }. An edge is live (drawn moving) while the step it leads to runs.
+  // `open`: the blocks open; `provOpen`: those opened from their ⧉ copied mark, which show only
+  // what was copied (`prov`).
+  function layout(root, open = new Set(), provOpen = new Set()) {
     const out = { blocks: [], edges: [], joins: [], lanes: [], w: 0, h: 0 };
     const A = L.BW / 2;
     const edge = (d, kind, live) => out.edges.push({ d, kind, live: !!live });
@@ -456,8 +579,11 @@ const Flow = (() => {
     // `out` (where the line from it starts), its bottom, and whether its last step still runs.
     function place(node, ax, y) {
       if (node.type === 'block') {
-        const isOpen = open.has(node.id), h = blockHeight(node, isOpen), live = node.view.status === 'running';
-        out.blocks.push({ id: node.id, kind: node.kind, x: ax - A, y, w: L.BW, h, lines: textLines(node, isOpen), open: isOpen, view: node.view });
+        const v = node.view, prov = provOpen.has(node.id) && !!v.provDetail, isOpen = prov || open.has(node.id);
+        const detail = !isOpen ? [] : prov ? v.provDetail : v.detail, tips = prov ? v.provDetailTips : v.detailTips;
+        const h = blockHeight(node, isOpen, detail), live = v.status === 'running';
+        out.blocks.push({ id: node.id, kind: node.kind, x: ax - A, y, w: L.BW, h, lines: textLines(node, isOpen), open: isOpen, prov, detail,
+          tips: detail.length ? tips : undefined, view: v });
         return { tops: [{ x: ax, y, live }], out: { x: ax, y: y + h }, bottom: y + h, running: live };
       }
       if (node.type === 'wait') return { tops: [{ x: ax, y, live: node.running }], out: { x: ax, y }, bottom: y, running: node.running, wait: true };
@@ -894,7 +1020,7 @@ const Flow = (() => {
   }
 
   // ------------------------------------------------------------ drawing
-  const F = { sid: null, open: new Set(), sig: '', bound: false, side: false, model: null, notes: new Map(), info: null };
+  const F = { sid: null, open: new Set(), provOpen: new Set(), sig: '', bound: false, side: false, model: null, notes: new Map(), info: null };
   try { F.side = localStorage.getItem(SIDE_KEY) === '1'; } catch { /* storage disabled: off */ }
 
   function sv(tag, attrs) {
@@ -903,8 +1029,15 @@ const Flow = (() => {
     return e;
   }
 
+  // A block opened from its mark closes on a click anywhere on it.
   function toggle(id) {
-    if (F.open.has(id)) F.open.delete(id); else F.open.add(id);
+    if (F.provOpen.delete(id)) F.open.delete(id);
+    else if (F.open.has(id)) F.open.delete(id); else F.open.add(id);
+    scheduleRender();
+  }
+  // Its ⧉ copied mark opens a block to what was copied into its calls alone, or closes it again.
+  function toggleProv(id) {
+    if (!F.provOpen.delete(id)) { F.provOpen.add(id); F.open.delete(id); }
     scheduleRender();
   }
 
@@ -924,15 +1057,30 @@ const Flow = (() => {
     return bt;
   }
 
+  // The ⧉ copied mark of a block with calls that copied from untrusted content: a button that
+  // shows what was copied, from where, on its own, however many other calls the block holds.
+  function provMark(b) {
+    const v = b.view;
+    if (!v.prov) return null;
+    const m = el('button', { class: 'fb-prov' + (b.prov ? ' on' : ''), text: '⧉ copied', 'aria-pressed': String(b.prov),
+      title: `${v.prov === 1 ? 'A call' : v.prov + ' calls'} of this block hold fragments that also appear in untrusted content their model had. `
+        + `${b.prov ? 'Click to close' : 'Click to show what was copied, from where'}; hover a line for all of it. Evidence of copying, not of cause.` });
+    m.addEventListener('click', ev => { ev.stopPropagation(); toggleProv(b.id); });
+    m.addEventListener('keydown', ev => ev.stopPropagation());
+    return m;
+  }
+
   function blockEl(b) {
     const v = b.view;
     const e = el('div', { class: `fb k-${b.kind} st-${v.status}${b.open ? ' open' : ''}`, 'data-id': b.id, role: 'button', tabindex: '0',
       'aria-expanded': String(b.open), title: v.tip, style: `left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px` },
     el('div', { class: 'fb-h' }, el('span', { class: 'fb-chip', text: v.chip }), el('span', { class: 'fb-t', text: v.title }),
-      v.badge ? el('span', { class: 'fb-n', text: v.badge }) : null, askButton(b)),
+      v.badge ? el('span', { class: 'fb-n', text: v.badge }) : null,
+      provMark(b),
+      askButton(b)),
     b.lines ? el('div', { class: 'fb-x', style: `-webkit-line-clamp:${b.lines};line-clamp:${b.lines};max-height:${b.lines * L.LH}px`, text: v.text }) : null,
     v.foot ? el('div', { class: 'fb-f', text: v.foot }) : null,
-    b.open && v.detail.length ? el('div', { class: 'fb-d' }, v.detail.map(d => el('div', { text: d, title: d }))) : null);
+    b.open && b.detail.length ? el('div', { class: 'fb-d' + (b.prov ? ' prov' : '') }, b.detail.map((d, i) => el('div', { text: d, title: b.tips?.[i] || d }))) : null);
     e.addEventListener('click', () => {
       if (window.getSelection().toString()) return;   // don't toggle when selecting text
       toggle(b.id);
@@ -1013,19 +1161,26 @@ const Flow = (() => {
   // as a session does the first time.
   function leave() { F.sid = null; }
 
-  // Whether the server explains terminal commands (an API key was given): asked once, the first
-  // time the flow is shown; the Explain buttons appear once the answer is in.
+  // Whether the server explains terminal commands (an API key was given), and which tools
+  // provenance checks: asked once, when the page loads (and again when the flow is shown, if that
+  // failed). The Explain buttons and the provenance of calls appear once the answer is in.
   function askInfo() {
     if (F.info) return;
-    F.info = fetch('/api/info').then(r => r.json()).then(info => { S.explain = info.explain || null; if (S.explain) scheduleRender(); })
-      .catch(() => { F.info = null; });
+    F.info = fetch('/api/info').then(r => r.json()).then(info => {
+      S.explain = info.explain || null;
+      S.provSinks = info.provenance?.sinks || null;
+      if (S.provSinks) for (const s of S.sessions.values()) s.dirty = true;
+      if (S.explain || S.provSinks) scheduleRender();
+    }).catch(() => { F.info = null; });
   }
 
   function render(list, sid) {
     bindOnce();
     askInfo();
+    const shown = S.sessions.get(sid);
+    if (shown) wantProv(shown);
     if (sid !== F.sid) {
-      F.sid = sid; F.open.clear(); F.sig = '';
+      F.sid = sid; F.open.clear(); F.provOpen.clear(); F.sig = '';
       const stage = $('fStage'); stage.scrollTop = 0; stage.scrollLeft = 0;
     }
     Graph.updateSessionSelect(list, sid);
@@ -1046,7 +1201,7 @@ const Flow = (() => {
       s.noCost ? 'no cost logged' : fmtCost(s.cost)].join(' · ');
     // The evidence for each block with a note, to tell when what was logged of it changed.
     for (const id of notesOf(sid).keys()) { const b = findBlock(model.root, id); if (b?.view) b.view.ev = evidence(model, id); }
-    const lay = layout(model.root, F.open);
+    const lay = layout(model.root, F.open, F.provOpen);
     const notes = [...notesOf(sid)].map(([id, n]) => [id, n.state, n.open, n.error, n.data, n.acts, n.ev]);
     const sig = JSON.stringify([lay, notes, S.explain]);
     if (sig === F.sig) return;
@@ -1054,6 +1209,6 @@ const Flow = (() => {
     draw(lay);
   }
 
-  return { L, NOTE, MAX_BRANCHES, isSide, counted, steps, build, cluster, parallel, mergeUnits, layout, elbow, blockHeight, textLines, render, leave, toggle,
+  return { L, NOTE, MAX_BRANCHES, isSide, counted, steps, build, cluster, parallel, mergeUnits, layout, elbow, blockHeight, textLines, render, leave, toggle, toggleProv, fitDetail, askInfo,
     isTerminal, peers, statusOf, askFor, explain, dismiss, toggleNote, placeNotes, noteHeight, needsMore, coverage, evidence, outputSources, fnv64, F };
 })();

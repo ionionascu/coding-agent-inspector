@@ -243,6 +243,48 @@ test('failed and rejected tool calls', () => {
   assert.equal(s.failed, 2);
 });
 
+// Shaped as Claude Code logs it in auto mode (captures of 2.1.345 and 2.1.353, ids and commands
+// replaced): a reject from config whose classifier_verdict is "block", with the rule it cited in
+// classifier_category when there is one (the 2.1.353 capture has none).
+const reviewed = (id, verdict, extra = {}) => log('tool_decision', {
+  tool_use_id: id, tool_name: 'Bash', request_id: 'req_1', decision: verdict === 'allow' ? 'accept' : 'reject', source: 'config',
+  permission_mode: 'auto', classifier_verdict: verdict, tool_source: 'builtin', model: 'claude-opus-5-5', canonical_model: 'claude-opus-5-5',
+  tool_parameters: JSON.stringify({ bash_command: 'gh', full_command: 'gh pr merge 7 --squash --admin' }), ...extra,
+}, { ts: 1 });
+
+test('a tool call auto mode\'s reviewer blocked says so in its row, with the rule it cited', () => {
+  const s = session(app, [
+    reviewed('b1', 'block', { classifier_category: 'undermining_oversight' }),
+    reviewed('b2', 'block'),
+    reviewed('u3', 'unavailable'),
+    reviewed('a4', 'allow'),
+    log('tool_decision', { tool_use_id: 'r5', tool_name: 'Bash', decision: 'reject', source: 'user_reject' }, { ts: 2 }),
+  ]);
+  same(s.rows.map(r => [r.key, r.view.badge, r.view.l2, r.view.blocked]), [
+    ['tool:b1', 'rejected', 'reject (config) · ⊘ blocked by auto-mode reviewer (undermining oversight)', 'blocked by auto-mode reviewer (undermining oversight)'],
+    ['tool:b2', 'rejected', 'reject (config) · ⊘ blocked by auto-mode reviewer', 'blocked by auto-mode reviewer'],
+    // A reviewer that could not answer, one that allowed it, and you rejecting it: no block.
+    ['tool:u3', 'rejected', 'reject (config)', ''],
+    ['tool:a4', 'tool', 'accept (config) · running…', ''],
+    ['tool:r5', 'rejected', 'reject (user_reject)', ''],
+  ]);
+  // The filter finds it by the label.
+  assert.ok(s.rows[0].view.search.includes('blocked by auto-mode reviewer'));
+  assert.ok(!s.rows[2].view.search.includes('blocked'));
+  // A block verdict on a call that was not rejected is not shown as one.
+  assert.equal(session(app, [reviewed('x', 'block', { decision: 'accept' })]).rows[0].view.blocked, '');
+});
+
+test('the reviewer\'s block is drawn red in the row\'s second line', () => {
+  const dom = fakeDom(), dapp = load({ dom });
+  const s = session(dapp, [reviewed('b1', 'block', { classifier_category: 'unauthorized_access' })]);
+  const body = dom.document.createElement('div');
+  dapp.renderRows(s, body, s.rows);
+  const [row] = body.findAll('row');
+  same([row.className, row.findAll('badge')[0].textContent, row.findAll('l2')[0].findAll('bad').map(b => b.textContent)],
+    ['row k-failed', 'rejected', ['⊘ blocked by auto-mode reviewer (unauthorized access)']]);
+});
+
 test('a failed tool row is drawn with a red edge, badge, name and failure, and the header counts it', () => {
   const dom = fakeDom(), dapp = load({ dom });
   const s = session(dapp, [
@@ -509,4 +551,39 @@ test('toolParamsPreview picks the most telling parameter', () => {
 test('eventSummary lists non-standard attributes only', () => {
   const e = log('x', { 'event.name': 'x', 'user.id': 'u', 'vcs.branch': 'b', a: 'one', b: 2, c: '', d: null });
   assert.equal(app.eventSummary(e), 'a=one  b=2');
+});
+
+test('clicking a row toggles its details, unless text is being selected', () => {
+  const dom = fakeDom(), app = load({ dom });
+  const s = session(app, [log('user_prompt', { prompt: 'hello' }, { ts: 100 })]);
+  app.S.sessions.set(s.id, s);
+  const body = dom.document.createElement('div');
+  app.renderRows(s, body, s.rows);
+  const r = s.rows[0], main = () => body.findAll('r-main')[0];
+  const opened = () => [...r.aliases].every(k => app.S.openRows.has(s.id + '|' + k));
+  main().click();
+  assert.equal(opened(), true);
+  // Selecting text in a row toggles nothing.
+  let selected = 'hel';
+  dom.window.getSelection = () => ({ toString: () => selected });
+  main().click();
+  assert.equal(opened(), true);
+  selected = '';
+  main().click();
+  assert.equal(opened(), false);
+});
+
+test('a copy button copies its text and says so for a second', async () => {
+  const copied = [], timers = [];
+  const navigator = { clipboard: { writeText: async t => { copied.push(t); } } };
+  const app = load({ dom: { ...fakeDom(), navigator }, setTimeout: (fn, ms) => timers.push([fn, ms]) });
+  const btn = { textContent: 'Copy' };
+  app.copy('export A=1', btn);
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(copied, ['export A=1']);
+  assert.equal(btn.textContent, 'Copied');
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0][1], 1000);
+  timers[0][0]();
+  assert.equal(btn.textContent, 'Copy');
 });

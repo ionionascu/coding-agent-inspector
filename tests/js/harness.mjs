@@ -8,6 +8,13 @@ import { fileURLToPath } from 'node:url';
 
 const assetPath = name => fileURLToPath(new URL(`../../assets/${name}`, import.meta.url));
 const asset = name => fs.readFileSync(assetPath(name), 'utf8');
+// Each script is compiled once and run in every page loaded: its functions are then shared, so coverage
+// counts what any test ran. (Compiled again for each page, only one copy of a file is measured.)
+const compiled = new Map();
+function script(name, code) {
+  if (!compiled.has(name)) compiled.set(name, new vm.Script(code(), { filename: assetPath(name) }));
+  return compiled.get(name);
+}
 
 // Any property, call or `new` gives another stub; assignments are accepted and ignored.
 function stub() {
@@ -103,10 +110,17 @@ export function fakeDom() {
 // `fetch` answers the page's requests (default: never), e.g. /api/events/<id> for full events.
 // `hash` is the page's address after #, as it is when the page loads (default: the list).
 // `dom` replaces the stubbed document and window (see fakeDom).
-export function load({ now, fetch, hash = '', dom } = {}) {
-  const html = asset('index.html');
-  const inline = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
-  if (inline.length !== 1) throw new Error(`expected one inline script in index.html, found ${inline.length}`);
+// `setTimeout` replaces the stub that never calls back, e.g. to run a timer when a test says.
+export function load({ now, fetch, hash = '', dom, setTimeout } = {}) {
+  // The inline script, after the page above it blanked out (its line breaks kept): coverage reads
+  // offsets in the script as offsets in assets/index.html, so they must be the same.
+  const page = () => {
+    const html = asset('index.html');
+    const inline = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    if (inline.length !== 1) throw new Error(`expected one inline script in index.html, found ${inline.length}`);
+    const start = inline[0].index + '<script>'.length;
+    return html.slice(0, start).replace(/[^\n]/g, ' ') + inline[0][1];
+  };
   const ctx = vm.createContext({
     console,
     document: stub(), window: stub(), navigator: stub(), localStorage: stub(),
@@ -114,18 +128,16 @@ export function load({ now, fetch, hash = '', dom } = {}) {
     WebSocket: class { close() {} },
     fetch: fetch ?? (() => new Promise(() => {})),
     requestAnimationFrame: () => 0,
-    setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {},
+    setInterval: () => 0, setTimeout: setTimeout ?? (() => 0), clearTimeout: () => {},
     ...dom,
   });
   if (now != null) vm.runInContext(`Date.now = () => ${now};`, ctx);
-  vm.runInContext(asset('codex.js'), ctx, { filename: assetPath('codex.js') });
-  vm.runInContext(asset('graph.js'), ctx, { filename: assetPath('graph.js') });
-  vm.runInContext(asset('flow.js'), ctx, { filename: assetPath('flow.js') });
-  vm.runInContext(inline[0], ctx, { filename: assetPath('index.html') });
+  for (const name of ['codex.js', 'graph.js', 'flow.js']) script(name, () => asset(name)).runInContext(ctx);
+  script('index.html', page).runInContext(ctx);
   // Top-level const/let/function declarations of both scripts.
   return vm.runInContext(`({ S, PAGE_SIZE, parseRoute, addEvents, buildSession, listPage, showMore, renderRows, rowView, rowVisible, refusalInfo, toolParamsPreview, eventSummary,
-    fmtTok, fmtCost, fmtDur, oneLine, tryJson, stripReminders, baseModel, agentOf, renderSessionHead, fetchFull, overviewTab, rawTab, rootThread, renderStats, renderMore, visualView, visualHref, render,
-    linkRows, linkCell, jumpToRow, Codex, Graph, Flow })`, ctx);
+    fmtTok, fmtCost, fmtDur, oneLine, tryJson, stripReminders, baseModel, agentOf, renderSessionHead, fetchFull, overviewTab, responseTab, streamGapText, provMatchCounts, provMoreSources, rawTab, rootThread, renderStats, renderMore, visualView, visualHref, render,
+    linkRows, linkCell, jumpToRow, toolProvenance, wantProv, flushProv, forgetProv, staleProv, ranWith, rejectedNews, provSection, provAlso, rowSig, copy, Codex, Graph, Flow })`, ctx);
 }
 
 // ------------------------------------------------------------------ event builders

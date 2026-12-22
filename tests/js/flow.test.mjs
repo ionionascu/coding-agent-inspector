@@ -202,6 +202,27 @@ test('a failed or rejected tool call marks its block', () => {
   assert.match(blocks(lost.root)[2].view.detail[0], / · Bash: ls$/);
 });
 
+test('a tool call auto mode\'s reviewer blocked says so in its block', () => {
+  // Shaped as Claude Code logs it in auto mode (captures of 2.1.345 and 2.1.353, ids and commands
+  // replaced): classifier_verdict "block" on a reject from config, the rule cited when there is one.
+  const blockedCall = (s, id, cmd, extra = {}) => log('tool_decision', { request_id: 'r1', tool_use_id: id, tool_name: 'Bash', decision: 'reject', source: 'config',
+    permission_mode: 'auto', classifier_verdict: 'block', tool_parameters: JSON.stringify({ full_command: cmd }), ...extra }, { ts: T(s) });
+  const one = flow([prompt(0, 'go'), call(2, 'r1'), blockedCall(3, 'b1', 'gh pr merge 7 --admin', { classifier_category: 'undermining_oversight' })]);
+  const b = find(one, 't:b1');
+  assert.equal(b.view.status, 'failed');
+  assert.equal(b.view.foot, '1 call · 1 blocked by auto-mode reviewer');
+  assert.match(b.view.detail[0], /⊘ Bash: gh pr merge 7 --admin · blocked by auto-mode reviewer \(undermining oversight\)$/);
+  // Beside a call you rejected and one whose reviewer could not answer, each is counted for what it is.
+  const mixed = flow([prompt(0, 'go'), call(2, 'r1'),
+    blockedCall(3, 'b1', 'rm -rf build'),
+    log('tool_decision', { request_id: 'r1', tool_use_id: 'b2', tool_name: 'Bash', decision: 'reject', source: 'user_reject', tool_parameters: '{"full_command":"ls"}' }, { ts: T(3) }),
+    blockedCall(3, 'b3', 'pwd', { classifier_verdict: 'unavailable' })]);
+  const m = blocks(mixed.root).filter(x => x.kind === 'tool');
+  assert.equal(m.length, 1);
+  assert.equal(m[0].view.foot, '3 calls · 2 rejected · 1 blocked by auto-mode reviewer');
+  same(m[0].view.detail.map(l => l.endsWith(' · blocked by auto-mode reviewer')), [true, false, false]);
+});
+
 test('a failed model call says why, and counts as failed', () => {
   const m = flow([prompt(0, 'go'), log('api_error', { request_id: 'e1', model: OPUS, status_code: 529, error: 'overloaded', duration_ms: 500, query_source: 'repl_main_thread' }, { ts: T(2) }), call(5, 'r1')]);
   const think = blocks(m.root)[1];
@@ -212,6 +233,12 @@ test('a failed model call says why, and counts as failed', () => {
   const alone = flow([prompt(0, 'go'), log('api_error', { request_id: 'e1', model: OPUS, error: 'overloaded', query_source: 'repl_main_thread' }, { ts: T(2) })]);
   assert.equal(blocks(alone.root)[1].view.text, '✗ overloaded');
   assert.equal(blocks(alone.root)[1].view.status, 'failed');
+  // One that failed before it had a request id (a connection error): a call of its own all the same.
+  const err = log('api_error', { model: OPUS, error: 'Connection error.', query_source: 'repl_main_thread' }, { ts: T(2) });
+  const lost = blocks(flow([prompt(0, 'go'), err]).root)[1];
+  assert.equal(lost.kind, 'model');
+  assert.equal(lost.id, 'm:ev' + err.id);
+  assert.equal(lost.view.text, '✗ Connection error.');
 });
 
 test('a prompt logged as prompt_text, and /quit without a command source, read as usual', () => {

@@ -47,10 +47,11 @@ jobs:
         run: cargo install cargo-llvm-cov --version "$LLVM_COV_VERSION" --locked
       - run: test "$(cargo llvm-cov --version)" = "cargo-llvm-cov $LLVM_COV_VERSION"
       - run: cargo llvm-cov --locked --summary-only --fail-under-lines 95
+      # The export's provenance test runs the binary (llvm-cov builds into a folder of its own).
+      - run: cargo build --locked
       - run: node --test --experimental-test-coverage tests/js/*.test.mjs
       - name: Test the live UI in Chrome
         run: |
-          cargo build --locked
           CHROME="$(command -v google-chrome)"
           test -x "$CHROME"
           export CHROME
