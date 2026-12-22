@@ -925,6 +925,44 @@ test('a call Claude Code reports as cut off or stopped is marked live in the lis
   assert.deepEqual(page.errors, []);
 });
 
+test('a model call its model refused stands out live in the graph and the flow, also when only its response body says so', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  // As a caller that logs no api_refusal sends it: the response body's stop_reason and stop_details.
+  // Dated before the sessions of the tests that follow, which look for theirs among the 20 newest.
+  const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-refused', model = 'claude-sonnet-5-5', now = Date.now() - 90000;
+  fs.mkdirSync(raw, { recursive: true });
+  const file = (name, v) => { fs.writeFileSync(path.join(raw, name), JSON.stringify(v)); return path.join(raw, name); };
+  const a = { request_body_id: 'rf1', model, query_source: 'main' };
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'find the list' }),
+    rec(sid, 'api_request_body', now - 29000, { ...a, body_ref: file('rf1.request.json', { model, system: '', messages: [{ role: 'user', content: 'find the list' }] }) }));
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
+  const icon = `document.querySelector('#gNodes > g[data-key="model:${model}"]')`;
+  await waitFor(`!!${icon}`, 'the model icon');
+  assert.equal(await page.evaluate(`${icon}.classList.contains('f-refused')`), false, 'not refused while it waits');
+  // The refusal arrives: the model's icon gets a red ring and a no-entry badge, its arrow turns red.
+  await post(rec(sid, 'api_response_body', now - 28000, { ...a, request_id: 'rq-rf1', body_ref: file('rf1.response.json', { id: 'msg_rf1', model, role: 'assistant',
+      content: [{ type: 'thinking', thinking: 'The', signature: 'sig' }], stop_reason: 'refusal',
+      stop_details: { type: 'refusal', category: 'cyber', explanation: 'Cyber safeguards flagged this message.' } }) }),
+    rec(sid, 'api_request', now - 28000, { model, query_source: 'main', request_id: 'rq-rf1', cost_usd: 0.0016, input_tokens: 4, output_tokens: 2, duration_ms: 900 }));
+  await waitFor(`${icon}?.classList.contains('f-refused')`, 'the refused model icon');
+  assert.ok(await page.evaluate(`!!${icon}.querySelector('.refused-ring') && !!${icon}.querySelector('.badge-dot.refused')`));
+  assert.equal(await page.evaluate(`getComputedStyle(${icon}.querySelector('.refused-ring')).stroke`),
+    await page.evaluate(`getComputedStyle(document.querySelector('#mk-refused path')).fill`), 'the ring is red');
+  assert.match(await page.evaluate(`[...${icon}.querySelectorAll('.sub')].map(t => t.textContent).join(' | ')`), /^1 call · \$0\.0016 \| 🚫 1 refused$/);
+  const arrow = `document.querySelector('#gEdges path.e-mout')`;
+  await waitFor(`${arrow}?.classList.contains('refused')`, 'the red arrow');
+  assert.equal(await page.evaluate(`${arrow}.getAttribute('marker-end')`), 'url(#mk-refused)');
+
+  // The flow: its thinking step reads as refused, in red, with the category and the explanation.
+  await page.evaluate(`location.hash = '#/flow/${sid}'`);
+  const block = `document.querySelector('#fCanvas .fb.k-model')`;
+  await waitFor(`${block}?.classList.contains('st-refused')`, 'the refused step');
+  assert.equal(await page.evaluate(`${block}.querySelector('.fb-chip').textContent`), 'refused');
+  assert.match(await page.evaluate(`${block}.querySelector('.fb-x').textContent`), /^🚫 refused by Sonnet 5\.5 · cyber: Cyber safeguards flagged this message\.$/);
+  await page.evaluate(`location.hash = '#/'`);
+  assert.deepEqual(page.errors, []);
+});
+
 test('a failed tool call stands out in the list: red badge, edge, name and failure, with its exit code, live', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   // Claude Code 2.1.339 logs a command that exits non-zero as "Shell command failed"; the next
   // request's body gives its exit code.

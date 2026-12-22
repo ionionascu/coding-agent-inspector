@@ -238,6 +238,10 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
 .gn.st-failed .body { stroke: var(--red) !important; }
 .gn .spin { fill: none; stroke-width: 2; stroke-dasharray: 10 8; animation: gspin 2.4s linear infinite; }
 .gn .badge-dot.done { fill: var(--green); } .gn .badge-dot.failed { fill: var(--red); }
+/* A model that refused a call: a red ring and a no-entry badge; refused, then answered by a fallback: a yellow badge. */
+.gn .refused-ring { fill: none; stroke: var(--red); stroke-width: 3; }
+.gn .badge-dot.refused { fill: var(--red); stroke: var(--bg); stroke-width: 1.5; } .gn .badge-bar { fill: #fff; }
+.gn .badge-dot.fallback { fill: var(--yellow); stroke: var(--bg); stroke-width: 1.5; }
 .gn .badge-txt { fill: #fff; font-size: 10px; font-weight: 700; text-anchor: middle; }
 .gn.appear { animation: gappear .6s ease-out; }
 @keyframes gspin { to { stroke-dashoffset: -72; } }
@@ -248,6 +252,7 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
 .e-mout { stroke: var(--accent); } .e-min { stroke: var(--green); }
 .e-tout { stroke: var(--purple); } .e-tin { stroke: var(--cyan); } .e-tin.has-fail { stroke: color-mix(in srgb, var(--cyan) 55%, var(--red)); }
 .e-tout.rej { stroke: color-mix(in srgb, var(--purple) 45%, var(--red)); }
+.e-mout.refused { stroke: var(--red); } .e-mout.some-refused { stroke: color-mix(in srgb, var(--accent) 45%, var(--red)); }
 .e-spawn { stroke: var(--yellow); } .e-join { stroke: var(--yellow); stroke-dasharray: 2 5; }
 .e-user, .e-reply { stroke: var(--you); }
 .e-shell { stroke: var(--muted); stroke-dasharray: 9 3 2 3; }
@@ -256,7 +261,7 @@ body.route-graph #setup { flex: none; max-height: 40vh; overflow: auto; }   /* l
 .edge.live.pulse { animation: gdash .7s linear infinite, gpulse 1.6s ease-out; }
 @keyframes gdash { to { stroke-dashoffset: -13; } }
 @keyframes gpulse { 0% { opacity: 1; filter: drop-shadow(0 0 5px currentColor); stroke-width: 7; } 100% { opacity: .85; } }
-.mk-mout { fill: var(--accent); } .mk-min { fill: var(--green); } .mk-tout { fill: var(--purple); } .mk-tin { fill: var(--cyan); }
+.mk-mout { fill: var(--accent); } .mk-refused { fill: var(--red); } .mk-min { fill: var(--green); } .mk-tout { fill: var(--purple); } .mk-tin { fill: var(--cyan); }
 .mk-spawn, .mk-join { fill: var(--yellow); } .mk-user, .mk-reply { fill: var(--you); } .mk-shell { fill: var(--muted); }
 .elbl { font: 11px var(--mono); text-anchor: middle; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; pointer-events: visiblePainted; }
 .elbl .l1 { fill: var(--text); font-weight: 600; }
@@ -300,6 +305,9 @@ body.route-flow #gStage, body.route-flow .graph-only, body:not(.route-flow) #fSt
 .fb.st-running { box-shadow: 0 0 0 1px var(--accent), 0 0 10px color-mix(in srgb, var(--accent) 35%, transparent); }
 .fb.st-failed { border-color: var(--red); }
 .fb.st-warn .fb-f, .fb.st-failed .fb-f { color: var(--red); }
+/* Model calls their model refused: a red block with a REFUSED chip. */
+.fb.st-refused { --k: var(--red); border-color: var(--red); background: color-mix(in srgb, var(--red) 10%, var(--panel)); }
+.fb.st-refused .fb-f, .fb.st-refused .fb-x { color: var(--red); }
 .fb-h { display: flex; align-items: center; gap: 6px; height: 20px; white-space: nowrap; }
 .fb-chip { flex: none; font-size: 9.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--k); }
 .fb-t { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
@@ -395,6 +403,7 @@ body.route-flow #gStage, body.route-flow .graph-only, body:not(.route-flow) #fSt
     <svg id="gSvg" xmlns="http://www.w3.org/2000/svg">
       <defs>
         <marker id="mk-mout" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-mout" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="mk-refused" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-refused" d="M0 0L10 5L0 10z"/></marker>
         <marker id="mk-min" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-min" d="M0 0L10 5L0 10z"/></marker>
         <marker id="mk-tout" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-tout" d="M0 0L10 5L0 10z"/></marker>
         <marker id="mk-tin" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-tin" d="M0 0L10 5L0 10z"/></marker>
