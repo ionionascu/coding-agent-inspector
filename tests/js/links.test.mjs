@@ -271,7 +271,7 @@ test('a row redraws when only another row\'s event changes its links', () => {
   assert.notEqual(body.children[3], before);
 });
 
-test('clicking a tag goes to its call without opening the row it sits in; a hidden call is not gone to', () => {
+test('clicking a tag goes to its call without opening the row it sits in, also when the filter hid it', () => {
   const dom = fakeDom(), app = load({ now: NOW, dom });
   const s = session(app, loop());
   app.S.sessions.set(s.id, s);
@@ -284,11 +284,14 @@ test('clicking a tag goes to its call without opening the row it sits in; a hidd
   assert.ok(stopped, 'the row under the tag does not toggle');
   assert.ok(target.classList.contains('flash'));
   assert.equal(app.S.openRows.size, 0);
-  // Filtered out, the call is no longer drawn: its tag goes nowhere.
+  // Filtered out, the call is drawn again for its tag (see provenance.test.mjs); a key of no row,
+  // or none, goes nowhere.
   app.renderRows(s, body, s.rows.filter(r => r.key !== 'api:rb:rb2'));
-  assert.equal(app.jumpToRow(s, 'api:rb:rb2'), false);
+  assert.equal(app.jumpToRow(s, 'api:rb:rb2'), true);
   assert.equal(app.jumpToRow(s, 'api:rb:rb1'), true);
+  assert.equal(app.jumpToRow(s, 'api:rb:nope'), false);
   assert.equal(app.jumpToRow(s, undefined), false);
+  assert.equal(app.S.revealed.size, 1);
 });
 
 test('clicking a turn tag goes to the prompt of the turn', () => {

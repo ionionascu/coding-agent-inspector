@@ -209,7 +209,8 @@ const Graph = (() => {
     for (const sp of spans) {
       const p = sp.span?.parent_span_id;
       if (p) { if (!kids.has(p)) kids.set(p, []); kids.get(p).push(sp); }
-      if (sp.name === 'claude_code.tool.execution' && sp.attrs?.tool_use_id) execs.set(sp.attrs.tool_use_id, sp);
+      const tid = spanToolId(sp);
+      if (sp.name === 'claude_code.tool.execution' && tid) execs.set(tid, sp);
     }
     const out = logs.slice();
     // `truncated` and `has_payload` stay, so the full span can still be fetched (fetchFull).
@@ -220,23 +221,26 @@ const Graph = (() => {
         if ((a.request_id && rqs.has(a.request_id)) || (a.client_request_id && rqs.has(a.client_request_id))) continue;
         const failed = a.success != null ? !truthy(a.success) : (spanFailed(sp) || a.error != null);
         add(sp, failed ? 'api_error' : 'api_request', end, a);
-      } else if (sp.name === 'claude_code.tool' && a.tool_use_id && !resulted.has(a.tool_use_id)) {
+      } else if (sp.name === 'claude_code.tool' && spanToolId(sp) && !resulted.has(spanToolId(sp))) {
+        // A span may name its call by gen_ai.tool.call.id alone (P32 in docs/provenance-review.md):
+        // what it supplies names the call by tool_use_id, as a log would.
+        const tid = spanToolId(sp);
         // A logged result settles the call. Without one, the ended span still carries the
         // outcome, also when the decision itself was logged (the decision log then wins).
         const ch = kids.get(sp.span?.span_id) || [];
-        const ex = ch.find(k => k.name === 'claude_code.tool.execution') || execs.get(a.tool_use_id);
+        const ex = ch.find(k => k.name === 'claude_code.tool.execution') || execs.get(tid);
         const bl = ch.find(k => k.name === 'claude_code.tool.blocked_on_user');
         const params = {};
         for (const k of ['full_command', 'file_path', 'skill_name', 'subagent_type']) if (a[k] != null) params[k] = a[k];
-        const base = { ...a, tool_parameters: JSON.stringify(params) };
-        const dl = decided.get(a.tool_use_id);
+        const base = { ...a, tool_use_id: tid, tool_parameters: JSON.stringify(params) };
+        const dl = decided.get(tid);
         const rejected = dl ? dl.attrs.decision === 'reject' : !!(bl?.attrs?.decision && bl.attrs.decision !== 'accept');
         if (!dl) add(sp, 'tool_decision', sp.ts_ms, { ...base, decision: rejected ? 'reject' : 'accept' });
         if (!rejected) {
           const ea = ex?.attrs || {};
           const ok = ea.success != null ? truthy(ea.success) : !(spanFailed(ex || sp) || ea.error);
           // The logged decision has the full tool_parameters; the span's subset must not replace them.
-          add(sp, 'tool_result', end, { ...(dl ? a : base), success: ok, duration_ms: ea.duration_ms ?? a.duration_ms, error: ea.error });
+          add(sp, 'tool_result', end, { ...(dl ? { ...a, tool_use_id: tid } : base), success: ok, duration_ms: ea.duration_ms ?? a.duration_ms, error: ea.error });
         }
       } else if (sp.name === 'claude_code.interaction') {
         const pid = a['prompt.id'];
@@ -245,6 +249,13 @@ const Graph = (() => {
       }
     }
     return out.sort((x, y) => x.ts_ms - y.ts_ms);
+  }
+
+  // The call a tool span names: its tool_use_id, else its gen_ai.tool.call.id (as the server's
+  // run_call reads it).
+  function spanToolId(sp) {
+    const a = sp.attrs || {};
+    return (typeof a.tool_use_id === 'string' && a.tool_use_id) || (typeof a['gen_ai.tool.call.id'] === 'string' && a['gen_ai.tool.call.id']) || null;
   }
 
   // The latest calls of an arrow, one per line, for its tooltip.
@@ -1602,18 +1613,27 @@ const Graph = (() => {
     }
     const inBox = (c, r) => c >= box.c0 && c <= box.c1 && r >= box.r0 && r <= box.r1;
     // Snap to the grid; a cell outside the box or taken sends the node to the nearest free one.
+    // The search goes ring by ring around the cell, from the first ring that reaches the box,
+    // and visits only the part of each ring inside the box: an icon dragged far away (auto-arrange
+    // turned back on starts from where icons were dragged) costs no more than one beside the box.
     nodes.forEach((n, i) => {
       if (!placed(i)) return;
       const [fc, fr] = fcell[i];
       let c = Math.round(fc), r = Math.round(fr);
       if (at.has(ck(c, r)) || !inBox(c, r)) {
         let bestD = Infinity, bc = c, br = r;
-        const far = Math.max(box.c1 - box.c0, box.r1 - box.r0) + Math.abs(c - box.c0) + Math.abs(r - box.r0) + 2;
-        for (let rad = 1; rad <= far && (bestD === Infinity || rad <= Math.ceil(Math.sqrt(bestD)) + 1); rad++) {
-          for (let dc = -rad; dc <= rad; dc++) for (let dr = -rad; dr <= rad; dr++) {
-            if (Math.max(Math.abs(dc), Math.abs(dr)) !== rad || at.has(ck(c + dc, r + dr)) || !inBox(c + dc, r + dr)) continue;
-            const d = (c + dc - fc) ** 2 + (r + dr - fr) ** 2;
-            if (d < bestD - 1e-9) { bestD = d; bc = c + dc; br = r + dr; }
+        const dc0 = box.c0 - c, dc1 = box.c1 - c, dr0 = box.r0 - r, dr1 = box.r1 - r;
+        const near = Math.max(dc0, -dc1, dr0, -dr1, 1), far = Math.max(-dc0, dc1, -dr0, dr1);
+        const visit = (dc, dr) => {
+          if (at.has(ck(c + dc, r + dr))) return;
+          const d = (c + dc - fc) ** 2 + (r + dr - fr) ** 2;
+          if (d < bestD - 1e-9) { bestD = d; bc = c + dc; br = r + dr; }
+        };
+        // Cells in the order of a full scan of each ring: column, then row.
+        for (let rad = near; rad <= far && (bestD === Infinity || rad <= Math.ceil(Math.sqrt(bestD)) + 1); rad++) {
+          for (let dc = Math.max(-rad, dc0); dc <= Math.min(rad, dc1); dc++) {
+            if (Math.abs(dc) === rad) for (let dr = Math.max(-rad, dr0); dr <= Math.min(rad, dr1); dr++) visit(dc, dr);
+            else for (const dr of [-rad, rad]) if (dr >= dr0 && dr <= dr1) visit(dc, dr);
           }
         }
         c = bc; r = br;

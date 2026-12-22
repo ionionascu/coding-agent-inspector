@@ -233,6 +233,12 @@ test('a failed model call says why, and counts as failed', () => {
   const alone = flow([prompt(0, 'go'), log('api_error', { request_id: 'e1', model: OPUS, error: 'overloaded', query_source: 'repl_main_thread' }, { ts: T(2) })]);
   assert.equal(blocks(alone.root)[1].view.text, '✗ overloaded');
   assert.equal(blocks(alone.root)[1].view.status, 'failed');
+  // One that failed before it had a request id (a connection error): a call of its own all the same.
+  const err = log('api_error', { model: OPUS, error: 'Connection error.', query_source: 'repl_main_thread' }, { ts: T(2) });
+  const lost = blocks(flow([prompt(0, 'go'), err]).root)[1];
+  assert.equal(lost.kind, 'model');
+  assert.equal(lost.id, 'm:ev' + err.id);
+  assert.equal(lost.view.text, '✗ Connection error.');
 });
 
 test('a prompt logged as prompt_text, and /quit without a command source, read as usual', () => {

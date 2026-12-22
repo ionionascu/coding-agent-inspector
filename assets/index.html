@@ -116,6 +116,8 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .s-totals .refused b, .s-totals .refused { color: var(--red); } .s-totals .fellback b, .s-totals .fellback { color: var(--yellow); }
 .callout { border: 1px solid var(--border); border-left: 4px solid var(--red); border-radius: 6px; padding: 8px 10px; margin: 4px 0 12px; background: var(--panel); }
 .callout.fallback { border-left-color: var(--yellow); }
+/* A response stream whose block indices leave a gap: the inspector's finding, not an error the agent logged. */
+.callout.stream-gap { border-left-color: var(--yellow); border-left-style: dashed; } .callout.stream-gap .ct { color: var(--yellow); }
 .callout .ct { font-weight: 600; margin-bottom: 4px; }
 .callout.refused .ct { color: var(--red); } .callout.fallback .ct { color: var(--yellow); }
 .block.fallback { border-left: 3px solid var(--yellow); padding-left: 8px; }
@@ -130,7 +132,8 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .prov-box .ct { font-weight: 600; margin-bottom: 4px; color: var(--yellow); } .prov-box.quiet .ct { color: var(--muted); }
 .prov-box .pm { margin: 4px 0; } .prov-box code { font-family: var(--mono); word-break: break-all; }
 .prov-box .weak { color: var(--muted); } .prov-box .lk-tag { cursor: pointer; }
-.fb-prov { flex: none; font-size: 10.5px; padding: 0 5px; border-radius: 3px; color: var(--yellow); border: 1px solid var(--yellow); margin-left: 4px; }
+.fb-prov { flex: none; font: inherit; font-size: 10.5px; line-height: 15px; padding: 0 5px; border-radius: 3px; color: var(--yellow); border: 1px solid var(--yellow); margin-left: 4px; background: none; cursor: pointer; }
+.fb-prov:hover, .fb-prov.on { background: color-mix(in srgb, var(--yellow) 18%, transparent); }
 .toolname { font-family: var(--mono); color: var(--purple); } .toolname.bad { color: var(--red); }
 
 .r-detail { padding: 6px 12px 14px 12px; border-top: 1px dashed var(--border); background: var(--bg); }
@@ -439,6 +442,7 @@ const S = {
   tabs: new Map(),            // row key -> active tab
   full: new Map(),            // id -> full event (promise or value)
   q: '', showSpans: false, showAll: false, live: false,
+  revealed: new Set(),        // sid|row key: rows a click on a tag showed though the filter hides them (see jumpToRow)
   limit: 20,                  // the list shows at most this many sessions (newest first); "Show more" raises it
   threadParent: new Map(),    // Codex subagent thread -> the thread that spawned it (see addEvents)
   msgThread: new Map(),       // Codex message (communication_id) -> the session its send was filed under
@@ -448,7 +452,10 @@ const S = {
   provAsked: new Set(),       // response body event ids asked about, no answer yet
   provStale: new Map(),       // of those, ids whose session got news since -> { body: a body arrived (an incomplete answer is dropped), ran: tool calls that ran (an answer about one is dropped) }
   provTries: new Map(),       // response body event id -> failed asks so far (see retryProv)
+  provOwner: new Map(),       // response body event id -> the session whose calls read its answer (see buildSession)
   provSinks: null,            // { tools, prefixes }: the tools provenance checks, from /api/info
+  toolSpans: new Map(),       // span id of a claude_code.tool span -> its tool call's id (see rejectedNews)
+  blockedSpans: new Set(),    // span ids of tool spans whose permission child did not accept the call
 };
 const PAGE_SIZE = 20;
 const sessEls = new Map();    // sid -> {el, head, body}
@@ -517,6 +524,8 @@ function addEvents(list) {
     if (e.kind === 'log' && (e.name === 'api_request_body' || e.name === 'api_response_body')) newsOf(s).body = true;
     const ran = ranWith(e);
     if (ran) newsOf(s).ran.push(ran);
+    const decided = rejectedNews(e);
+    if (decided && decided !== ran) newsOf(s).ran.push(decided);
   }
   // Provenance read before a body of its context arrived, or before a call it names ran, is read
   // again (see staleProv).
@@ -601,8 +610,12 @@ function buildSession(s) {
       const rb = a.request_body_id || rq2rb.get(a.request_id);
       key = rb ? 'api:rb:' + rb : (a.request_id ? 'api:rq:' + a.request_id : null);
       type = 'api';
-    } else if ((!isSpan && TOOL_EVENTS.has(e.name)) || (isSpan && a.tool_use_id && e.name.startsWith('claude_code.tool'))) {
+    } else if (!isSpan && TOOL_EVENTS.has(e.name)) {
       key = a.tool_use_id ? 'tool:' + a.tool_use_id : null; type = 'tool';
+    } else if (isSpan && e.name.startsWith('claude_code.tool') && (a.tool_use_id || a['gen_ai.tool.call.id'])) {
+      // A tool span may name its call by gen_ai.tool.call.id alone (as the server's run_call
+      // reads it): it joins that call's row all the same (P32 in docs/provenance-review.md).
+      key = 'tool:' + (a.tool_use_id || a['gen_ai.tool.call.id']); type = 'tool';
     } else if (!isSpan && e.name === 'user_prompt') type = 'prompt';
     else type = isSpan ? 'span' : 'event';
     // A span that belongs to an API or tool call makes that row even when no log event records the call.
@@ -620,7 +633,34 @@ function buildSession(s) {
       if (a.request_body_id) row.aliases.add('api:rb:' + a.request_body_id);
     }
   }
+  // A call provenance checks that a response body lists but no tool event names (its logs lost,
+  // say) still gets its row, with what its model asked for and whether that was copied: whether
+  // it ran is unknown (P32 in docs/provenance-review.md). It holds no event: the first log or span
+  // that names it later makes it an ordinary tool row under the same key, so nothing is counted
+  // twice. The first response to list an id is the one that asked for it, as toolCallers reads it.
+  for (const r of [...rows]) {
+    if (r.type !== 'api') continue;
+    for (const e of r.events) {
+      if (e.name !== 'api_response_body' || e.kind !== 'log') continue;
+      for (const t of e.summary?.tool_uses || []) {
+        const key = typeof t?.id === 'string' && t.id ? 'tool:' + t.id : null;
+        if (!key || byKey.has(key) || !isSinkTool(typeof t.name === 'string' ? t.name : '')) continue;
+        const row = { key, type: 'tool', events: [], ts: e.ts_ms, aliases: new Set([key]), proposal: { name: t.name, input: t.input, resp: e } };
+        byKey.set(key, row); rows.push(row);
+      }
+    }
+  }
   rows.sort((x, y) => x.ts - y.ts);
+  // The permission child of a tool span (claude_code.tool.blocked_on_user) names no call: found by
+  // its parent span, it tells a call with no logged decision rejected, as the graph reads it
+  // (rowRejected; P33 in docs/provenance-review.md).
+  const toolBySpan = new Map();
+  for (const r of rows) if (r.type === 'tool') for (const e of r.events) if (e.kind === 'span' && e.name === 'claude_code.tool' && e.span?.span_id) toolBySpan.set(e.span.span_id, r);
+  for (const e of evs) {
+    if (e.kind !== 'span' || e.name !== 'claude_code.tool.blocked_on_user' || !e.attrs?.decision || e.attrs.decision === 'accept') continue;
+    const r = toolBySpan.get(e.span?.parent_span_id);
+    if (r) r.blocked = e;
+  }
   // The agent that raised an event, as the graph's agentId names it: its agent_id, else the agent
   // of its request (a subagent's tool decision may name none), else, for older Claude Code that
   // names a subagent only by agent.name, that name. '' is the main session.
@@ -686,18 +726,19 @@ function buildSession(s) {
   const exited = Graph.exitedAt(evs);
   // A call whose response the next request of its agent left out: Claude Code discarded it.
   const discarded = Graph.discardedBodies(evs);
-  // Provenance: the response body that asked for each tool call (see toolProvenance).
-  const respOfTool = new Map(), respOfRq = new Map();
-  for (const e of evs) {
-    if (e.name !== 'api_response_body' || e.kind !== 'log') continue;
-    if (e.attrs?.request_id && !respOfRq.has(e.attrs.request_id)) respOfRq.set(e.attrs.request_id, e);
-    for (const t of e.summary?.tool_uses || []) if (typeof t?.id === 'string' && !respOfTool.has(t.id)) respOfTool.set(t.id, e);
-  }
+  // Provenance: the call that asked for each tool call, as its call cell names it (see toolProvenance).
+  const callOf = toolCallers(rows);
+  // The answers it read before (P18 in docs/provenance-review.md): only a new one is given its
+  // owner, and only an id it waits for that is neither asked nor queued is handed to wantProv
+  // (s.provNew): one it never waited for, or one whose answer was dropped (outdated, stale or
+  // failed). Building it again after each answer costs no bookkeeping for the calls on their way.
+  const prevResps = s.provOwnedGen === provGen ? s.provResps : null;
+  s.provNew ??= [];
   s.provByTool = new Map(); s.provPending = new Set(); s.provResps = new Set();
   let refused = 0, fellBack = 0, nDiscarded = 0, nFailed = 0, nCutOff = 0, nStopped = 0;
   for (const r of rows) {
     // The agent of the row ('' for the main session), as whoOf names it from its first event that tells.
-    r.who = r.events.map(e => whoOf(e.attrs || {})).find(Boolean) || '';
+    r.who = (r.proposal ? [r.proposal.resp] : r.events).map(e => whoOf(e.attrs || {})).find(Boolean) || '';
     r.bodyError = r.type === 'tool' && r.key.startsWith('tool:') ? bodyErrors.get(r.key.slice(5)) || null : null;
     r.superseded = gone.has(r.key) || toolsOver.has(r.key) || dropped.has(r.key) || cancelled.has(r.key) || retried.has(r.key) || (r.type === 'api' && r.events.some(Codex.interrupted));
     r.interrupted = r.type === 'api' && r.events.some(Codex.interrupted);
@@ -710,10 +751,14 @@ function buildSession(s) {
     // inference: Claude Code itself says the stream broke or that it stopped reading.
     r.endedEarly = r.type === 'api' ? Graph.requestStatus(r.events.find(e => e.name === 'api_request' && e.kind === 'log')?.attrs) : null;
     r.discardedBy = rb && discarded.has(rb) && !r.endedEarly ? 'api:rb:' + discarded.get(rb) : null;
-    r.prov = r.type === 'tool' ? toolProvenance(r, respOfTool, respOfRq, s.provResps) : null;
+    r.prov = r.type === 'tool' ? toolProvenance(r, callOf, s.provResps) : null;
     if (r.prov && r.key.startsWith('tool:')) {
       s.provByTool.set(r.key.slice(5), r.prov);
-      if (r.prov.status === 'pending') s.provPending.add(r.prov.resp);
+      const id = r.prov.resp;
+      if (r.prov.status === 'pending' && !s.provPending.has(id)) {
+        s.provPending.add(id);
+        if (!S.provAsked.has(id) && !provQueue.has(id)) s.provNew.push(id);
+      }
     }
     r.view = rowView(r);
     if (r.view.refusal?.kind === 'refused') refused++;
@@ -723,6 +768,11 @@ function buildSession(s) {
     else if (r.endedEarly === 'cancelled') nStopped++;
     if (r.view.failed) nFailed++;
   }
+  // The answers its calls read are this session's: one that arrives draws it alone (flushProv).
+  for (const id of s.provResps) if (!prevResps?.has(id) && S.provOwner.get(id) !== s) S.provOwner.set(id, s);
+  s.provOwnedGen = provGen;
+  // A session built many times without being asked for keeps no long list: it reads its set whole.
+  if (s.provNew.length > 2 * s.provPending.size + 64) { s.provNew = []; s.provWantedGen = null; }
 
   // session stats
   let cost = 0, priced = false, codex = false, tin = 0, tout = 0, tcr = 0, tcw = 0, prompts = 0, apis = 0, title = null, last = 0, first = Infinity;
@@ -761,6 +811,9 @@ function buildSession(s) {
 }
 
 function first(row, name, kind = 'log') { return row.events.find(e => e.name === name && e.kind === kind); }
+// Whether a tool call was rejected: by its logged decision, else by the permission child of its
+// tool span (row.blocked, see buildSession), as the graph reads them.
+function rowRejected(row) { const d = first(row, 'tool_decision'); return d ? d.attrs?.decision === 'reject' : !!row.blocked; }
 
 // ------------------------------------------------------------------ links between rows
 // Which rows of a session belong together, so the list's call column can show it. Each model call
@@ -779,15 +832,14 @@ function first(row, name, kind = 'log') { return row.events.find(e => e.name ===
 // Run when the session's rows are drawn, not each time it is built, since pairing subagents
 // needs the graph.
 function linkRows(s) {
-  const rows = s.rows, byKey = new Map(), byAlias = new Map();
-  for (const r of rows) { byKey.set(r.key, r); for (const k of r.aliases) byAlias.set(k, r); r.link = {}; }
+  const rows = s.rows, byKey = new Map(), callOf = toolCallers(rows);
+  for (const r of rows) { byKey.set(r.key, r); r.link = {}; }
   const tagKeys = new Map(), apis = rows.filter(r => r.type === 'api');
   let n = 0;
   for (const r of apis) if (!r.events.every(e => e.minor)) { r.link.tag = ++n; tagKeys.set(n, r.key); }
-  // tool_use_id -> the call whose response asked for it; result key -> the calls that sent it back.
-  const askedBy = new Map(), fedBy = new Map();
+  // result key -> the calls that sent it back.
+  const fedBy = new Map();
   for (const r of apis) for (const e of r.events) {
-    if (e.name === 'api_response_body') for (const t of e.summary?.tool_uses || []) if (typeof t?.id === 'string' && !askedBy.has(t.id)) askedBy.set(t.id, r);
     if (e.name === 'api_request_body' && Array.isArray(e.summary?.anchor)) for (const k of e.summary.anchor) {
       if (!fedBy.has(k)) fedBy.set(k, []);
       if (!fedBy.get(k).includes(r)) fedBy.get(k).push(r);
@@ -795,9 +847,8 @@ function linkRows(s) {
   }
   for (const r of rows) {
     if (r.type !== 'tool' || !r.key.startsWith('tool:')) continue;
-    const tid = r.key.slice(5), rid = r.events.map(e => e.attrs?.request_id).find(Boolean);
-    const call = (rid && byAlias.get('api:rq:' + rid)) || askedBy.get(tid);
-    if (call?.type === 'api') r.link.from = call.link.tag;
+    const tid = r.key.slice(5), call = callOf(r);
+    if (call) r.link.from = call.link.tag;
     let fed = fedBy.get(Flow.fnv64('r:' + tid)) || [];
     if (!fed.length && r.events.some(e => e.rawName)) {
       // In the order the events were logged (cmpEv), not by millisecond alone: the request that
@@ -969,6 +1020,8 @@ function eventSummary(e) {
   return parts.join('  ');
 }
 
+// What a tool row says of a call that only the response that asked for it lists (P32).
+const PROPOSAL_ONLY = '? asked for by its model, no tool event logged: whether it ran, and with what input, is unknown';
 function rowView(row) {
   const v = { time: row.ts, badge: row.type, cls: 'b-' + row.type, l1: '', l2: '', model: '', tokens: null, cost: null, dur: null, search: '' };
   if (row.type === 'prompt') {
@@ -1029,27 +1082,31 @@ function rowView(row) {
     const ut = qs.last_user_text ? stripReminders(qs.last_user_text) : '';
     const l2 = [];
     if (qs.n_messages != null) l2.push(`${qs.n_messages} msgs`);
+    // D4: the inspector found the block indices of its saved stream discontinuous.
+    const gap = rs.stream_integrity?.status === 'incomplete';
+    if (gap) l2.push('⚠ incomplete response stream');
     if (qs.last_user_tool_results) l2.push(`${qs.last_user_tool_results} tool result${qs.last_user_tool_results > 1 ? 's' : ''}`);
     if (ut) l2.push('“' + oneLine(ut, 200) + '”');
     v.l2 = l2.join(' · ');
     v.search = tools.join(' ') + ' ' + (rs.text || '') + ' ' + (qs.last_user_text || '') + (rf ? ' refusal ' + (rf.asked || '') + ' ' + (rf.served || '') : '')
-      + (row.endedEarly === 'cancelled' ? ' cancelled' : '');
+      + (row.endedEarly === 'cancelled' ? ' cancelled' : '') + (gap ? ' stream gap' : '');
   } else if (row.type === 'tool') {
     const d = first(row, 'tool_decision'), r = first(row, 'tool_result');
     const a = { ...(d?.attrs || {}), ...(r?.attrs || {}) };
     const sp = row.events.find(e => e.kind === 'span' && e.name === 'claude_code.tool') || row.events.find(e => e.kind === 'span');
     const ex = row.events.find(e => e.kind === 'span' && e.name === 'claude_code.tool.execution');
     const sa = sp?.attrs || {};
-    const name = a.tool_name || sa.tool_name || 'tool';
+    const name = a.tool_name || sa.tool_name || row.proposal?.name || 'tool';
     v.badge = 'tool'; v.tool = name;
-    v.l1 = toolParamsPreview(a) || String(sa.full_command || sa.file_path || sa.skill_name || sa.subagent_type || '');
+    v.l1 = toolParamsPreview(a) || String(sa.full_command || sa.file_path || sa.skill_name || sa.subagent_type || '')
+      || (row.proposal ? toolParamsPreview({ tool_input: row.proposal.input }) : '');
     v.dur = num(a.duration_ms) ?? num(sa.duration_ms);
     const l2 = [];
     // Codex's own word for the decision (approved, denied …); the page reads accept or reject.
     if (d) l2.push(`${d.raw?.attrs?.decision ?? d.attrs.decision ?? ''} (${d.attrs.source ?? d.attrs.decision_source ?? ''})`);
     // The outcome: the logged result, else (unless rejected) the execution span, else what a later
     // request body told the model (row.bodyError, from the server's tool_errors).
-    const rejected = d?.attrs?.decision === 'reject', be = row.bodyError;
+    const rejected = rowRejected(row), be = row.bodyError;
     const outcome = r || (!rejected && ex?.attrs?.success != null ? ex : null);
     const failed = outcome ? String(outcome.attrs.success) !== 'true' : !rejected && !!be;
     // Claude Code logs a command that exits non-zero as "Shell command failed": its exit code is
@@ -1061,6 +1118,8 @@ function rowView(row) {
     if (v.blocked) l2.push('⊘ ' + v.blocked);
     if (outcome || failed) l2.push(failed ? `✗ failed${why ? ': ' + oneLine(why, 160) : ''}` : '✓ success');
     else if (d && !rejected) l2.push(row.superseded ? '∅ no result logged (its agent has already sent its next request)' : row.exited ? '∅ no result logged (the session exited)' : 'running…');
+    // Listed only by the response that asked for it (P32 in docs/provenance-review.md).
+    else if (row.proposal) l2.push(PROPOSAL_ONLY);
     if (r?.attrs?.tool_result_size_bytes != null) l2.push(`${fmtTok(num(r.attrs.tool_result_size_bytes))}B result`);
     v.l2 = l2.join(' · ');
     v.failed = failed || rejected;
@@ -1069,9 +1128,12 @@ function rowView(row) {
     if (v.failed) { v.cls = 'b-error'; v.badge = rejected ? 'rejected' : 'failed'; }
     // Copied from untrusted content (see toolProvenance): a mark on the row, found by "copied".
     v.prov = row.prov?.status === 'copied' ? row.prov.matches.length : 0;
-    // Rewritten before it ran: what its model asked for was copied, what ran holds none of it.
+    // Rewritten before it ran: what its model asked for was copied, what ran holds none of it
+    // (no_match) or could not be checked (not_checked: its reason, so the mark claims nothing).
     v.provAsked = !v.prov && row.prov?.proposed?.status === 'copied' ? row.prov.proposed.matches.length : 0;
+    v.provRanUnknown = v.provAsked && row.prov.status !== 'no_match' ? (PROV_REASON[row.prov.reason] || row.prov.reason || 'unknown reason') : null;
     v.provRewritten = !!row.prov?.proposed;
+    v.provPartial = row.prov?.status === 'copied' && row.prov.completeness === 'partial';
     v.search = name + (v.failed ? ' failed' : '') + (v.prov || v.provAsked ? ' copied' : '');
   } else if (row.type === 'span') {
     const e = row.events[0];
@@ -1104,7 +1166,8 @@ function rowVisible(r) {
   if (r.type === 'span' && !S.showSpans) return false;
   // Minor until minor events are ticked: an event of a minor kind, or any row all of whose events
   // are minor (Codex's own, such as a request outside any conversation).
-  const minor = r.type === 'event' ? MINOR.has(r.events[0].name) || r.events[0].minor : r.events.every(e => e.minor);
+  // A call only its response lists (P32) holds no event, and is no minor row.
+  const minor = r.type === 'event' ? MINOR.has(r.events[0].name) || r.events[0].minor : !r.proposal && r.events.every(e => e.minor);
   if (!S.showAll && minor) return false;
   if (S.q && !r.view.search.includes(S.q)) return false;
   return true;
@@ -1122,7 +1185,8 @@ const isQuiet = s => !S.showAll && s.events.length > 0 && (s.cevents || s.events
 function listPage(list) {
   let matching = 0;
   const items = list.map(s => {
-    const rows = s.rows.filter(rowVisible);
+    if (S.q && provCouldMatch(s)) wantProv(s);
+    const rows = s.rows.filter(r => rowVisible(r) || S.revealed.has(s.id + '|' + r.key));
     const sidMatch = !!S.q && (s.id.toLowerCase().includes(S.q) || (s.title || '').toLowerCase().includes(S.q));
     // A session of nothing but minor events is left out before any search can find it.
     const match = !isQuiet(s) && (!S.q || rows.length > 0 || sidMatch);
@@ -1133,6 +1197,13 @@ function listPage(list) {
   });
   return { items, matching, shown: Math.min(matching, S.limit) };
 }
+
+// Whether the search could find a row of session s once a provenance check still unanswered is in
+// (a call marked copied is found by "copied"). Only drawn sessions ask otherwise (see wantProv): such
+// a session asks now, so the search does not leave out a session whose checks no one asked for. It
+// is listed once the answer shows it matches.
+const provCouldMatch = s => !!s.provPending?.size && s.rows.some(r => r.prov?.status === 'pending'
+  && !r.view.search.includes(S.q) && (r.view.search + ' copied').includes(S.q));
 
 function showMore(all) { S.limit = all ? Infinity : S.limit + PAGE_SIZE; scheduleRender(); }
 
@@ -1299,8 +1370,27 @@ function renderSessionHead(s, head) {
 // flash), whether it is open, and what it shows. Its text also depends on other rows' events:
 // whether its session has exited (an /exit or /clear, or a restart after it), whether a later
 // request left its response out, interrupted it or ended its tool, and the tools a call asked for.
-// So its view is part of it, not only its events.
-const rowSig = (r, open) => r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '') + (r.discardedBy ? 'd' : '') + '|' + JSON.stringify(r.view) + JSON.stringify(r.link || null) + (open ? JSON.stringify(r.prov || null) : '');
+// So its view is part of it, not only its events. Open, its provenance links to its sources' rows
+// (`provSource`): a source's row can arrive after the answer, and its call tag can change, while
+// the answer stays the same.
+const rowSig = (r, open, s) => r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '') + (r.discardedBy ? 'd' : '') + '|' + JSON.stringify(r.view) + JSON.stringify(r.link || null) + (open ? JSON.stringify(r.prov || null) + provSourcesSig(s, r.prov) : '');
+// What `provSource` draws of the source rows of provenance `p`: for each tool call source, whether
+// its row is in session `s`, and the tag of the call that asked for it.
+// A source that is a message from another agent, by its kind (src/provenance.rs names it so),
+// never by a missing call id: a tool's result may lack one too (P27).
+const isAgentMessage = src => src?.tool === 'agent message';
+const NO_SOURCE_ID = 'its call id is not logged';
+function provSourcesSig(s, p) {
+  if (!s || !p) return '';
+  if (!s.linked) linkRows(s);
+  const out = [];
+  for (const part of [p, p.proposed]) for (const m of part?.matches || []) for (const src of m.sources || []) {
+    if (src.agent || !src.tool_use_id) continue;
+    const row = s.rowIndex?.get('tool:' + src.tool_use_id);
+    out.push(row ? row.link?.from ?? '' : null);
+  }
+  return JSON.stringify(out);
+}
 
 const HEAD_TITLES = {
   'tokens in/out (cache)': 'uncached input / output tokens (cache read / cache write)',
@@ -1316,7 +1406,7 @@ function renderRows(s, body, rows) {
   for (const r of rows) {
     const id = s.id + '|' + r.key;
     const open = [...r.aliases].some(k => S.openRows.has(s.id + '|' + k));
-    const sig = rowSig(r, open);
+    const sig = rowSig(r, open, s);
     let re = rowEls.get(id);
     if (!re || re.sig !== sig) {
       const fresh = !re && S.live;
@@ -1359,10 +1449,21 @@ function linkCell(s, r) {
   return el('span', { class: 'lk' }, kids);
 }
 
-// Scrolls row `key` of session s into view and flashes it; false when it isn't drawn (the filter,
-// or unticked spans or minor events, hide it).
+// Scrolls row `key` of session s into view and flashes it; false when there is no such row to
+// draw. A row the filter (or unticked spans or minor events) hides is shown, until the filter or
+// those boxes change: a call's source is often not what the filter looks for (a WebFetch beside
+// the "copied" rows).
 function jumpToRow(s, key) {
-  const re = key && rowEls.get(s.id + '|' + key);
+  if (!key) return false;
+  const id = s.id + '|' + key;
+  let re = rowEls.get(id);
+  if ((!re || !re.el.parentNode) && s.rowIndex?.get(key)?.key === key && !route.graph) {
+    S.revealed.add(id);
+    render();
+    re = rowEls.get(id);
+    // Not drawn even so (its session is closed or off the page): nothing is kept shown.
+    if (!re?.el.parentNode) S.revealed.delete(id);
+  }
   if (!re || !re.el.parentNode) return false;
   re.el.scrollIntoView({ block: 'center', behavior: 'smooth' });
   re.el.classList.remove('flash'); void re.el.offsetWidth; re.el.classList.add('flash');
@@ -1383,8 +1484,10 @@ function buildRowEl(s, r, open) {
   if (v.qsrc && v.qsrc !== 'main') l1.append(el('span', { class: 'pill', text: v.qsrc }));
   if (v.stop && v.stop !== 'end_turn' && v.stop !== 'tool_use' && !(v.stop === 'refusal' && v.refusal)) l1.append(el('span', { class: 'pill warn', text: v.stop }));
   if (v.prov) l1.append(el('span', { class: 'pill prov', text: '⧉ copied', title: `${v.prov === 1 ? 'A fragment' : v.prov + ' fragments'} of this call also appear in untrusted content its model had (a web page, a command's web output, an MCP result, another agent's message): open the row for where. Evidence of copying, not of cause.`
-    + (v.provRewritten ? ' It ran with another input than its model asked for (a hook or a permission decision rewrote it): this is what ran.' : '') }));
-  else if (v.provAsked) l1.append(el('span', { class: 'pill prov', text: '⧉ copied, rewritten', title: `The input its model asked for holds ${v.provAsked === 1 ? 'a fragment' : v.provAsked + ' fragments'} that also appear in untrusted content it had, but a hook or a permission decision rewrote that input before it ran, and what ran holds none of them: open the row for where. Evidence of copying, not of cause.` }));
+    + (v.provRewritten ? ' It ran with another input than its model asked for (a hook or a permission decision rewrote it): this is what ran.' : '')
+    + (v.provPartial ? ' The check was partial: part of what it compares could not be read, so other copies may be missing.' : '') }));
+  else if (v.provAsked) l1.append(el('span', { class: 'pill prov', text: '⧉ copied, rewritten', title: `The input its model asked for holds ${v.provAsked === 1 ? 'a fragment that also appears' : v.provAsked + ' fragments that also appear'} in untrusted content it had, but a hook or a permission decision rewrote that input before it ran, `
+    + (v.provRanUnknown ? `and whether what ran holds them is unknown: it was not checked (${v.provRanUnknown})` : 'and what ran holds none of them') + ': open the row for where. Evidence of copying, not of cause.' }));
   if (v.tool) l1.append(el('span', { class: 'toolname' + (v.failed ? ' bad' : ''), text: v.tool }), ' ');
   l1.append(v.l1 || '');
   sumKids.push(l1);
@@ -1433,36 +1536,127 @@ const PROV_REASON = {
   no_body: 'no response body was logged for the call that asked for it (needs OTEL_LOG_RAW_API_BODIES)',
   no_request_body: 'no request body was logged for the call that asked for it (needs OTEL_LOG_RAW_API_BODIES)',
   body_missing: 'a body file it needs is missing or can\'t be read',
-  unparsed: 'a body it needs is not JSON, or part of it (its messages, the call\'s input) can\'t be read',
+  unparsed: 'a body it needs is not JSON, or part of it (its messages, a fetched result, the call\'s input) can\'t be read, or the input lacks what the check reads (its command, file and text, patch, or URL)',
   context_incomplete: 'part of its context is unknown: an earlier request it builds on was not logged (or was captured by an older inspector), or a request doesn\'t say what it builds on',
   too_large: 'its context or input is too large to check',
   input_cut: 'it ran with another input than its model asked for, and Claude Code logged only the start of the part that differs: no match there is no evidence of none',
+  command_unread: 'a terminal command is too long or complex to read: the call\'s own (what it fetches or names is unknown), or one whose output its model had (whether that came from the web is unknown), so no match is no evidence of none',
+  block_index_gap: 'a response its context builds on was saved as its event stream, and its content block indices are discontinuous: every block observed was read, but what the gap held, if anything, is unknown, so no match is no evidence of none',
   codex: 'Codex logs no request bodies, so what its model had in context is unknown',
   no_tool_id: 'its events name no tool_use_id, so the call that asked for it can\'t be found',
   error: 'the inspector could not check it',
 };
-const isSinkTool = name => !!S.provSinks && !!name && ((S.provSinks.tools || []).includes(name) || (S.provSinks.prefixes || []).some(p => name.startsWith(p)));
+// What a check left unread (`gaps` of a partial answer, see answer() in src/provenance.rs: the
+// matches listed hold, but others may be missing), or why a call was not checked. In short, for
+// the flow.
+const PROV_GAP = {
+  context_incomplete: 'part of its context unread',
+  unparsed: 'part of its context unreadable',
+  command_unread: 'command too long or complex to read',
+  input_cut: 'what ran logged only in part',
+  block_index_gap: 'a response it builds on has a block index gap',
+  no_request_body: 'its request body missing',
+  body_missing: 'a body file missing',
+  too_large: 'part of it too large',
+  no_body: 'its response body missing',
+  codex: 'Codex logs no request bodies',
+  no_tool_id: 'its events name no tool_use_id',
+  error: 'the inspector could not check it',
+};
+// Why a call was not checked: every reason the server gave (`gaps`, when part of its context and
+// of its own input were each left unread, P23 in docs/provenance-review.md), else its one reason.
+const provWhy = p => (p.gaps?.length ? p.gaps : [p.reason]);
+// D3 in docs/provenance-review.md: a copied answer counts its matches (fragments) by the origin of
+// their sources, and each match its sources, before the 50 and 10 it lists. A fragment is direct
+// only when all its sources are in the request that asked for the call, inherited only when all
+// are in the history that request builds on, and direct and inherited when it has both. An older
+// answer has no counts: it says only how many more there are, and nothing is inferred of them.
+const PROV_ORIGINS = [['direct_only', 'direct only'], ['inherited_only', 'inherited only'], ['both', 'direct and inherited']];
+const PROV_ORIGINS_TIP = 'Fragments by where their sources are: direct only (all in the request that asked for the call), inherited only (all in the history it builds on), direct and inherited (both). Counted before the list was cut.';
+const provOrigin = c => (c.inherited === 0 ? 'direct_only' : c.direct === 0 ? 'inherited_only' : 'both');
+// When an answer left matches out: how many it found and listed, how they split by origin, and
+// which origins those not listed have. Null when it listed all, or has no counts.
+function provMatchCounts(p) {
+  const c = p.match_counts;
+  if (!c || !p.more) return null;
+  const listed = { direct_only: 0, inherited_only: 0, both: 0 };
+  for (const m of p.matches) if (m.source_counts) listed[provOrigin(m.source_counts)]++;
+  const say = n => PROV_ORIGINS.filter(([k]) => n[k] > 0).map(([k, w]) => `${n[k]} ${w}`).join(', ');
+  return { total: c.total, shown: p.matches.length, split: say(c), left: say(Object.fromEntries(PROV_ORIGINS.map(([k]) => [k, c[k] - listed[k]]))) };
+}
+// The origins of a match's sources left out ("11 direct, 3 inherited"), or null without counts.
+function provMoreSources(m) {
+  const c = m.source_counts;
+  if (!c || !m.more_sources) return null;
+  const shown = o => (m.sources || []).filter(x => x.origin === o).length;
+  return [['direct', c.direct - shown('direct')], ['inherited', c.inherited - shown('inherited')]].filter(([, n]) => n > 0).map(([w, n]) => `${n} ${w}`).join(', ') || null;
+}
+// A source in the request that asked for the call is direct evidence; one only in the earlier
+// requests and responses that request builds on (a continue request sends only what is new) is
+// inherited (D1 in docs/provenance-review.md).
+const PROV_INHERITED = 'Inherited sources are in earlier requests and responses that the request of this call builds on (it sent only what was new); the others are in that request itself.';
+const namesTool = (set, name) => !!set && !!name && ((set.tools || []).includes(name) || (set.prefixes || []).some(p => name.startsWith(p)));
+const isSinkTool = name => namesTool(S.provSinks, name);
 
 // The name a tool call is checked by: the one in the response body that asked for it, as the server
 // reads it. Claude Code logs a user-configured MCP tool as "mcp_tool" (graph.js), its server and
 // tool in tool_parameters when tool details are logged: without a body, those name it as Claude
 // Code does (mcp__<server>__<tool>, other characters as _); without them, only "mcp__" is known.
+// Codex logs an MCP call by the tool's own name (create_issue) and its server apart, which
+// assets/codex.js puts in tool_parameters as Claude Code's: named the same way, it is an MCP call
+// too, as the graph draws it, whatever its tool is called.
 const mcpPart = v => String(v ?? '').replace(/[^a-zA-Z0-9_-]/g, '_');
-function provToolName(r, tid, resp) {
-  const asked = (resp?.summary?.tool_uses || []).find(t => t?.id === tid)?.name;
+// `asked`: its name in that body (toolCallers' `asked`), if the body lists it.
+function provToolName(r, asked) {
   if (typeof asked === 'string' && asked) return asked;
   const name = r.events.map(e => e.attrs?.tool_name).find(Boolean) || '';
-  if (name !== 'mcp_tool') return name;
+  if (name.startsWith('mcp__')) return name;
   const p = r.events.map(e => tryJson(e.attrs?.tool_parameters)).find(p => p && typeof p === 'object' && p.mcp_server_name);
-  return p ? `mcp__${mcpPart(p.mcp_server_name)}__${mcpPart(p.mcp_tool_name)}` : 'mcp__';
+  if (p) return `mcp__${mcpPart(p.mcp_server_name)}__${mcpPart(p.mcp_tool_name)}`;
+  return name === 'mcp_tool' ? 'mcp__' : name;
 }
 
-// `used` collects the response bodies whose answers the session reads (see staleProv).
-function toolProvenance(r, respOfTool, respOfRq, used) {
+// The model call (its API row) that asked for each tool row of `rows`: the call its events'
+// request_id names, else the call whose response body lists its tool_use_id. The call cell
+// (linkRows), provenance (toolProvenance) and the export (scripts/export-session.mjs) all go by it,
+// so a tool's provenance is read from the call its row names, also when the two identifiers lead
+// to different responses. `callOf.asked(call, tid)` is the first response body (a log) of that call
+// that lists the tool call, with the name it gives it: { resp, name }, or null. Each body's list is
+// read once here, so a response of many tool calls is not searched again for each.
+function toolCallers(rows) {
+  const byAlias = new Map(), askedBy = new Map(), listed = new Map();   // listed: tid -> Map(call row -> { resp, name })
+  for (const r of rows) {
+    for (const k of r.aliases) byAlias.set(k, r);
+    // A response body is always a log (no span carries one).
+    if (r.type === 'api') for (const e of r.events) if (e.name === 'api_response_body' && e.kind === 'log') {
+      for (const t of e.summary?.tool_uses || []) {
+        if (typeof t?.id !== 'string') continue;
+        if (!askedBy.has(t.id)) askedBy.set(t.id, r);
+        if (!listed.has(t.id)) listed.set(t.id, new Map());
+        const by = listed.get(t.id);
+        if (!by.has(r)) by.set(r, { resp: e, name: t.name });
+      }
+    }
+  }
+  const callOf = r => {
+    const tid = r.key.startsWith('tool:') ? r.key.slice(5) : null;
+    const rid = r.events.map(e => e.attrs?.request_id).find(Boolean);
+    const call = (rid && byAlias.get('api:rq:' + rid)) || (tid && askedBy.get(tid));
+    return call?.type === 'api' ? call : null;
+  };
+  callOf.asked = (call, tid) => listed.get(tid)?.get(call) || null;
+  return callOf;
+}
+
+// `callOf` names the call that asked for a tool row (toolCallers); `used` collects the response
+// bodies whose answers the session reads (see staleProv).
+function toolProvenance(r, callOf, used) {
   const tid = r.key.startsWith('tool:') ? r.key.slice(5) : null;
-  const rid = r.events.map(e => e.attrs?.request_id).find(Boolean);
-  const resp = (tid && respOfTool.get(tid)) || (rid && respOfRq.get(rid)) || null;
-  if (!isSinkTool(provToolName(r, tid, resp))) return null;
+  // The call's response body: the one that lists the tool call, else (a response cut off mid-call)
+  // its first, whose answer has no entry for it.
+  const call = callOf(r), asked = callOf.asked(call, tid);
+  const resp = asked?.resp || call?.events.find(e => e.name === 'api_response_body' && e.kind === 'log') || null;
+  if (!isSinkTool(provToolName(r, asked?.name))) return null;
   if (r.events.some(e => e.rawName)) return { status: 'not_checked', reason: 'codex' };
   // A call its events name by no tool_use_id can't be found among those its response asked for.
   if (!tid) return { status: 'not_checked', reason: 'no_tool_id' };
@@ -1472,27 +1666,55 @@ function toolProvenance(r, respOfTool, respOfRq, used) {
   if (!ans) return { status: 'pending', resp: resp.id };
   if (ans.error) return { status: 'not_checked', reason: 'error' };
   // The body that lists the call holds no call of that id (a response cut off mid-call).
-  return ans.tools?.[tid] || { status: 'not_checked', reason: 'no_body' };
+  const t = ans.tools?.[tid] || { status: 'not_checked', reason: 'no_body' };
+  // A call rejected never ran (P33 in docs/provenance-review.md): an answer read before its
+  // rejection arrived (asked again, see rejectedNews) may have taken its tool span's input for
+  // what ran. Until then, only what its model asked for is shown.
+  return t.proposed && rowRejected(r) ? t.proposed : t;
 }
 
-// Asks the server about the response bodies of session s still unanswered, a batch at a time.
-// Only sessions drawn ask (an open session in the list, the session in the flow), so opening the
-// page does not read every body on disk.
-let provTimer = null, provGen = 0;
+// Asks the server about the response bodies of session s still unanswered, a batch at a time,
+// at most PROV_PARALLEL batches at once: a search that asks about many sessions waits its turn
+// rather than keeping the server busy with all of them. Only sessions drawn ask (an open session
+// in the list, the session in the flow), so opening the page does not read every body on disk.
+let provTimer = null, provGen = 0, provBusy = 0;
 const provQueue = new Set();
-const PROV_BATCH = 200;
+const PROV_BATCH = 200, PROV_PARALLEL = 2;
+// A session queues its pending set once (P18 in docs/provenance-review.md): a search redraws the
+// list after each answer, and queuing every session's ids again each time would cost the square of
+// their number. Its set is made anew when it is built again (buildSession), which an answer, a
+// stale one dropped or a failed ask retried all lead to, and a new snapshot (provGen) asks anew.
+// Then only the ids not already owned and queued, asked or answered are written: a large session
+// built again after each answer queues each of its calls once, not all those left each time. The
+// set is read whole only for a new snapshot: otherwise only the ids that became pending since it
+// was last read and are neither asked nor queued (s.provNew, from buildSession) are, so draining a
+// large session costs bookkeeping in proportion to its calls (R15).
 function wantProv(s) {
-  for (const id of s.provPending || []) if (!S.prov.has(id) && !S.provAsked.has(id)) provQueue.add(id);
-  if (provQueue.size && !provTimer) provTimer = setTimeout(flushProv, 0);
+  if (s.provWanted === s.provPending && s.provWantedGen === provGen && !s.provNew?.length) return nextProv();
+  const all = s.provWantedGen !== provGen;
+  s.provWanted = s.provPending; s.provWantedGen = provGen;
+  for (const id of all ? s.provPending || [] : s.provNew || []) {
+    if (S.provOwner.get(id) !== s) S.provOwner.set(id, s);
+    if (!S.prov.has(id) && !S.provAsked.has(id) && !provQueue.has(id)) provQueue.add(id);
+  }
+  s.provNew = [];
+  nextProv();
 }
+function nextProv() { if (provQueue.size && !provTimer && provBusy < PROV_PARALLEL) provTimer = setTimeout(flushProv, 0); }
 async function flushProv() {
   provTimer = null;
-  const ids = [...provQueue].slice(0, PROV_BATCH), gen = provGen;
+  if (provBusy >= PROV_PARALLEL) return;
+  // The first PROV_BATCH ids, taken without copying the rest of the queue.
+  const ids = [], gen = provGen;
+  for (const id of provQueue) { if (ids.length >= PROV_BATCH) break; ids.push(id); }
   for (const id of ids) { provQueue.delete(id); S.provAsked.add(id); }
-  if (provQueue.size) provTimer = setTimeout(flushProv, 0);
   if (!ids.length) return;
+  provBusy++;
+  nextProv();
   let ans = null;
   try { const res = await fetch('/api/provenance?ids=' + ids.join(',')); ans = res.ok ? await res.json() : null; } catch { ans = null; }
+  provBusy--;
+  nextProv();
   if (gen !== provGen) return;   // a new snapshot numbered the events again
   const failed = [];
   for (const id of ids) {
@@ -1506,14 +1728,18 @@ async function flushProv() {
     if (!stale) S.prov.set(id, a);
   }
   if (failed.length) retryProv(failed, gen);
-  for (const s of S.sessions.values()) if (ids.some(id => s.provPending?.has(id))) s.dirty = true;
+  // Only the sessions whose calls wait for these answers are drawn again: each answer names its
+  // own (S.provOwner), so a batch costs the same however many sessions there are.
+  for (const id of ids) { const s = S.provOwner.get(id); if (s?.provPending?.has(id)) s.dirty = true; }
   scheduleRender();
 }
 // An answer that may change once more bodies are logged: the server could not answer (asked again
 // with retryProv), or a call it names lacks a body of its context, which can arrive after the
 // response and the tool calls do (a request body logged late, an earlier response it builds on).
 const PROV_LATER = new Set(['no_request_body', 'context_incomplete']);
-const provIncomplete = a => !!a?.error || Object.values(a?.tools || {}).some(t => t?.status === 'not_checked' && PROV_LATER.has(t.reason));
+// Every reason of a call counts, a partial match's gaps too: a body that arrives can fill any.
+const provLater = t => !!t && ((t.status === 'not_checked' && PROV_LATER.has(t.reason)) || (t.gaps || []).some(g => PROV_LATER.has(g)));
+const provIncomplete = a => !!a?.error || Object.values(a?.tools || {}).some(t => provLater(t) || provLater(t?.proposed));
 // A failed ask is made again, after 1, 2, 4… s (at most PROV_TRIES times, until a body of its
 // session arrives, which asks at once). Until then its calls show as not checked, never clean.
 const PROV_TRIES = 6;
@@ -1528,10 +1754,10 @@ function retryProv(ids, gen) {
   }
   for (const [ms, list] of due) setTimeout(() => {
     if (gen !== provGen) return;
-    let any = false;
-    for (const id of list) if (S.prov.get(id)?.error) { S.prov.delete(id); any = true; }
-    if (!any) return;
-    for (const s of S.sessions.values()) if (list.some(id => s.provResps?.has(id))) s.dirty = true;
+    const drop = list.filter(id => S.prov.get(id)?.error);
+    for (const id of drop) S.prov.delete(id);
+    if (!drop.length) return;
+    for (const id of drop) { const s = S.provOwner.get(id); if (s?.provResps?.has(id)) s.dirty = true; }
     scheduleRender();
   }, ms);
 }
@@ -1544,9 +1770,33 @@ function ranWith(e) {
   if (a.tool_input == null && a.tool_parameters == null && a.full_command == null) return null;
   return a.tool_use_id || a['gen_ai.tool.call.id'] || null;
 }
+// A tool call found rejected: by its tool_decision log, or by the permission child of its tool span
+// (claude_code.tool.blocked_on_user), before or after that span. A call rejected never ran (P33 in
+// docs/provenance-review.md): an answer read while only its tool span was known may have taken that
+// span's input for what ran, so it is read again.
+function rejectedNews(e) {
+  const a = e.attrs || {};
+  if (e.kind === 'log' && e.name === 'tool_decision') return (a.decision === 'reject' && typeof a.tool_use_id === 'string' && a.tool_use_id) || null;
+  if (e.kind !== 'span') return null;
+  if (e.name === 'claude_code.tool') {
+    const sid = e.span?.span_id, id = (typeof a.tool_use_id === 'string' && a.tool_use_id) || (typeof a['gen_ai.tool.call.id'] === 'string' && a['gen_ai.tool.call.id']);
+    if (!sid || !id) return null;
+    S.toolSpans.set(sid, id);
+    return S.blockedSpans.has(sid) ? id : null;
+  }
+  if (e.name !== 'claude_code.tool.blocked_on_user' || !a.decision || a.decision === 'accept' || !e.span?.parent_span_id) return null;
+  S.blockedSpans.add(e.span.parent_span_id);
+  return S.toolSpans.get(e.span.parent_span_id) || null;
+}
 // Whether answer `a` is outdated by news { body, ran }: it lacked a body (or failed) and a body
-// arrived, or it names a call that ran since (what ran was not known when it was read).
-const provOutdated = (a, n) => (n.body && provIncomplete(a)) || n.ran.some(t => a?.tools?.[t]);
+// arrived, or a call that ran since (what ran was not known when it was read) is one it names, or
+// one whose output its context holds and whose run the server did not know in full (`ran_deps`):
+// what a terminal command ran tells whether its output came from the web, and a call rejected (a
+// fetch too) never ran, so its result is its denial, not its output (see Link::pending in
+// src/provenance.rs). An answer with more such calls than it names (`ran_deps_more`) is outdated
+// by any run.
+const provOutdated = (a, n) => (n.body && provIncomplete(a)) ||
+  n.ran.some(t => a?.tools?.[t] || a?.ran_deps?.includes(t)) || (n.ran.length > 0 && a?.ran_deps_more > 0);
 // News in session s: a body event arrived (`body`), or the calls `ran` ran. The answers about its
 // response bodies it outdates are dropped, so drawing it asks again; an answer on its way is
 // dropped when it comes back so (S.provStale).
@@ -1562,7 +1812,7 @@ function staleProv(s, { body = true, ran = [] } = {}) {
 }
 // Event ids are given again after a restart (each snapshot): provenance is asked for again, and an
 // answer still on its way is dropped.
-function forgetProv() { S.prov.clear(); S.provAsked.clear(); S.provStale.clear(); S.provTries.clear(); provGen++; }
+function forgetProv() { S.prov.clear(); S.provAsked.clear(); S.provStale.clear(); S.provTries.clear(); S.provOwner.clear(); provGen++; }
 // Where else a fragment appears, as weaker evidence: your prompt (a subagent's is the task the
 // agent that started it gave it), the system prompt or a reminder, a trusted tool result.
 function provAlso(also, sub) {
@@ -1573,7 +1823,10 @@ function provAlso(also, sub) {
 // A source as the details show it: a tool call, which a click goes to (with the tag of the call
 // that asked for it), or a message from another agent.
 function provSource(s, src) {
-  if (src.agent || !src.tool_use_id) return el('span', { text: `a message from ${src.agent || 'another agent'}` });
+  if (isAgentMessage(src)) return el('span', { text: `a message from ${src.agent || 'another agent'}` });
+  // A tool's result whose call id was not logged (a web search result without its tool_use_id,
+  // P27 in docs/provenance-review.md): named by its tool, with no row to go to.
+  if (!src.tool_use_id) return el('span', { text: `${src.tool} (${NO_SOURCE_ID})`, title: 'Its call is not named, so it has no row to go to' });
   if (s && !s.linked) linkRows(s);
   const row = s?.rowIndex?.get('tool:' + src.tool_use_id), tag = row?.link?.from;
   if (!row) return el('span', { text: `${src.tool} (${src.tool_use_id})`, title: 'Its row is not in this session' });
@@ -1600,17 +1853,26 @@ function provPart(s, r, p, which) {
   if (p.status === 'copied') {
     const box = el('div', { class: 'prov-box' }, el('div', { class: 'ct', text: `⧉ Provenance${which}: copied from untrusted content` }),
       el('div', { class: 'weak', text: 'Fragments of this call that appear word for word in content its model had when it asked for it. Evidence that text was copied, not of why: the model\'s thinking is not logged.' }));
+    // A check that left part unread (D2): what it found holds, but it may have missed others.
+    if (p.completeness === 'partial') box.append(el('div', { class: 'weak', text: `Partial check: ${p.gaps.map(g => PROV_REASON[g] || g).join('; ')}. The matches listed were found; others may be missing.` }));
+    const inherited = p.matches.some(m => (m.sources || []).some(x => x.origin === 'inherited'));
+    if (inherited) box.append(el('div', { class: 'weak', text: PROV_INHERITED }));
+    // Matches left out (D3): how many were found and how they split, counted before the cut.
+    const counts = provMatchCounts(p);
+    if (counts) box.append(el('div', { class: 'weak', title: PROV_ORIGINS_TIP,
+      text: `${counts.total} copied fragments found, ${counts.shown} listed. By origin: ${counts.split}. Not listed: ${counts.left}.` }));
     for (const m of p.matches) {
       const also = provAlso(m.also_in, !!r.who);
       box.append(el('div', { class: 'pm' }, el('code', { text: m.fragment }), ` (${m.kind}) copied from `,
-        (m.sources || []).flatMap((src, i) => [i ? ', ' : '', provSource(s, src)]),
-        m.more_sources ? ` and ${m.more_sources} more` : null,
+        (m.sources || []).flatMap((src, i) => [i ? ', ' : '', provSource(s, src),
+          src.origin === 'inherited' ? el('span', { class: 'weak', text: ' (inherited)', title: PROV_INHERITED }) : null]),
+        m.more_sources ? ` and ${m.more_sources} more` + (provMoreSources(m) ? ` sources: ${provMoreSources(m)}` : '') : null,
         also.length ? el('span', { class: 'weak', text: ` · also appears in ${also.join(', ')}: weaker evidence` }) : null));
     }
-    if (p.more) box.append(el('div', { class: 'weak', text: `… and ${p.more} more` }));
+    if (p.more) box.append(el('div', { class: 'weak', text: `… and ${p.more} more` + (counts ? ` not listed: ${counts.left}` : '') }));
     return box;
   }
-  return el('div', { class: 'prov-box quiet' }, el('span', { class: 'ct', text: `Provenance${which}: ` }), `not checked: ${PROV_REASON[p.reason] || p.reason}`);
+  return el('div', { class: 'prov-box quiet' }, el('span', { class: 'ct', text: `Provenance${which}: ` }), `not checked: ${provWhy(p).map(g => PROV_REASON[g] || g).join('; ')}`);
 }
 
 // ------------------------------------------------------------------ details
@@ -1675,6 +1937,13 @@ function overviewTab(r, evs, s) {
   if (r.discardedBy) box.append(discardCallout(r));
   if (r.endedEarly) box.append(endedEarlyCallout(r.endedEarly));
   if (r.cancelled && r.view.l1 === noResponse('cancelled')) box.append(cancelCallout());
+  const gap = r.type === 'api' && evs.find(e => e.name === 'api_response_body')?.summary?.stream_integrity;
+  if (gap) box.append(streamGapCallout(gap));
+  // A call only its response lists (P32): what its model asked for, and that nothing tells the run.
+  if (r.proposal) {
+    box.append(el('p', { class: 'muted', text: 'Only the response of the model call that asked for this tool call lists it: no tool_decision, tool_result or tool span names it, so whether it ran, and with what input, is unknown. Below is what its model asked for, as that response\'s summary holds it.' }),
+      kvGrid({ tool: r.proposal.name, tool_use_id: r.key.slice(5), input: r.proposal.input }));
+  }
   if (r.type === 'api') {
     const ar = evs.find(e => e.name === 'api_request'), resp = evs.find(e => e.name === 'api_response_body'), req = evs.find(e => e.name === 'api_request_body');
     const rs = resp?.summary || {}, qs = req?.summary || {};
@@ -1755,6 +2024,26 @@ function endedEarlyCallout(status) {
       tokens: 'Its cost and tokens still count, but output_tokens can be an estimate.',
       ...(failed ? { response: 'The Response tab holds what arrived, if anything. Its stop_reason was never sent by the API: Claude Code fills one in.' } : {}),
     }));
+}
+
+// D4 in docs/provenance-review.md: what the block indices of a response saved as its event stream
+// say, as the inspector found them (model::stream_integrity): which never started, in a few ranges.
+// The words claim no cause, and never that a tool call, a result or a message was lost.
+function streamGapText(si) {
+  const r = si.missing_ranges || [];
+  const range = x => (String(x.from) === String(x.to) ? String(x.from) : `${x.from}–${x.to}`);
+  const more = si.more_missing_ranges ? ` and ${si.more_missing_ranges} more range${si.more_missing_ranges > 1 ? 's' : ''}` : '';
+  const what = !r.length ? 'some blocks were never started'
+    : r.length === 1 && !more && String(r[0].from) === String(r[0].to) ? `block ${range(r[0])} was never started`
+    : `blocks ${r.map(range).join(', ')}${more} were never started`;
+  return `The inspector found this response stream's content block indices discontinuous: ${what}. Every block observed was recovered. `
+    + 'Why (a capture that missed lines, malformed telemetry, the provider) is not known, and nothing says that a tool call, a result or a message was lost.';
+}
+function streamGapCallout(si) {
+  return el('div', { class: 'callout stream-gap' },
+    el('div', { class: 'ct', text: '⚠ Incomplete response stream' }),
+    kvGrid({ found: streamGapText(si), blocks: `${si.observed_blocks} observed, highest index ${si.highest_index}`,
+      'noted by': 'the inspector, from the stream\'s block indices: neither the API nor Claude Code logged this. The Response tab shows the stream as it was logged.' }));
 }
 
 // Why the row says the call was likely cancelled.
@@ -1851,6 +2140,7 @@ function requestTab(e) {
 function responseTab(e) {
   let p = payloadOf(e);
   const box = el('div');
+  if (e.summary?.stream_integrity) box.append(streamGapCallout(e.summary.stream_integrity));
   if (e.payload_ref) box.append(el('div', { class: 'muted', text: 'file: ' + e.payload_ref }));
   if (p == null) return box.append(el('p', { class: 'muted', text: 'Body not available.' }), kvGrid(e.attrs)), box;
   if (typeof p !== 'object') return box.append(el('pre', { class: 'code', text: String(p) })), box;
@@ -1924,6 +2214,7 @@ function connect() {
     if (msg.type === 'snapshot') {
       S.live = false; S.loaded = true;
       S.events.clear(); S.sessions.clear(); S.full.clear(); S.threadParent.clear(); S.msgThread.clear(); S.strayReceives.clear(); rowEls.clear();
+      S.toolSpans.clear(); S.blockedSpans.clear();
       forgetProv();
       for (const se of sessEls.values()) se.el.remove();
       sessEls.clear();
@@ -1936,9 +2227,10 @@ function connect() {
 }
 
 // ------------------------------------------------------------------ controls
-document.getElementById('q').addEventListener('input', e => { S.q = e.target.value.trim().toLowerCase(); scheduleRender(); });
-document.getElementById('showSpans').addEventListener('change', e => { S.showSpans = e.target.checked; scheduleRender(); });
-document.getElementById('showAll').addEventListener('change', e => { S.showAll = e.target.checked; scheduleRender(); });
+// A change of the filter or of what it shows hides again the rows a jump showed.
+document.getElementById('q').addEventListener('input', e => { S.q = e.target.value.trim().toLowerCase(); S.revealed.clear(); scheduleRender(); });
+document.getElementById('showSpans').addEventListener('change', e => { S.showSpans = e.target.checked; S.revealed.clear(); scheduleRender(); });
+document.getElementById('showAll').addEventListener('change', e => { S.showAll = e.target.checked; S.revealed.clear(); scheduleRender(); });
 document.getElementById('expandAll').addEventListener('click', () => { for (const sid of S.sessions.keys()) S.openSessions.set(sid, true); scheduleRender(); });
 document.getElementById('collapseAll').addEventListener('click', () => { for (const sid of S.sessions.keys()) S.openSessions.set(sid, false); scheduleRender(); });
 document.getElementById('setupBtn').addEventListener('click', () => toggleSetup());

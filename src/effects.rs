@@ -155,6 +155,11 @@ impl Effects {
             ..Effects::default()
         }
     }
+    /// A command line too long or complex to read (see `unread`): what it names is unknown,
+    /// not nothing.
+    pub fn is_unread(&self) -> bool {
+        self.runs.iter().any(|r| r.unread)
+    }
     pub fn is_empty(&self) -> bool {
         self.read.is_empty()
             && self.write.is_empty()

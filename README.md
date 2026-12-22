@@ -5,7 +5,12 @@
 
 By **Ion Ionascu** · [GitHub](https://github.com/ionionascu) · [LinkedIn](https://www.linkedin.com/in/ionionascu/)
 
-See what your coding agent is doing, live in your browser: every prompt you type, every call it makes to a model, every tool it runs and every subagent it starts, with their tokens and cost. Give it an Anthropic API key, and it can also ask Claude what a terminal command the agent ran does, and whether it looks harmful. It works with **Claude Code** and **Codex**, and runs entirely on your own computer.
+**An open-source observability and security research tool for coding agents.** It reads the OpenTelemetry that **Claude Code** and **Codex** already export and puts each session back together, live in your browser: every prompt, model call, tool call and subagent, with tokens and cost. It runs entirely on your own computer.
+
+- **For developers:** see what your coding agent is doing while it does it, and what it costs.
+- **For researchers:** reconstruct each model interaction whole, trace where the URLs, paths and tokens an action used came from across tools and subagents, investigate unexpected behavior such as refusals, fallbacks and dropped responses, and export sessions as JSON timelines to review or compare runs.
+
+Give it an Anthropic API key, and it can also ask Claude what a terminal command the agent ran does, and whether it looks harmful.
 
 ![Demo: a Claude Code session that starts two subagents in parallel streams into the inspector live and builds a graph of the agent, its model, tools and subagents. Then its flow, from top to bottom, where Claude Haiku explains the command that ran the tests, and its list of rows.](docs/images/demo.gif)
 
@@ -46,8 +51,9 @@ The agents already export OpenTelemetry, and a collector with Grafana can chart 
 - **Every model call, whole.** The request (system prompt, tools, messages), the response, tokens, cost and duration are merged into one row you can open, next to the tool calls it asked for. A tag on every row shows which model call it belongs to: the call that asked for a tool, and the one its result went back in.
 - **Who talks to whom, and when.** A graph of the agent, its models, tools and subagents, with tokens and calls on each arrow, and a flow diagram of the session top to bottom, with parallel tool calls and subagent lanes side by side.
 - **What the telemetry doesn't say outright.** Refusals and model fallbacks, responses cut off mid-stream or silently discarded, interrupted calls, failed tool calls (with a terminal command's exit code), and the files a command read or wrote.
-- **Where an action may have been copied from.** For prompt-injection research: when a command, file write, fetch or MCP call uses a URL, path or token that appeared word for word in a web page, an MCP result or another agent's message its model had, and in none of your prompts, the row is marked **copied** and names that source. Fixed rules, no model, and evidence of copying, not of cause. See [Provenance](docs/ui-guide.md#provenance).
+- **Where an action may have been copied from.** For prompt-injection research: when a command, file write, fetch or MCP call uses a URL, path or token that appeared word for word in a web page, an MCP result or another agent's message its model had, and in none of your prompts, the row is marked **copied** and names that source. Fixed rules, no model, and evidence of copying, not of cause. A check that could not read all it needed (a body not captured, a response stream with a gap in its block indices) says so instead of finding nothing, and copies past what a list shows are still counted by origin. See [Provenance](docs/ui-guide.md#provenance).
 - **Ask what a command did.** Optional: start the inspector with an Anthropic API key, and the flow's **Explain** button asks Claude Haiku what a terminal command (or a run of them) does, and whether the agent looks to be up to something harmful, such as escaping a sandbox. See [Explain terminal commands](docs/configuration.md#explain-terminal-commands).
+- **Take a session elsewhere.** A script exports a captured session as a JSON timeline of its model calls, with each tool call's provenance (with its counts by origin and how complete the check was), for example to have another model review how the agent behaved or to compare two runs. See [Export a session](docs/ui-guide.md#export-a-session).
 - **Nothing to set up.** One executable, a launcher script and a browser tab. No collector, database or dashboards.
 
 ## Supported agents
@@ -69,7 +75,7 @@ The inspector runs on your own computer and sends nothing anywhere; the agent st
 
 ## Status
 
-**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.353**, **Codex CLI 0.179.0** and **Firefox 161.0.1**. The automated browser tests run in **Google Chrome 159.0.8154.108**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
+**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.353**, **Codex CLI 0.179.0** and **Firefox 161.0.1**. The automated browser tests run in **Google Chrome 159.0.8154.113**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
 
 If you [report an issue](https://github.com/ionionascu/coding-agent-inspector/issues), include your OS, browser, Claude Code or Codex version, and inspector version. Use synthetic examples when sharing prompts, tool output, or screenshots.
 

@@ -552,3 +552,38 @@ test('eventSummary lists non-standard attributes only', () => {
   const e = log('x', { 'event.name': 'x', 'user.id': 'u', 'vcs.branch': 'b', a: 'one', b: 2, c: '', d: null });
   assert.equal(app.eventSummary(e), 'a=one  b=2');
 });
+
+test('clicking a row toggles its details, unless text is being selected', () => {
+  const dom = fakeDom(), app = load({ dom });
+  const s = session(app, [log('user_prompt', { prompt: 'hello' }, { ts: 100 })]);
+  app.S.sessions.set(s.id, s);
+  const body = dom.document.createElement('div');
+  app.renderRows(s, body, s.rows);
+  const r = s.rows[0], main = () => body.findAll('r-main')[0];
+  const opened = () => [...r.aliases].every(k => app.S.openRows.has(s.id + '|' + k));
+  main().click();
+  assert.equal(opened(), true);
+  // Selecting text in a row toggles nothing.
+  let selected = 'hel';
+  dom.window.getSelection = () => ({ toString: () => selected });
+  main().click();
+  assert.equal(opened(), true);
+  selected = '';
+  main().click();
+  assert.equal(opened(), false);
+});
+
+test('a copy button copies its text and says so for a second', async () => {
+  const copied = [], timers = [];
+  const navigator = { clipboard: { writeText: async t => { copied.push(t); } } };
+  const app = load({ dom: { ...fakeDom(), navigator }, setTimeout: (fn, ms) => timers.push([fn, ms]) });
+  const btn = { textContent: 'Copy' };
+  app.copy('export A=1', btn);
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(copied, ['export A=1']);
+  assert.equal(btn.textContent, 'Copied');
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0][1], 1000);
+  timers[0][0]();
+  assert.equal(btn.textContent, 'Copy');
+});

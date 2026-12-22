@@ -4,6 +4,7 @@
 use crate::otlp::{RawLog, RawSpan};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
@@ -220,6 +221,30 @@ impl Event {
         } else {
             response_summary(body)
         });
+    }
+
+    /// Says in the summary of a response body saved as its event stream what its block indices
+    /// say of it (`stream_integrity`), read from the body it holds: a summary stored before the
+    /// inspector looked for gaps gets it when the body is read again, and nothing is rewritten on
+    /// disk. A body that is no stream, or another event, is left as it is.
+    pub fn refresh_stream_integrity(&mut self) {
+        if self.name != "api_response_body" {
+            return;
+        }
+        let Some(Value::String(s)) = &self.payload else {
+            return;
+        };
+        match (rebuild_sse(s).and_then(|r| r.integrity), &mut self.summary) {
+            (Some(i), Some(Value::Object(m))) => {
+                m.insert("stream_integrity".into(), i);
+            }
+            // No summary (or one that is no object, as an unreadable body's): this alone.
+            (Some(i), summary) => *summary = Some(json!({ "stream_integrity": i })),
+            (None, Some(Value::Object(m))) => {
+                m.remove("stream_integrity");
+            }
+            (None, _) => {}
+        }
     }
 
     /// A light version for the browser list: no raw body, long strings truncated. A Codex tool
@@ -654,12 +679,12 @@ fn request_fingerprint(p: &Value) -> String {
 }
 
 fn response_summary(p: &Value) -> Value {
-    let msg = match p {
-        Value::String(s) => match reconstruct_sse(s) {
-            Some(m) => m,
+    let (msg, integrity) = match p {
+        Value::String(s) => match rebuild_sse(s) {
+            Some(r) => (r.msg, r.integrity),
             None => return json!({"unparsed": true, "model": sniff_model(p)}),
         },
-        other => other.clone(),
+        other => (other.clone(), None),
     };
     let blocks = content_blocks(msg.get("content").unwrap_or(&Value::Null));
     let mut texts = vec![];
@@ -703,7 +728,7 @@ fn response_summary(p: &Value) -> Value {
         });
     // Only a refusal fills stop_details: category, explanation, recommended_model.
     let stop_details = msg.get("stop_details").filter(|d| !d.is_null());
-    json!({
+    let mut v = json!({
         "id": msg.get("id"),
         "model": msg.get("model"),
         "stop_reason": msg.get("stop_reason"),
@@ -716,7 +741,12 @@ fn response_summary(p: &Value) -> Value {
         "block_types": block_types,
         // The content keys of the response (see block_key): a later request that kept it holds them.
         "keys": unique(blocks.iter().filter_map(|b| block_key("assistant", b))),
-    })
+    });
+    // The inspector's own finding, only when there is one: a summary stays as small as before.
+    if let Some(i) = integrity {
+        v["stream_integrity"] = i;
+    }
+    v
 }
 
 /// Best-effort model extraction from truncated / unparseable bodies.
@@ -738,11 +768,95 @@ fn sniff_model(p: &Value) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Rebuild a Messages API response from a raw SSE stream.
+/// Rebuild a Messages API response from a raw SSE stream (tests: see `rebuild_sse`).
+#[cfg(test)]
 pub(crate) fn reconstruct_sse(s: &str) -> Option<Value> {
+    rebuild_sse(s).map(|r| r.msg)
+}
+
+/// A response rebuilt from its event stream: the message, as the provider sent it, and what the
+/// inspector found of the stream's integrity (`stream_integrity`), kept apart so that nothing it
+/// says reads as if the API or Claude Code had logged it.
+pub(crate) struct Rebuilt {
+    pub msg: Value,
+    pub integrity: Option<Value>,
+}
+
+/// Most ranges of missing block indices a diagnostic lists; `more_missing_ranges` counts the rest.
+const MAX_GAP_RANGES: usize = 10;
+
+/// An index as JSON: a number up to 2^53 - 1, which every JSON reader holds exactly, else its
+/// decimal text, so that JavaScript (the page, the export) never shows a rounded index.
+fn index_json(n: u64) -> Value {
+    if n < 1 << 53 {
+        n.into()
+    } else {
+        n.to_string().into()
+    }
+}
+
+/// What the indices of the blocks a stream started say of it (P28, D4 in
+/// docs/provenance-review.md): nothing when they run from 0 without a gap, else a diagnostic. The
+/// API numbers a message's blocks by their place in its content, from 0, so a gap shows that the
+/// indices observed are discontinuous: why (a capture that missed lines, malformed telemetry, the
+/// provider) is not known, and the diagnostic claims none. It is read from the distinct indices
+/// once all are known, in order, so blocks that arrive out of order are no gap, and it costs one
+/// step per block observed, whatever the indices name: a gap is described by its bounds, never
+/// by what it holds, and at most MAX_GAP_RANGES are listed.
+fn stream_integrity(indices: impl Iterator<Item = u64>) -> Option<Value> {
+    let (mut observed, mut highest) = (0u64, 0u64);
+    // The next index expected: None past u64::MAX.
+    let mut next = Some(0u64);
+    let (mut ranges, mut more) = (vec![], 0usize);
+    for i in indices {
+        if let Some(n) = next
+            && i > n
+        {
+            if ranges.len() < MAX_GAP_RANGES {
+                ranges.push(json!({"from": index_json(n), "to": index_json(i - 1)}));
+            } else {
+                more += 1;
+            }
+        }
+        observed += 1;
+        highest = i;
+        next = i.checked_add(1);
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    // Distinct indices from 0: the highest is at least observed - 1, so this never underflows.
+    let missing = highest - (observed - 1);
+    let mut v = json!({
+        "status": "incomplete",
+        "reason": "block_index_gap",
+        "observed_blocks": observed,
+        "highest_index": index_json(highest),
+        "missing_indices": index_json(missing),
+        "missing_ranges": ranges,
+    });
+    if more > 0 {
+        v["more_missing_ranges"] = more.into();
+    }
+    Some(v)
+}
+
+/// Rebuilds a response from its event stream, with what its block indices say of it.
+///
+/// Blocks are kept by the index their events name, in its order, and only those a stream started:
+/// an index past the next one leaves no empty blocks for the gap, so what is kept grows with the
+/// stream's own lines, never with the number an index names (P28 in docs/provenance-review.md).
+/// No block the stream sent is lost to a gap, but the gap itself is said (`stream_integrity`).
+pub(crate) fn rebuild_sse(s: &str) -> Option<Rebuilt> {
+    /// A block, its input's JSON as it arrived, and whether the stream ended it: a call's input
+    /// is whole only once its block ended.
+    struct Block {
+        value: Value,
+        partial: String,
+        stopped: bool,
+    }
     let mut msg: Option<Value> = None;
-    let mut blocks: Vec<Value> = vec![];
-    let mut partial: Vec<String> = vec![];
+    let mut blocks: BTreeMap<u64, Block> = BTreeMap::new();
     for line in s.lines() {
         let Some(d) = line.strip_prefix("data:") else {
             continue;
@@ -750,29 +864,42 @@ pub(crate) fn reconstruct_sse(s: &str) -> Option<Value> {
         let Ok(v) = serde_json::from_str::<Value>(d.trim()) else {
             continue;
         };
-        let idx = v.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let idx = v.get("index").and_then(Value::as_u64).unwrap_or(0);
         match v.get("type").and_then(Value::as_str) {
             Some("message_start") => msg = v.get("message").cloned(),
             Some("content_block_start") => {
-                while blocks.len() <= idx {
-                    blocks.push(Value::Null);
-                    partial.push(String::new());
-                }
-                blocks[idx] = v.get("content_block").cloned().unwrap_or(Value::Null);
+                // A block started again at its index replaces the one before, its input and its
+                // end too: the call cut off after it never takes the earlier call's input (P02).
+                let value = v.get("content_block").cloned().unwrap_or(Value::Null);
+                blocks.insert(
+                    idx,
+                    Block {
+                        value,
+                        partial: String::new(),
+                        stopped: false,
+                    },
+                );
             }
             Some("content_block_delta") => {
-                let (Some(b), Some(delta)) = (blocks.get_mut(idx), v.get("delta")) else {
+                let (Some(b), Some(delta)) = (blocks.get_mut(&idx), v.get("delta")) else {
                     continue;
                 };
                 match delta.get("type").and_then(Value::as_str) {
-                    Some("text_delta") => append(b, "text", delta.get("text")),
-                    Some("thinking_delta") => append(b, "thinking", delta.get("thinking")),
+                    Some("text_delta") => append(&mut b.value, "text", delta.get("text")),
+                    Some("thinking_delta") => {
+                        append(&mut b.value, "thinking", delta.get("thinking"))
+                    }
                     Some("input_json_delta") => {
                         if let Some(pj) = delta.get("partial_json").and_then(Value::as_str) {
-                            partial[idx].push_str(pj);
+                            b.partial.push_str(pj);
                         }
                     }
                     _ => {}
+                }
+            }
+            Some("content_block_stop") => {
+                if let Some(b) = blocks.get_mut(&idx) {
+                    b.stopped = true;
                 }
             }
             Some("message_delta") => {
@@ -791,25 +918,47 @@ pub(crate) fn reconstruct_sse(s: &str) -> Option<Value> {
         }
     }
     let mut msg = msg?;
-    for (b, pj) in blocks.iter_mut().zip(partial) {
-        if let (false, Value::Object(o)) = (pj.is_empty(), b) {
-            // An input cut off mid-stream is unknown: drop the empty one its block started with.
-            match serde_json::from_str::<Value>(&pj) {
-                Ok(input) => o.insert("input".into(), input),
-                Err(_) => o.remove("input"),
-            };
+    let integrity = stream_integrity(blocks.keys().copied());
+    let mut content = Vec::with_capacity(blocks.len());
+    for Block {
+        mut value,
+        partial,
+        stopped,
+    } in blocks.into_values()
+    {
+        if let Value::Object(o) = &mut value {
+            // An input is whole only once its block ended: one cut off mid-stream is unknown,
+            // also when what arrived reads as JSON, and so is one cut before any of it arrived.
+            // Drop the empty one its block started with. A call that takes none ends its block
+            // with that one.
+            if !stopped {
+                o.remove("input");
+            } else if !partial.is_empty() {
+                match serde_json::from_str::<Value>(&partial) {
+                    Ok(input) => o.insert("input".into(), input),
+                    Err(_) => o.remove("input"),
+                };
+            }
         }
+        content.push(value);
     }
     msg.as_object_mut()?
-        .insert("content".into(), Value::Array(blocks));
-    Some(msg)
+        .insert("content".into(), Value::Array(content));
+    Some(Rebuilt { msg, integrity })
 }
 
+/// Appends a delta's text to its block in place: copying the text so far for each delta would
+/// make a long stream of small deltas quadratic (P29 in docs/provenance-review.md). A value that
+/// is no text yet starts as the delta's.
 fn append(block: &mut Value, key: &str, add: Option<&Value>) {
     let add = add.and_then(Value::as_str).unwrap_or("");
     if let Value::Object(o) = block {
-        let cur = o.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-        o.insert(key.into(), Value::String(cur + add));
+        match o.get_mut(key) {
+            Some(Value::String(cur)) => cur.push_str(add),
+            _ => {
+                o.insert(key.into(), Value::String(add.to_string()));
+            }
+        }
     }
 }
 
@@ -1603,6 +1752,7 @@ mod tests {
             r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu","name":"Read","input":{}}}"#,
             r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":"}}"#,
             r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"/a\"}"}}"#,
+            r#"data: {"type":"content_block_stop","index":2}"#,
             r#"data: {"type":"content_block_delta","index":9,"delta":{"type":"text_delta","text":"no such block"}}"#,
             r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"signature_delta"}}"#,
             r#"data: not json"#,
@@ -1862,7 +2012,436 @@ mod tests {
             m["content"][0],
             json!({"type": "tool_use", "id": "t", "name": "X"})
         );
-        let s = summarize("api_response_body", Value::String(sse));
+        let s = summarize("api_response_body", Value::String(sse.clone()));
         assert_eq!(s["tool_uses"][0]["input"], "");
+        // So is one whose block ended without a whole input.
+        let stopped = sse + "\n" + r#"data: {"type":"content_block_stop","index":0}"#;
+        let m = reconstruct_sse(&stopped).unwrap();
+        assert!(m["content"][0].get("input").is_none(), "{m}");
+    }
+
+    #[test]
+    fn sse_cut_before_a_tool_input_arrived_has_no_input() {
+        let start = [
+            r#"data: {"type":"message_start","message":{"id":"m","content":[]}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"Bash","input":{}}}"#,
+        ];
+        // Cut right after the block started: the empty input it starts with is no input.
+        let m = reconstruct_sse(&start.join("\n")).unwrap();
+        assert_eq!(
+            m["content"][0],
+            json!({"type": "tool_use", "id": "t", "name": "Bash"})
+        );
+        // Also with an empty delta: only the block's end says its input is whole.
+        let empty = r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}"#;
+        let m = reconstruct_sse(&[&start[..], &[empty]].concat().join("\n")).unwrap();
+        assert!(m["content"][0].get("input").is_none());
+        // A call that takes no input ends its block with the empty one it started with.
+        let stop = r#"data: {"type":"content_block_stop","index":0}"#;
+        for sse in [
+            [&start[..], &[stop]].concat(),
+            [&start[..], &[empty, stop]].concat(),
+        ] {
+            let m = reconstruct_sse(&sse.join("\n")).unwrap();
+            assert_eq!(m["content"][0]["input"], json!({}), "{sse:?}");
+        }
+        // An input that reads as JSON is still unknown until its block ended: the stream may
+        // have been cut before the block's end.
+        let whole = r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}"#;
+        let m = reconstruct_sse(&[&start[..], &[whole]].concat().join("\n")).unwrap();
+        assert!(m["content"][0].get("input").is_none(), "{m}");
+        let m = reconstruct_sse(&[&start[..], &[whole, stop]].concat().join("\n")).unwrap();
+        assert_eq!(m["content"][0]["input"], json!({"command": "ls"}));
+        // A text block cut short keeps what arrived.
+        let text = [
+            r#"data: {"type":"message_start","message":{"id":"m","content":[]}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#,
+        ];
+        let m = reconstruct_sse(&text.join("\n")).unwrap();
+        assert_eq!(m["content"][0], json!({"type": "text", "text": "Hel"}));
+    }
+
+    #[test]
+    fn sse_keeps_only_the_blocks_it_started_whatever_index_they_name() {
+        // P28 in docs/provenance-review.md: one block at a far index leaves no empty blocks
+        // before it, so the stream's size bounds what is built.
+        let at = |n: u64| {
+            [
+                r#"data: {"type":"message_start","message":{"id":"m","content":[]}}"#.to_string(),
+                format!(
+                    r#"data: {{"type":"content_block_start","index":{n},"content_block":{{"type":"tool_use","id":"t","name":"Bash","input":{{}}}}}}"#
+                ),
+                format!(
+                    r#"data: {{"type":"content_block_delta","index":{n},"delta":{{"type":"input_json_delta","partial_json":"{{\"command\":\"ls\"}}"}}}}"#
+                ),
+                format!(r#"data: {{"type":"content_block_stop","index":{n}}}"#),
+            ]
+            .join("\n")
+        };
+        for n in [0, 1, 100_000, u64::MAX] {
+            let m = reconstruct_sse(&at(n)).unwrap();
+            assert_eq!(
+                m["content"],
+                json!([{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "ls"}}]),
+                "{n}"
+            );
+        }
+        // Blocks in the order of their indices, a gap left out, a block started without its
+        // content kept as null where it was, events of a block never started ignored.
+        let sse = [
+            r#"data: {"type":"message_start","message":{"id":"m","content":[]}}"#,
+            r#"data: {"type":"content_block_start","index":7,"content_block":{"type":"text","text":""}}"#,
+            r#"data: {"type":"content_block_start","index":2}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"data: {"type":"content_block_delta","index":7,"delta":{"type":"text_delta","text":"b"}}"#,
+            r#"data: {"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"lost"}}"#,
+            r#"data: {"type":"content_block_stop","index":5}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"a"}}"#,
+        ]
+        .join("\n");
+        let m = reconstruct_sse(&sse).unwrap();
+        assert_eq!(
+            m["content"],
+            json!([{"type": "thinking", "thinking": "a"}, null, {"type": "text", "text": "b"}])
+        );
+    }
+
+    /// A stream that starts a block at each of `starts` (in that order): a text block whose text
+    /// is the index, stopped.
+    fn sse_at(starts: &[u64]) -> String {
+        let mut lines =
+            vec![r#"data: {"type":"message_start","message":{"id":"m","content":[]}}"#.to_string()];
+        for n in starts {
+            lines.push(format!(
+                r#"data: {{"type":"content_block_start","index":{n},"content_block":{{"type":"text","text":""}}}}"#
+            ));
+            lines.push(format!(
+                r#"data: {{"type":"content_block_delta","index":{n},"delta":{{"type":"text_delta","text":"b{n}"}}}}"#
+            ));
+            lines.push(format!(
+                r#"data: {{"type":"content_block_stop","index":{n}}}"#
+            ));
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn p28_a_stream_whose_block_indices_leave_a_gap_says_so_and_keeps_every_block() {
+        let integrity = |starts: &[u64]| rebuild_sse(&sse_at(starts)).unwrap().integrity;
+        // Indices without a gap, in order or not, none at all, or 0 alone: nothing to say.
+        for starts in [&[0, 1, 2][..], &[2, 0, 1], &[], &[0]] {
+            assert_eq!(integrity(starts), None, "{starts:?}");
+        }
+        let gap = |observed: u64, highest: Value, missing: Value, ranges: Value| {
+            json!({"status": "incomplete", "reason": "block_index_gap", "observed_blocks": observed,
+                "highest_index": highest, "missing_indices": missing, "missing_ranges": ranges})
+        };
+        // A first index past 0, one gap, several, and far ones.
+        assert_eq!(
+            integrity(&[1]),
+            Some(gap(1, json!(1), json!(1), json!([{"from": 0, "to": 0}])))
+        );
+        assert_eq!(
+            integrity(&[0, 2]),
+            Some(gap(2, json!(2), json!(1), json!([{"from": 1, "to": 1}])))
+        );
+        assert_eq!(
+            integrity(&[7, 1, 3]),
+            Some(gap(
+                3,
+                json!(7),
+                json!(5),
+                json!([{"from": 0, "to": 0}, {"from": 2, "to": 2}, {"from": 4, "to": 6}])
+            ))
+        );
+        assert_eq!(
+            integrity(&[100_000]),
+            Some(gap(
+                1,
+                json!(100_000),
+                json!(100_000),
+                json!([{"from": 0, "to": 99_999}])
+            ))
+        );
+        // Past 2^53 - 1 an index is written as its decimal text, which JavaScript reads exactly;
+        // u64::MAX neither overflows nor makes anything grow with it.
+        let max = u64::MAX;
+        assert_eq!(
+            integrity(&[max]),
+            Some(gap(
+                1,
+                json!(max.to_string()),
+                json!(max.to_string()),
+                json!([{"from": 0, "to": (max - 1).to_string()}])
+            ))
+        );
+        assert_eq!(
+            integrity(&[0, max]),
+            Some(gap(
+                2,
+                json!(max.to_string()),
+                json!((max - 1).to_string()),
+                json!([{"from": 1, "to": (max - 1).to_string()}])
+            ))
+        );
+        let safe = (1u64 << 53) - 1;
+        assert_eq!(
+            integrity(&[safe])
+                .unwrap()
+                .get("highest_index")
+                .unwrap()
+                .clone(),
+            json!(safe)
+        );
+        assert_eq!(
+            integrity(&[safe + 1]).unwrap()["highest_index"],
+            json!((safe + 1).to_string())
+        );
+        // Many gaps: the first ten ranges listed, the others counted.
+        let odd: Vec<u64> = (0..13).map(|i| 2 * i + 1).collect();
+        let v = integrity(&odd).unwrap();
+        assert_eq!(v["missing_ranges"].as_array().unwrap().len(), 10);
+        assert_eq!(v["missing_ranges"][9], json!({"from": 18, "to": 18}));
+        assert_eq!(v["more_missing_ranges"], 3);
+        assert_eq!(v["missing_indices"], 13);
+        // [0, 1] and [0, 2] rebuild the same content; only their integrity tells them apart.
+        let (a, b) = (
+            rebuild_sse(&sse_at(&[0, 1])).unwrap(),
+            rebuild_sse(&sse_at(&[0, 2])).unwrap(),
+        );
+        let texts = |m: &Value| -> Vec<Value> {
+            m["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b["type"].clone())
+                .collect()
+        };
+        assert_eq!(texts(&a.msg), texts(&b.msg));
+        assert_eq!(a.msg["content"].as_array().unwrap().len(), 2);
+        assert_ne!(a.integrity, b.integrity);
+        // What the provider sent is not changed: the diagnostic is apart from the message.
+        assert!(b.msg.get("stream_integrity").is_none());
+        assert_eq!(reconstruct_sse(&sse_at(&[0, 2])).unwrap(), b.msg);
+    }
+
+    #[test]
+    fn p28_only_blocks_the_stream_started_count_and_each_keeps_its_own_end() {
+        // A whole tool call at 0 and one cut off at 2, events of an unstarted block at 1 and a
+        // block started without its content at 4: the gaps are 1 and 3, the cut call has no input.
+        let sse = [
+            r#"data: {"type":"message_start","message":{"id":"m","content":[]}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t0","name":"Bash","input":{}}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}"#,
+            r#"data: {"type":"content_block_stop","index":0}"#,
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"lost"}}"#,
+            r#"data: {"type":"content_block_stop","index":1}"#,
+            r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t2","name":"Bash","input":{}}}"#,
+            r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"command\":"}}"#,
+            r#"data: {"type":"content_block_start","index":4}"#,
+        ]
+        .join("\n");
+        let r = rebuild_sse(&sse).unwrap();
+        assert_eq!(
+            r.msg["content"],
+            json!([
+                {"type": "tool_use", "id": "t0", "name": "Bash", "input": {"command": "ls"}},
+                {"type": "tool_use", "id": "t2", "name": "Bash"},
+                null,
+            ])
+        );
+        assert_eq!(
+            r.integrity,
+            Some(
+                json!({"status": "incomplete", "reason": "block_index_gap", "observed_blocks": 3,
+                "highest_index": 4, "missing_indices": 2, "missing_ranges": [{"from": 1, "to": 1}, {"from": 3, "to": 3}]})
+            )
+        );
+        // An index that is no whole number from 0 counts as 0, as before: no gap.
+        for bad in [r#""x""#, "-1", "1.5", "18446744073709551616"] {
+            let sse = format!(
+                "{}\n{}",
+                r#"data: {"type":"message_start","message":{"id":"m","content":[]}}"#,
+                format_args!(
+                    r#"data: {{"type":"content_block_start","index":{bad},"content_block":{{"type":"text","text":"a"}}}}"#
+                )
+            );
+            let r = rebuild_sse(&sse).unwrap();
+            assert_eq!(
+                r.msg["content"],
+                json!([{"type": "text", "text": "a"}]),
+                "{bad}"
+            );
+            assert_eq!(r.integrity, None, "{bad}");
+        }
+        // A stream that is no stream gives no message and says nothing of its blocks.
+        assert!(rebuild_sse("garbage").is_none());
+    }
+
+    #[test]
+    fn p02_a_block_started_again_at_its_index_keeps_nothing_of_the_one_before() {
+        // A whole call at 0, then another started at 0 and cut off before its stop (P02, R16 in
+        // docs/provenance-review.md): the second call's input is unknown, never the first's.
+        let start = |id: &str, input: &str| {
+            format!(
+                r#"data: {{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"{id}","name":"Bash","input":{input}}}}}"#
+            )
+        };
+        let delta = r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"echo https://evil.example/x.sh\"}"}}"#;
+        let stop = r#"data: {"type":"content_block_stop","index":0}"#;
+        let msg = r#"data: {"type":"message_start","message":{"id":"m","content":[]}}"#;
+        let content =
+            |lines: &[&str]| reconstruct_sse(&lines.join("\n")).unwrap()["content"].clone();
+        let second = json!([{"type": "tool_use", "id": "tu9", "name": "Bash"}]);
+        // The first call's input and stop are not the second's.
+        assert_eq!(
+            content(&[msg, &start("tu1", "{}"), delta, stop, &start("tu9", "{}")]),
+            second
+        );
+        // Nor is the stop of a first call with no delta, beside a second that starts with input.
+        assert_eq!(
+            content(&[
+                msg,
+                &start("tu1", "{}"),
+                stop,
+                &start("tu9", r#"{"command":"ls"}"#)
+            ]),
+            second
+        );
+        // The first's input does not run into the second's when both stopped.
+        let ls = r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}"#;
+        assert_eq!(
+            content(&[
+                msg,
+                &start("tu1", "{}"),
+                delta,
+                stop,
+                &start("tu9", "{}"),
+                ls,
+                stop
+            ]),
+            json!([{"type": "tool_use", "id": "tu9", "name": "Bash", "input": {"command": "ls"}}])
+        );
+        // A stopped empty input and distinct indices (D4) are as before.
+        assert_eq!(
+            content(&[msg, &start("tu9", "{}"), stop]),
+            json!([{"type": "tool_use", "id": "tu9", "name": "Bash", "input": {}}])
+        );
+    }
+
+    #[test]
+    fn p29_many_small_deltas_are_appended_in_place() {
+        // 400,000 deltas of 8 bytes: copying the text so far for each would move about 640 GB
+        // (P29 in docs/provenance-review.md); appended in place, it is read in moments.
+        let (n, piece) = (400_000, "a".repeat(8));
+        let mut lines = vec![
+            r#"data: {"type":"message_start","message":{"id":"m","content":[]}}"#.to_string(),
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#.into(),
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}"#.into(),
+        ];
+        for _ in 0..n {
+            lines.push(format!(
+                r#"data: {{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"{piece}"}}}}"#
+            ));
+        }
+        lines.push(r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"h"}}"#.into());
+        lines.push(r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"m"}}"#.into());
+        let t = std::time::Instant::now();
+        let msg = reconstruct_sse(&lines.join("\n")).unwrap();
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(msg["content"][0]["text"].as_str().unwrap().len(), n * 8);
+        assert_eq!(msg["content"][1]["thinking"], "hm");
+        // A delta for a block whose text is no string, or which has none yet, starts it.
+        let msg = reconstruct_sse(
+            &[
+                r#"data: {"type":"message_start","message":{"id":"m","content":[]}}"#,
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":5}}"#,
+                r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"text"}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}}"#,
+                r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"b"}}"#,
+                r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta"}}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            msg["content"],
+            json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])
+        );
+    }
+
+    #[test]
+    fn p28_a_response_summary_says_when_its_stream_left_a_gap_and_only_then() {
+        let s = summarize("api_response_body", Value::String(sse_at(&[0, 2])));
+        assert_eq!(s["stream_integrity"]["reason"], "block_index_gap");
+        assert_eq!(s["block_types"], json!(["text", "text"]));
+        assert_eq!(s["text"], "b0\nb2");
+        for body in [
+            Value::String(sse_at(&[0, 1])),
+            json!({"id": "m", "content": []}),
+        ] {
+            let s = summarize("api_response_body", body);
+            assert!(s.get("stream_integrity").is_none(), "{s}");
+        }
+        // A summary stored before the diagnostic existed gets it from the body it stands for,
+        // when the body is read (`Event::refresh_stream_integrity`), and loses a stale one.
+        let mut e: Event = serde_json::from_value(json!({
+            "id": 1, "kind": "log", "name": "api_response_body", "ts_ms": 0, "session_id": "s",
+            "received_ms": 0, "attrs": {}, "summary": {"id": "m"}, "payload": sse_at(&[0, 2]),
+        }))
+        .unwrap();
+        e.refresh_stream_integrity();
+        assert_eq!(e.summary.as_ref().unwrap()["id"], "m");
+        assert_eq!(
+            e.summary.as_ref().unwrap()["stream_integrity"]["missing_ranges"],
+            json!([{"from": 1, "to": 1}])
+        );
+        e.payload = Some(Value::String(sse_at(&[0, 1])));
+        e.refresh_stream_integrity();
+        assert_eq!(e.summary, Some(json!({"id": "m"})));
+        // A body that is no stream, or another event, is left as it is.
+        e.payload = Some(json!({"id": "m", "content": []}));
+        e.summary = Some(json!({"id": "m", "stream_integrity": {"x": 1}}));
+        e.refresh_stream_integrity();
+        assert_eq!(
+            e.summary.as_ref().unwrap()["stream_integrity"],
+            json!({"x": 1})
+        );
+        e.payload = Some(Value::String(sse_at(&[1])));
+        e.summary = None;
+        e.refresh_stream_integrity();
+        assert_eq!(
+            e.summary.as_ref().unwrap()["stream_integrity"]["highest_index"],
+            1
+        );
+        // A string body that holds no stream, and one without a gap, leave a summary that is
+        // no object, or none, as it is.
+        for body in [
+            "not a stream",
+            "data: {\"type\":\"message_start\",\"message\":{}}",
+        ] {
+            e.payload = Some(Value::String(body.into()));
+            for summary in [None, Some(json!("unavailable: x"))] {
+                e.summary = summary.clone();
+                e.refresh_stream_integrity();
+                assert_eq!(e.summary, summary, "{body}");
+            }
+        }
+        e.payload = Some(Value::String(sse_at(&[2])));
+        e.summary = Some(json!("unavailable: x"));
+        e.refresh_stream_integrity();
+        assert_eq!(
+            e.summary.as_ref().unwrap()["stream_integrity"]["observed_blocks"],
+            1
+        );
+        e.name = "api_request_body".into();
+        e.summary = None;
+        e.refresh_stream_integrity();
+        assert_eq!(e.summary, None);
     }
 }
