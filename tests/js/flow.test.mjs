@@ -241,6 +241,51 @@ test('a failed model call says why, and counts as failed', () => {
   assert.equal(lost.view.text, '✗ Connection error.');
 });
 
+// A response body that ended in a refusal (stop_details as the API sends it).
+const refusedBody = (s, rq, { model = OPUS, category = 'cyber', explanation = 'Cyber safeguards flagged this message.', recommended } = {}) =>
+  log('api_response_body', { request_id: rq, request_body_id: 'b-' + rq }, { ts: T(s), summary: { model, text: '', tool_uses: [], stop_reason: 'refusal',
+    stop_details: { type: 'refusal', category, explanation, ...(recommended ? { recommended_model: recommended } : {}) } } });
+
+test('a model call that its model refused reads as refused, from its response body alone', () => {
+  // As a caller that logs no api_refusal sends it: only the body's stop_reason says so.
+  const m = flow([prompt(0, 'find the list'), refusedBody(2, 'r1', { recommended: HAIKU }), call(2, 'r1', { dur: 2, cost_usd: 0.002 })]);
+  const b = blocks(m.root)[1];
+  assert.equal(b.view.chip, 'refused');
+  assert.equal(b.view.status, 'refused');
+  assert.equal(b.view.text, '🚫 refused by Opus 5.5 · cyber: Cyber safeguards flagged this message. · retry on Haiku 5.5');
+  assert.match(b.view.foot, /^1 call · .* · \$0\.0020 · 2\.0s · 🚫 1 refused$/);   // its cost stays
+  assert.match(b.view.detail[0], /🚫 Opus 5\.5 · .* · 🚫 refused by Opus 5\.5 · cyber: Cyber safeguards/);
+  // Claude Code's api_refusal says so without a body (category only with OTEL_LOG_TOOL_DETAILS).
+  const cc = blocks(flow([prompt(0, 'go'), call(2, 'r1'), log('api_refusal', { request_id: 'r1', model: OPUS, category: 'bio' }, { ts: T(2) })]).root)[1];
+  assert.equal(cc.view.status, 'refused');
+  assert.equal(cc.view.text, '🚫 refused by Opus 5.5 · bio');
+  // A call that ended normally is no refusal.
+  const ok = blocks(flow([prompt(0, 'go'), call(2, 'r1')]).root)[1];
+  assert.equal(ok.view.chip, 'thinking');
+  assert.equal(ok.view.status, 'done');
+});
+
+test('a block with only some calls refused warns; a fallback another model answered says who answered', () => {
+  const mixed = blocks(flow([prompt(0, 'go'), refusedBody(2, 'r1'), call(2, 'r1'), call(5, 'r2')]).root)[1];
+  assert.equal(mixed.items.length, 2);
+  assert.equal(mixed.view.chip, 'thinking');
+  assert.equal(mixed.view.status, 'warn');
+  assert.match(mixed.view.foot, / · 🚫 1 refused$/);
+  // Still waiting for the response: running, whatever an earlier call did.
+  const live = blocks(flow([prompt(0, 'go'), refusedBody(2, 'r1'), call(2, 'r1'),
+    log('api_request_body', { request_body_id: 'b2', model: OPUS, query_source: 'repl_main_thread' }, { ts: T(2.2), summary: { model: OPUS } })]).root)[1];
+  assert.equal(live.view.status, 'running');
+  // The API's server-side fallback: Opus refused, Sonnet answered. Not a refusal of the call.
+  const fb = blocks(flow([prompt(0, 'go'),
+    log('api_response_body', { request_id: 'r1', request_body_id: 'b1' }, { ts: T(2), summary: { model: 'claude-sonnet-5-5', text: 'Here it is.', tool_uses: [], stop_reason: 'end_turn',
+      fallbacks: [{ from: OPUS, to: 'claude-sonnet-5-5' }] } }),
+    call(2, 'r1', { model: 'claude-sonnet-5-5' })]).root)[1];
+  assert.equal(fb.view.chip, 'thinking');
+  assert.equal(fb.view.status, 'done');
+  assert.equal(fb.view.text, '↪ Opus 5.5 refused → answered by Sonnet 5.5 · Here it is.');
+  assert.match(fb.view.foot, / · ↪ 1 to fallback$/);
+});
+
 test('a prompt logged as prompt_text, and /quit without a command source, read as usual', () => {
   const m = flow([log('user_prompt', { prompt_text: 'hello' }, { ts: T(0) }), call(2, 'r1'), prompt(4, '/quit', { command_name: 'quit' })]);
   assert.equal(shape(m.root), 'prompt > model > end');

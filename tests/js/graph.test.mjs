@@ -947,6 +947,98 @@ test('model icons count calls, cost, errors, refusals and fallbacks', () => {
   assert.equal(g.nodes.get('main').sub, '1 call · $0.500');
 });
 
+test('a refusal only the response body or the span reports counts too, once, and marks the model and its arrow', () => {
+  const body = (rq, ts, summary) => log('api_response_body', { request_id: rq, request_body_id: 'b-' + rq }, { ts, summary: { text: '', tool_uses: [], ...summary } });
+  // Another exporter (no api_refusal): the body's stop_reason, as the session that asked for this logged it.
+  const g = graph([
+    log('user_prompt', { prompt: 'find the list' }, { ts: T(0) }),
+    body('r1', T(1), { model: 'claude-sonnet-5-5', stop_reason: 'refusal', stop_details: { type: 'refusal', category: 'cyber', explanation: 'flagged' } }),
+    log('api_request', { request_id: 'r1', model: 'claude-sonnet-5-5', input_tokens: 4, cache_creation_tokens: 631, output_tokens: 2, cost_usd: 0.0016 }, { ts: T(1) }),
+  ]);
+  const m = g.nodes.get('model:claude-sonnet-5-5'), up = g.edges.get('main>model:claude-sonnet-5-5');
+  assert.equal(m.sub, '1 call · $0.0016');   // still a call, with its cost
+  assert.equal(m.sub2, '🚫 1 refused');
+  assert.equal(m.flag, 'refused');
+  assert.equal(up.l2, '1 call · 🚫 1 refused');
+  assert.equal(up.flag, 'refused');
+  // Claude Code logs api_refusal and the body says so too: one refusal, not two.
+  const cc = graph([
+    body('r1', T(1), { model: 'claude-opus-5-5', stop_reason: 'refusal' }),
+    log('api_request', { request_id: 'r1', model: 'claude-opus-5-5' }, { ts: T(1) }),
+    log('api_refusal', { request_id: 'r1', model: 'claude-opus-5-5' }, { ts: T(1) }),
+  ]);
+  assert.equal(cc.nodes.get('model:claude-opus-5-5').sub2, '🚫 1 refused');
+  // Only the span: its stop_reason (the span stands in for the api_request).
+  const sp = graph([span('claude_code.llm_request', { request_id: 'r1', model: 'claude-opus-5-5', stop_reason: 'refusal', success: true }, { ts: T(1), end: T(2) })]);
+  assert.equal(sp.nodes.get('model:claude-opus-5-5').flag, 'refused');
+  // Some of an arrow's calls refused: reddened, not red. A model that never refused: no mark.
+  const some = graph([
+    body('r1', T(1), { model: 'claude-opus-5-5', stop_reason: 'refusal' }),
+    log('api_request', { request_id: 'r1', model: 'claude-opus-5-5' }, { ts: T(1) }),
+    log('api_request', { request_id: 'r2', model: 'claude-opus-5-5' }, { ts: T(2) }),
+    log('api_request', { request_id: 'r3', model: 'claude-haiku-5-5' }, { ts: T(3) }),
+  ]);
+  assert.equal(some.edges.get('main>model:claude-opus-5-5').flag, 'some-refused');
+  assert.equal(some.nodes.get('model:claude-haiku-5-5').flag, '');
+  assert.equal(some.edges.get('main>model:claude-haiku-5-5').flag, '');
+});
+
+test('a fallback only the response body reports is counted on the model that refused', () => {
+  const g = graph([
+    log('api_response_body', { request_id: 'r1', request_body_id: 'b1' }, { ts: T(1), summary: { model: 'claude-sonnet-5-5', text: 'ok', tool_uses: [], stop_reason: 'end_turn',
+      fallbacks: [{ from: 'claude-opus-5-5', to: 'claude-sonnet-5-5' }] } }),
+    log('api_request', { request_id: 'r1', model: 'claude-sonnet-5-5' }, { ts: T(1) }),
+  ]);
+  const opus = g.nodes.get('model:claude-opus-5-5');
+  assert.equal(opus.sub2, '↪ 1 to fallback');
+  assert.equal(opus.flag, 'fallback');
+  assert.equal(g.nodes.get('model:claude-sonnet-5-5').flag, '');
+  assert.equal(g.edges.get('main>model:claude-opus-5-5').flag, '');   // answered: not a refused arrow
+  // The api_refusal hop and the existing count: one fallback, on the model that refused.
+  const cc = graph([
+    log('api_refusal', { request_id: 'r1', model: 'claude-opus-5-5', server_fallback_hop: true }, { ts: T(1) }),
+    log('api_response_body', { request_id: 'r1', request_body_id: 'b1' }, { ts: T(1), summary: { model: 'claude-sonnet-5-5', fallback_served: true, fallbacks: [] } }),
+    log('api_request', { request_id: 'r1', model: 'claude-sonnet-5-5' }, { ts: T(1) }),
+  ]);
+  assert.equal(cc.nodes.get('model:claude-opus-5-5').sub2, '↪ 1 to fallback');
+  assert.equal(cc.nodes.get('model:claude-sonnet-5-5').sub2, '');
+});
+
+test('refusedCalls tells refused from fallback calls, with what the body says, by request id', () => {
+  const r = Graph.refusedCalls([
+    // Named by its request body alone: rb2rq gives its request id.
+    log('api_refusal', { request_body_id: 'b1', model: 'claude-opus-5-5', category: 'cyber' }, { ts: T(1) }),
+    log('api_response_body', { request_id: 'r2', request_body_id: 'b2' }, { ts: T(2), summary: { model: 'claude-sonnet-5-5', stop_reason: 'refusal',
+      stop_details: { category: 'bio', explanation: 'no', recommended_model: 'claude-haiku-5-5' }, fallbacks: [{ from: 'claude-opus-5-5', to: 'claude-sonnet-5-5' }] } }),
+    log('api_refusal', { request_id: 'r3', model: 'claude-opus-5-5', server_fallback_hop: 'true' }, { ts: T(3) }),
+    log('api_response_body', { request_id: 'r4', request_body_id: 'b4' }, { ts: T(4), summary: { model: 'm', stop_reason: 'end_turn', fallbacks: [] } }),
+    log('api_request', { request_id: 'r5', model: 'm', stop_reason: 'end_turn' }, { ts: T(5) }),
+    log('api_refusal', { model: 'm' }, { ts: T(6) }),   // no request to file it under
+  ], new Map([['b1', 'r1']]));
+  same([...r.keys()], ['r1', 'r2', 'r3']);
+  same(r.get('r1'), { kind: 'refused', model: 'claude-opus-5-5', served: null, category: 'cyber', explanation: null, recommended: null, logged: true });
+  // Refused by the fallback model too: the call ended in the refusal, by the model that served it last.
+  same(r.get('r2'), { kind: 'refused', model: 'claude-sonnet-5-5', served: 'claude-sonnet-5-5', category: 'bio', explanation: 'no', recommended: 'claude-haiku-5-5', logged: false });
+  same(r.get('r3'), { kind: 'fallback', model: 'claude-opus-5-5', served: null, category: null, explanation: null, recommended: null, logged: true });
+  assert.equal(Graph.refusalText(r.get('r2'), 50), '🚫 refused by Sonnet 5.5 · bio: no · retry on Haiku 5.5');
+  assert.equal(Graph.refusalText(r.get('r3')), '↪ Opus 5.5 refused → answered by another model');
+  assert.equal(Graph.refusalText({ kind: 'refused', model: null }), '🚫 refused');
+  assert.equal(Graph.refusalText(null), '');
+  // What a record leaves out: no attributes, no model in the body, a fallback block without its `to`.
+  const sparse = Graph.refusedCalls([
+    { ...log('api_refusal', {}, { ts: T(1) }), attrs: undefined },
+    log('api_response_body', { request_id: 'r1', model: 'claude-opus-5-5' }, { ts: T(2), summary: { stop_reason: 'refusal' } }),
+    log('api_response_body', { request_id: 'r2' }, { ts: T(3), summary: { model: 'claude-sonnet-5-5', fallbacks: [{ from: null, to: null }] } }),
+    log('api_response_body', { request_id: 'r3' }, { ts: T(4), summary: { fallbacks: [{ from: 'claude-opus-5-5', to: null }] } }),
+  ]);
+  same([...sparse.keys()], ['r1', 'r2', 'r3']);
+  assert.equal(sparse.get('r1').model, 'claude-opus-5-5');   // the record's own model
+  assert.equal(sparse.get('r1').served, null);
+  assert.equal(sparse.get('r2').served, 'claude-sonnet-5-5');   // the body's model answered
+  assert.equal(Graph.refusalText(sparse.get('r2')), '↪ the model refused → answered by Sonnet 5.5');
+  assert.equal(sparse.get('r3').served, null);
+});
+
 // ------------------------------------------------------------------ calls behind a model icon
 
 const callsOf = (s, model) => Graph.modelCalls(Graph.buildGraph(s).nodes.get('model:' + model), s.rows).map(x => ({ key: x.row.key, who: x.who, badge: x.row.view.badge }));
@@ -1402,6 +1494,36 @@ test('the graph renders a busy session, again as it changes, and its panels page
   dapp.Graph.render([s, cs], cs.id);
   assert.equal(dom.document.getElementById('gTitle').textContent, 'Session cx1');
   assert.match(open('main'), /prompts0/);
+});
+
+test('the graph draws a refusing model with a red ring and badge, its arrow in red, and a fallback\'s with a yellow badge', () => {
+  const dom = fakeDom();
+  const dapp = load({ now: NOW, dom });
+  const s = session(dapp, [
+    log('user_prompt', { prompt: 'find the list' }, { ts: T(0) }),
+    log('api_response_body', { request_id: 'r1', request_body_id: 'b1' }, { ts: T(1), summary: { model: 'claude-sonnet-5-5', text: '', tool_uses: [], stop_reason: 'refusal' } }),
+    log('api_request', { request_id: 'r1', model: 'claude-sonnet-5-5' }, { ts: T(1) }),
+    log('api_refusal', { request_id: 'r2', model: 'claude-opus-5-5', server_fallback_hop: true }, { ts: T(2) }),
+    log('api_request', { request_id: 'r2', model: 'claude-haiku-5-5' }, { ts: T(2) }),
+  ]);
+  dapp.S.sessions.set(s.id, s);
+  dapp.Graph.render([s], s.id);
+  const icon = key => dom.document.getElementById('gNodes').children.find(c => c.getAttribute('data-key') === key);
+  const kinds = key => icon(key).children.map(c => c.getAttribute('class'));
+  const sonnet = icon('model:claude-sonnet-5-5');
+  assert.match(sonnet.getAttribute('class'), /\bf-refused\b/);
+  same(kinds('model:claude-sonnet-5-5').slice(0, 5), ['halo', 'refused-ring', 'body', 'model-ini', 'badge-dot refused']);
+  assert.ok(kinds('model:claude-sonnet-5-5').includes('badge-bar'));
+  assert.match(icon('model:claude-opus-5-5').getAttribute('class'), /\bf-fallback\b/);
+  assert.ok(kinds('model:claude-opus-5-5').includes('badge-dot fallback'));
+  assert.ok(!kinds('model:claude-opus-5-5').includes('refused-ring'));
+  assert.equal(icon('model:claude-haiku-5-5').getAttribute('class').includes(' f-'), false);
+  // The arrow to the model that refused is red, with a red head; the others keep theirs.
+  const arrows = dom.document.getElementById('gEdges').children;
+  const refused = arrows.filter(p => /\brefused\b/.test(p.getAttribute('class')));
+  assert.equal(refused.length, 1);
+  assert.equal(refused[0].getAttribute('marker-end'), 'url(#mk-refused)');
+  assert.ok(arrows.filter(p => /\be-mout\b/.test(p.getAttribute('class')) && !/refused/.test(p.getAttribute('class'))).every(p => p.getAttribute('marker-end') === 'url(#mk-mout)'));
 });
 
 test('the code a command runs is listed on the Terminal icon and its arrows', () => {

@@ -124,6 +124,8 @@ const Flow = (() => {
       const rs = resp.get(a.request_id) || {};
       // How Claude Code says the call ended early (request_status, 2.1.349 and later): cut off or stopped.
       const early = e.name === 'api_request' ? Graph.requestStatus(a) : null;
+      // Refused by its model (Graph.refusedCalls): ended in the refusal, or answered by a fallback.
+      const rf = f.refused?.get(a.request_id) || null;
       const start = running ? e.ts_ms : Graph.sentAt(e) ?? e.ts_ms, end = running ? Math.max(f.now, start) : Math.max(e.ts_ms, start);
       add({ kind: q === 'compact' ? 'compact' : 'model', lane: who, id, start, end, sort: start,
         model: a.model || e.summary?.model || rs.model || '', side: isSide(q), qsrc: q, running, noResult: !!lost, why: lost?.reason ?? null,
@@ -131,6 +133,7 @@ const Flow = (() => {
         tin: (num(a.input_tokens) || 0) + (num(a.cache_read_tokens) || 0) + (num(a.cache_creation_tokens) || 0), tout: num(a.output_tokens) || 0,
         cost: num(a.cost_usd), dur: running || lost ? null : end - start, text: rs.text || '', tools: rs.tool_uses ? rs.tool_uses.map(t => t.name) : asked.get(a.request_id) || [],
         cut: early === 'failed', stopped: early === 'cancelled', discarded: !early && f.discarded.has(a.request_id),
+        refused: rf?.kind === 'refused', fallback: rf?.kind === 'fallback', refusal: rf,
         // The inspector found the block indices of its saved stream discontinuous.
         gap: rs.stream_integrity?.status === 'incomplete' });
     };
@@ -361,7 +364,7 @@ const Flow = (() => {
   // (running, failed: all of its calls failed, warn: some did, done).
   const laneName = (lane, ctx) => lane === MAIN ? ctx.f.agentName : ctx.agents.get(lane)?.node.type || 'subagent';
   const base = p => /^[~.]?\//.test(String(p)) ? String(p).split('/').filter(Boolean).pop() || p : oneLine(p, 60);
-  const mark = i => i.running ? '⏳' : i.rejected ? '⊘' : i.failed ? '✗' : i.cut ? '✂' : i.stopped ? '■' : i.unknown ? '?' : i.noResult ? '·' : '✓';
+  const mark = i => i.running ? '⏳' : i.rejected ? '⊘' : i.failed ? '✗' : i.refused ? '🚫' : i.cut ? '✂' : i.stopped ? '■' : i.unknown ? '?' : i.noResult ? '·' : '✓';
   const money = (c, ctx) => ctx.noCost ? '' : fmtCost(c);
   // Names with how often each occurs, in order of first occurrence: "Read ×2, Bash".
   const counted = names => { const m = new Map(); for (const x of names) m.set(x, (m.get(x) || 0) + 1); return [...m].map(([k, n]) => n > 1 ? `${k} ×${n}` : k).join(', '); };
@@ -385,22 +388,27 @@ const Flow = (() => {
         const who = laneName(b.lane, ctx);
         const tools = its.flatMap(i => i.tools);
         const running = its.filter(i => i.running).length;
-        const chip = b.kind === 'compact' ? 'compact' : last.side ? String(last.qsrc).replace(/_/g, ' ') : 'thinking';
+        // Calls their model refused: a block of only those reads as refused, at a glance.
+        const refused = its.filter(i => i.refused).length, fellBack = its.filter(i => i.fallback).length;
+        const chip = b.kind === 'compact' ? 'compact' : refused === n ? 'refused' : last.side ? String(last.qsrc).replace(/_/g, ' ') : 'thinking';
         const title = b.kind === 'compact' ? `Compact conversation · ${models.join(' + ')}` : `${who} · ${models.join(' + ')}`;
         const text = last.running ? '⏳ waiting for the response…' : last.noResult ? `∅ no response logged (${last.why})` : last.failed ? `✗ ${last.error}`
+          : last.refusal ? Graph.refusalText(last.refusal, 600) + (last.text ? ' · ' + oneLine(last.text, 300) : '')
           : last.text ? oneLine(last.text, 600) : tools.length ? '→ ' + counted(tools) : '';
         // Calls without a response logged have no tokens or cost: a block of only those shows none.
         const lost = its.filter(i => i.noResult).length, known = lost < n;
         const cost = known ? money(sum(its, i => i.cost), ctx) : '', dur = sum(its, i => i.dur), discarded = its.filter(i => i.discarded).length;
         const cut = its.filter(i => i.cut).length, stopped = its.filter(i => i.stopped).length, gaps = its.filter(i => i.gap).length;
         const foot = [plural(n, 'call'), known ? `${fmtTok(sum(its, i => i.tin))} in / ${fmtTok(sum(its, i => i.tout))} out` : '', cost,
-          dur ? fmtDur(dur) : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', cut ? `${cut} cut off` : '', stopped ? `${stopped} stopped` : '', discarded ? `${discarded} discarded` : '', gaps ? plural(gaps, 'incomplete stream') : '',
+          dur ? fmtDur(dur) : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', cut ? `${cut} cut off` : '', stopped ? `${stopped} stopped` : '', discarded ? `${discarded} discarded` : '',
+          refused ? `🚫 ${refused} refused` : '', fellBack ? `↪ ${fellBack} to fallback` : '', gaps ? plural(gaps, 'incomplete stream') : '',
           lost ? (known ? `${lost} without response` : 'no response logged') : ''].filter(Boolean).join(' · ');
         const detail = its.map(i => `${fmtTime(i.start)} ${mark(i)} ${Graph.modelShort(i.model)} · `
           + (i.noResult ? `no response logged (${i.why})` : `${fmtTok(i.tin)} in / ${fmtTok(i.tout)} out`)
-          + (i.dur != null ? ` · ${fmtDur(i.dur)}` : '') + (i.failed ? ` · ${i.error}` : i.text ? ` · ${oneLine(i.text, 100)}` : i.tools.length ? ` · → ${counted(i.tools)}` : '')
+          + (i.dur != null ? ` · ${fmtDur(i.dur)}` : '') + (i.failed ? ` · ${i.error}` : i.refusal ? ` · ${Graph.refusalText(i.refusal, 200)}`
+            : i.text ? ` · ${oneLine(i.text, 100)}` : i.tools.length ? ` · → ${counted(i.tools)}` : '')
           + (i.gap ? ' · ⚠ incomplete response stream (block indices discontinuous)' : ''));
-        v = { chip, title, text, foot, detail };
+        v = { chip, title, text, foot, detail, refused };
         break;
       }
       case 'tool': {
@@ -511,6 +519,9 @@ const Flow = (() => {
     }
     const running = its.some(i => i.running);
     v.status = running ? 'running' : nFailed && nFailed === n ? 'failed' : nFailed ? 'warn' : 'done';
+    // Model calls a model refused: red when all of the block's calls were, else a warning.
+    if (v.refused && !running) v.status = v.refused === n ? 'refused' : v.status === 'done' ? 'warn' : v.status;
+    delete v.refused;
     v.badge = n > 1 && b.kind !== 'merge' ? '×' + n : '';
     // A block of terminal commands can be explained: how many there are, and which, so that a note
     // can tell when its block changed after it was asked for.

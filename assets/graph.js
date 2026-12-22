@@ -693,6 +693,51 @@ const Graph = (() => {
     return out;
   }
 
+  // ------------------------------------------------------------ refused model calls
+  // The model calls a model refused, by request_id: { kind, model, served, category, explanation,
+  // recommended, logged }. kind is 'refused' when the call ended in the refusal, 'fallback' when the
+  // API's server-side fallback had another model answer it. Claude Code logs every refusal as
+  // api_refusal (server_fallback_hop=true: a fallback), and the call's other records say so too,
+  // also for a caller that logs no api_refusal: stop_reason "refusal" in the response body or in the
+  // call's span (which graphEvents gives as its api_request) ends it in a refusal, and a `fallback`
+  // block or a fallback_message attempt in the body (the summary's fallbacks, fallback_served) is a
+  // fallback. Only the body holds stop_details: the category, the explanation and the model the API
+  // suggests retrying on. `logged`: an api_refusal names the call, so the graph counts that event.
+  // A refusal's records name its request_body_id alone when no response body paired it: rb2rq maps it.
+  function refusedCalls(events, rb2rq = new Map()) {
+    const out = new Map();
+    for (const e of events) {
+      const a = e.attrs || {}, rq = a.request_id || rb2rq.get(a.request_body_id);
+      const s = e.name === 'api_response_body' ? e.summary || {} : null;
+      const fb = Array.isArray(s?.fallbacks) ? s.fallbacks : [];
+      const refusal = e.name === 'api_refusal';
+      const final = (refusal && !truthy(a.server_fallback_hop)) || (s ? s.stop_reason === 'refusal' : e.name === 'api_request' && a.stop_reason === 'refusal');
+      if (!rq || !(refusal || final || fb.length || s?.fallback_served)) continue;
+      let r = out.get(rq);
+      if (!r) out.set(rq, r = { kind: 'fallback', model: null, served: null, category: null, explanation: null, recommended: null, logged: false });
+      if (final) r.kind = 'refused';
+      if (refusal) r.logged = true;
+      const sd = s?.stop_details || {};
+      r.category ??= sd.category ?? (refusal ? a.category : null) ?? null;
+      r.explanation ??= sd.explanation ?? null;
+      r.recommended ??= sd.recommended_model ?? null;
+      // The model that refused: the one that ended the call in the refusal, else the first that
+      // refused before the fallback answered. The model that answered a fallback: the last `to`.
+      if (final) r.model = (refusal ? a.model : s?.model || a.model) || r.model;
+      else r.model ??= (refusal ? a.model : fb[0]?.from) || null;
+      if (s) r.served = fb.length ? fb[fb.length - 1].to || s.model || null : s.model || r.served;
+    }
+    return out;
+  }
+  // A refusal in words: "🚫 refused by Sonnet 5.5 · cyber: Cyber safeguards flagged this message…",
+  // or "↪ Opus 5.5 refused → answered by Sonnet 5.5". For the flow (flow.js).
+  function refusalText(r, n = 300) {
+    if (!r) return '';
+    if (r.kind === 'fallback') return `↪ ${r.model ? modelShort(r.model) : 'the model'} refused → answered by ${r.served ? modelShort(r.served) : 'another model'}`;
+    const why = [r.category, r.explanation && oneLine(r.explanation, n)].filter(Boolean).join(': ');
+    return `🚫 refused${r.model ? ' by ' + modelShort(r.model) : ''}${why ? ' · ' + why : ''}${r.recommended ? ` · retry on ${modelShort(r.recommended)}` : ''}`;
+  }
+
   // ------------------------------------------------------------ tool calls without a result
   // An agent sends its next model request only once every tool its last response asked for has
   // returned. So a tool call whose result was never logged (it ended while the inspector was down,
@@ -798,6 +843,9 @@ const Graph = (() => {
     // counted apart from errors. A call that reports how it ended early (requestStatus) is counted
     // as that instead: Claude Code says what happened, nothing needs inferring.
     const discarded = new Set([...discardedBodies(evs).keys()].map(rb => rb2rq.get(rb)).filter(Boolean));
+    // Calls a model refused (refusedCalls). One that an api_refusal names is counted by that event;
+    // one that only its response body or span says was refused is counted with its api_request.
+    const refused = refusedCalls(evs, rb2rq);
 
     for (const e of evs) {
       const a = e.attrs || {};
@@ -850,6 +898,15 @@ const Graph = (() => {
           if (early === 'failed') { up.cuts++; m.cuts++; }
           else if (early === 'cancelled') { up.stops++; m.stops++; }
           else if (discarded.has(a.request_id)) { up.discards++; m.discards++; }
+          const rf = refused.get(a.request_id);
+          if (rf && !rf.logged) {
+            if (rf.kind === 'refused') { up.refusals++; m.refusals++; }
+            else {
+              // Counted on the model that refused, as an api_refusal hop is.
+              const r = rf.model ? modelNode(rf.model, e.ts_ms) : m, x = edge(who, r.key, 'mout');
+              x.fallbacks++; r.fallbacks++;
+            }
+          }
           noteCall(m, e, who);
           const caller = node(who, () => ({ kind: 'agent' }));
           caller.calls++; caller.cost += cost;
@@ -1194,6 +1251,9 @@ const Graph = (() => {
         const unknown = !n.calls && n.lost && !n.fails && !n.refusals && !n.fallbacks;
         n.sub = unknown ? `${plural(n.lost, 'call')} · no response logged` : `${plural(n.calls, 'call')} · ${money(n.cost)}`;
         n.sub2 = modelTrouble(unknown ? { ...trouble, lost: 0 } : trouble).join(' · ');
+        // A model that refused a call is marked at a glance: red when a call ended in its refusal,
+        // yellow when another model answered instead (the list's badge colours).
+        n.flag = n.refusals ? 'refused' : n.fallbacks ? 'fallback' : '';
         n.title = `${n.model}\n` + (unknown ? `${plural(n.lost, 'call')} sent, no response logged: tokens and cost unknown`
           : `${plural(n.calls, 'call')}, ${money(n.cost)}` + troubleLines(trouble));
       } else if (n.kind === 'tool') {
@@ -1221,6 +1281,8 @@ const Graph = (() => {
           const sent = e.tin + e.cr + e.cw;
           const bad = modelTrouble(e);
           e.solid = e.n + e.errors + e.refusals + e.fallbacks + e.lost > 0;
+          // Red when every call it carried was refused, reddened when some were.
+          e.flag = !e.refusals ? '' : e.refusals >= e.n + e.errors + e.lost ? 'refused' : 'some-refused';
           e.l1 = e.n ? fmtTok(sent) + ' tok' : bad[0] || '';
           e.l2 = (e.n ? [plural(e.n, 'call'), ...bad] : bad.slice(1)).join(' · ');
           e.title = `Sent to the model: ${sent.toLocaleString()} tokens\n  input (uncached): ${e.tin.toLocaleString()}\n  cache read: ${e.cr.toLocaleString()}\n  cache write: ${e.cw.toLocaleString()}\n${plural(e.n, 'call')} · ${money(e.cost)}` + troubleLines(e);
@@ -1312,8 +1374,9 @@ const Graph = (() => {
     // lays the same session out in time: its events (spans standing in for missing logs), who made
     // each, the tool calls (merged decision and result, with their status), the model calls that
     // ended (api_request / api_error), those still in flight, those over without an end logged
-    // (lost: their request bodies, with why), and the calls Claude Code discarded.
-    g.facts = { evs, agentId, keyOf, agentName, now, calls: [...calls.values()], ends, inflight, lost, discarded, rb2rq };
+    // (lost: their request bodies, with why), the calls Claude Code discarded, and those a model
+    // refused (refusedCalls).
+    g.facts = { evs, agentId, keyOf, agentName, now, calls: [...calls.values()], ends, inflight, lost, discarded, refused, rb2rq };
     return g;
   }
 
@@ -1786,6 +1849,15 @@ const Graph = (() => {
       const c = modelColor(n.model);
       kids.push(sv('circle', { class: 'body', r, style: `stroke:${c}` }),
         sv('text', { class: modelMark(n.label).length > 1 ? 'model-ini wide' : 'model-ini', y: 8, style: `fill:${c}`, text: modelMark(n.label) }));
+      // Refused: a red ring and a no-entry badge. Refused, then answered by a fallback: a yellow ↪ badge.
+      if (n.flag === 'refused') {
+        kids.splice(1, 0, sv('circle', { class: 'refused-ring', r: r + 4 }));
+        kids.push(sv('circle', { class: 'badge-dot refused', cx: r * 0.72, cy: -r * 0.72, r: 9 }),
+          sv('rect', { class: 'badge-bar', x: r * 0.72 - 5, y: -r * 0.72 - 1.5, width: 10, height: 3, rx: 1 }));
+      } else if (n.flag === 'fallback') {
+        kids.push(sv('circle', { class: 'badge-dot fallback', cx: r * 0.72, cy: -r * 0.72, r: 9 }),
+          sv('text', { class: 'badge-txt', x: r * 0.72, y: -r * 0.72 + 3.5, text: '↪' }));
+      }
     } else if (n.kind === 'tool') {
       kids.push(sv('rect', { class: 'body', x: -r, y: -r, width: 2 * r, height: 2 * r, rx: 12 }), icon(n.icon, r));
       // Around the corners of the square: a task of this tool still runs in the background.
@@ -1813,11 +1885,11 @@ const Graph = (() => {
         if (G.drawn) ne.appear = true;
       }
       const sel = G.sel === n.key;
-      const sig = JSON.stringify([n.label, n.sub, n.sub2, n.status, n.title, n.hue, n.mark, sel]);
+      const sig = JSON.stringify([n.label, n.sub, n.sub2, n.status, n.flag, n.title, n.hue, n.mark, sel]);
       if (ne.sig !== sig) {
         ne.sig = sig;
         ne.g.replaceChildren(...nodeContent(n));
-        ne.g.setAttribute('class', `gn k-${n.kind}${n.mark ? ' m-' + n.mark : ''}${n.status ? ' st-' + n.status : ''}${sel ? ' sel' : ''}${ne.appear ? ' appear' : ''}`);
+        ne.g.setAttribute('class', `gn k-${n.kind}${n.mark ? ' m-' + n.mark : ''}${n.status ? ' st-' + n.status : ''}${n.flag ? ' f-' + n.flag : ''}${sel ? ' sel' : ''}${ne.appear ? ' appear' : ''}`);
         ne.appear = false;
       }
       const p = shownPos(n.key);
@@ -1876,9 +1948,9 @@ const Graph = (() => {
       const t = G.pulses.get(key);
       return t != null && now - t < 1600 ? t : null;
     };
-    const path = (cv, cls, width, t, title) => sv('path', {
+    const path = (cv, cls, width, t, title, mk) => sv('path', {
       class: cls + (t != null ? ' pulse' : ''), d: cv.d, 'stroke-width': width.toFixed(2),
-      'marker-end': `url(#mk-${cls.match(/\be-(\w+)/)[1]})`, style: t != null ? `animation-delay:${-(now - t)}ms` : null,
+      'marker-end': `url(#mk-${mk || cls.match(/\be-(\w+)/)[1]})`, style: t != null ? `animation-delay:${-(now - t)}ms` : null,
     }, sv('title', { text: title || '' }));
     for (const e of g.edges.values()) {
       const a = shownPos(e.from), b = shownPos(e.to);
@@ -1894,8 +1966,8 @@ const Graph = (() => {
       if (e.solid) {
         const cv = curve(a, b, ra, rb, base);
         const allRejected = e.cls === 'tout' && e.rejects === e.n - e.pend;
-        paths.push(path(cv, cls + (e.live ? ' live' : '') + (e.cls === 'tin' && e.fails ? ' has-fail' : '') + (allRejected ? ' rej' : ''),
-          strokeWidth(e), pulse(e.key, e.sig), e.title));
+        paths.push(path(cv, cls + (e.live ? ' live' : '') + (e.cls === 'tin' && e.fails ? ' has-fail' : '') + (allRejected ? ' rej' : '') + (e.flag ? ' ' + e.flag : ''),
+          strokeWidth(e), pulse(e.key, e.sig), e.title, e.flag === 'refused' ? 'refused' : null));
         if (e.l1) {
           // Arrows to tool icons crowd near the agent, so their labels go nearer the tool.
           const m = labelAt(cv, e.cls === 'tout' ? 0.66 : e.cls === 'tin' ? 0.34 : 0.5);
@@ -2373,5 +2445,5 @@ const Graph = (() => {
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
   // toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices and agentMessage are shared with the
   // flow view (flow.js).
-  return { ARR, render, select, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, commandEffects, runText, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, yourPrompt, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, requestStatus, earlyEndBodies, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, select, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, commandEffects, runText, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, yourPrompt, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, requestStatus, earlyEndBodies, refusedCalls, refusalText, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();
