@@ -53,7 +53,7 @@ input[type=checkbox] { accent-color: var(--blue); margin: 0; }
 .cell.sub { border-left: 4px solid hsl(var(--hue) 60% 55%); } .cell.side { border-style: dashed; }
 .cell.o-bad { border-color: var(--red); } .cell.o-warn { border-color: var(--yellow); }
 .cell.sub.o-bad, .cell.sub.o-warn { border-left-color: hsl(var(--hue) 60% 55%); }
-.cell.end { color: var(--muted); justify-content: center; cursor: default; }
+.cell.end { color: var(--muted); justify-content: center; cursor: default; } .cell.end[role=button] { cursor: pointer; }
 .gap { border: 1px dashed var(--border); border-radius: 8px; opacity: .5; }
 .top { height: 18px; display: flex; gap: 6px; align-items: center; white-space: nowrap; min-width: 0; flex: none; }
 .top .model { overflow: hidden; text-overflow: ellipsis; color: var(--muted); } .top .tag { font-weight: 700; } .top .grow { flex: 1; }

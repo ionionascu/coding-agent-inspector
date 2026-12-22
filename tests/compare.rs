@@ -669,6 +669,68 @@ async fn a_prompt_no_request_answered_is_told_and_one_that_waited_sets_no_time()
 }
 
 #[tokio::test]
+async fn a_tool_call_of_a_missing_request_is_told_apart_from_what_a_request_asked_for() {
+    let dir = Dir::new();
+    let tool = |seq, id: &str, cmd: &str| {
+        let input = json!({"command": cmd}).to_string();
+        let a = json!({"tool_use_id": id, "tool_name": "Bash", "request_id": "gone", "success": "true", "tool_input": input});
+        event("s", "tool_result", seq, a)
+    };
+    dir.session(
+        "s",
+        &[
+            tool(1, "t1", "cat a.txt"),
+            event("s", "api_request", 2, json!({"model": "m"})),
+            tool(3, "t2", "echo last"),
+        ],
+    );
+    let (api, seen) = fake_api(vec![(
+        200,
+        json!({"model": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}], "usage": {}}),
+    )])
+    .await;
+    let srv = Server::start(
+        &dir,
+        &[],
+        &[
+            ("INSPECTOR_ANTHROPIC_API_KEY", "k"),
+            ("INSPECTOR_ANTHROPIC_BASE_URL", &api),
+        ],
+    );
+    let e = srv.json("/api/sessions/s").await["events"].clone();
+    let stray = |id: &str, i: usize| json!([{"id": id, "at": [e[i]["at"]], "outcome": "ok"}]);
+    let whole = json!({"column": 0, "session": "s", "whole": true, "strays": stray("t2", 2),
+        "calls": [{"tag": 1, "at": [e[1]["at"]], "outcome": "completed", "strays": stray("t1", 0)}]});
+    let (_, v) = srv.post("/api/details", &json!({"cells": [whole]})).await;
+    let (c, r) = (&v["cells"][0], &v["cells"][0]["requests"][0]);
+    let told =
+        |cmd: &str| json!([{"tool": "Bash", "outcome": "succeeded", "input": {"command": cmd}}]);
+    assert_eq!(r["tool_calls_of_missing_requests"], told("cat a.txt"));
+    assert!(r.get("tool_calls").is_none(), "it did not ask for it: {r}");
+    assert_eq!(c["tool_calls_of_missing_requests"], told("echo last"));
+    assert_eq!(c["requests"].as_array().unwrap().len(), 1, "no request");
+
+    // The last cell alone: its tool calls, and a question that suits them.
+    let end = json!({"column": 0, "session": "s", "calls": [], "strays": stray("t2", 2)});
+    let (status, v) = srv
+        .post("/api/ask", &json!({"cells": [end], "question": ""}))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let sent = seen.lock().unwrap()[0].1.to_string();
+    assert!(sent.contains("echo last") && !sent.contains("cat a.txt"));
+    assert!(sent.contains("Explain how this session ended"));
+
+    // One that names an event the session doesn't have is refused, as any other.
+    let lost = json!([{"id": "t", "at": ["s@99"], "outcome": "ok"}]);
+    let request = json!([{"tag": 1, "at": [], "outcome": "completed", "strays": lost}]);
+    for (calls, strays) in [(json!([]), lost.clone()), (request, json!([]))] {
+        let wrong = json!({"column": 0, "session": "s", "calls": calls, "strays": strays});
+        let (status, _) = srv.post("/api/details", &json!({"cells": [wrong]})).await;
+        assert_eq!(status, 400);
+    }
+}
+
+#[tokio::test]
 async fn sessions_that_share_a_file_do_not_reach_each_others_questions() {
     let dir = Dir::new();
     // Both ids give the file name team_a, and both sessions name a tool call t1.

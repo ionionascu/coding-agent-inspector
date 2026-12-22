@@ -85,14 +85,14 @@ export function buildColumn(app, id, events) {
     if (own != null && tid && !results.has(tid)) results.set(tid, String(own));
   }
 
-  const callOf = app.toolCallers(s.rows), tools = new Map(), loose = [];
+  const callOf = app.toolCallers(s.rows), tools = new Map(), strayOf = new Map();
   for (const r of s.rows) {
     if (r.type !== 'tool') continue;
     const tid = r.key.startsWith('tool:') ? r.key.slice(5) : '', o = toolOutcome(r, told.get(tid), results.has(tid)), call = callOf(r);
     const d = r.events.find(e => e.name === 'tool_decision' || e.name === 'tool_result');
     const t = { id: tid, name: r.view.tool, what: r.view.l1, outcome: o, why: whyOf(r, o), result: results.get(tid) ?? '', dur: r.view.dur, exitCode: r.view.exitCode,
-      subagent: subByCall.get(tid) ?? null, at: at(r.events), ts: d?.ts_ms ?? r.ts };
-    if (call) { if (!tools.has(call)) tools.set(call, []); tools.get(call).push(t); } else loose.push([r, t]);
+      subagent: subByCall.get(tid) ?? null, who: r.who, at: at(r.events), ts: d?.ts_ms ?? r.ts };
+    if (call) { if (!tools.has(call)) tools.set(call, []); tools.get(call).push(t); } else strayOf.set(r, t);
   }
 
   // A call that only the response names: its agent logs no tool events (one of your own, say), or they
@@ -136,9 +136,8 @@ export function buildColumn(app, id, events) {
   };
 
   const cells = [], waiting = new Map();   // agent -> what its next request answers to
-  const pending = who => { if (!waiting.has(who)) waiting.set(who, { prompts: [], notes: [], at: [] }); return waiting.get(who); };
+  const pending = who => { if (!waiting.has(who)) waiting.set(who, { prompts: [], notes: [], strays: [], at: [] }); return waiting.get(who); };
   let ended = null, title = null;
-  const looseOf = new Map(loose.map(([r, t]) => [r, t]));
   for (const r of s.rows) {
     const e = r.events[0];
     if (r.type === 'prompt') {
@@ -156,7 +155,7 @@ export function buildColumn(app, id, events) {
       const text = resp?.cell?.text || r.events.map(x => x.name === 'assistant_response' && !hidden(x.attrs.response) && x.attrs.response).find(Boolean) || resp?.summary?.text || '';
       if (v.qsrc === 'generate_session_title') title = titleOf(text) ?? title;
       // A side call (a title, a suggestion) is sent beside the request that answers your prompt.
-      const w = side ? { prompts: [], notes: [], at: [] } : pending(r.who);
+      const w = side ? { prompts: [], notes: [], strays: [], at: [] } : pending(r.who);
       if (!side) waiting.delete(r.who);
       // A prompt that heads no turn with a request goes with the next request, unless that one says it
       // belongs to another turn (prompt.id): it then waits on, and may never be answered.
@@ -178,10 +177,12 @@ export function buildColumn(app, id, events) {
       // task, say).
       cells.push({ kind: 'call', key: keyOf(r), tag: r.link.tag, ts: r.ts, side, purpose: side || v.qsrc === 'compact' ? v.qsrc : '', who: r.who, sub,
         model: v.model.replace(/^↪ /, ''), prompts, promptKey: w.prompts[0] ? w.prompts[0].key ?? req?.cell?.input_key ?? null : null, notes: w.notes, input: prompts.length && (read || !lost.length) ? '' : given.join('\n'),
-        fed, thinking: clean(resp?.cell?.thinking), text: clean(text), outcome, why: callWhy(r, outcome), stop: v.stop ?? '', tools: tools.get(r) ?? [],
+        fed, thinking: clean(resp?.cell?.thinking), text: clean(text), outcome, why: callWhy(r, outcome), stop: v.stop ?? '', tools: tools.get(r) ?? [], strays: w.strays,
         tin, tout: tok.out ?? null, cost: v.cost, dur: v.dur, at: [...w.prompts.flatMap(p => p.at), ...w.at, ...at(r.events)] });
-    } else if (looseOf.has(r)) {
-      cells.push({ kind: 'tool', key: keyOf(r), ts: r.ts, who: r.who, sub: subById.get(r.who) ?? null, prompts: [], notes: ['the request that asked for this tool was not captured'], tools: [looseOf.get(r)], outcome: 'completed', at: [] });
+    } else if (strayOf.has(r)) {
+      // A tool call whose own request was not captured is no request: a cell of its own would shift every
+      // request after it off the row it is compared on. It goes with the next request of its agent.
+      pending(r.who).strays.push(strayOf.get(r));
     } else if (r.type === 'event' && e.name === 'compaction') {
       pending(r.who).at.push(...at(r.events));
       pending(r.who).compacted = true;
@@ -194,14 +195,14 @@ export function buildColumn(app, id, events) {
   }
   // What came after the last request: how the session ended, and anything its agent still logged.
   const left = [...waiting.values()], unanswered = left.flatMap(w => w.prompts);
-  cells.push({ kind: 'end', key: 'end', ts: s.last, who: '', sub: null, prompts: unanswered.map(p => p.text), notes: left.flatMap(w => w.notes), tools: [], outcome: 'completed', at: [...unanswered.flatMap(p => p.at), ...left.flatMap(w => w.at)],
+  cells.push({ kind: 'end', key: 'end', ts: s.last, who: '', sub: null, prompts: unanswered.map(p => p.text), notes: left.flatMap(w => w.notes), tools: [], strays: left.flatMap(w => w.strays), outcome: 'completed', at: [...unanswered.flatMap(p => p.at), ...left.flatMap(w => w.at)],
     text: s.exited != null ? `Session ended with /${ended}` : 'Last event captured' });
   // Turns: each of your prompts starts one.
   let turn = 0;
   for (const c of cells) { if (c.kind === 'call' && !c.who && c.prompts.length) turn++; c.turn = Math.max(1, turn); }
 
   const first = cells.find(c => c.kind === 'call' && c.prompts.length);
-  const calls = cells.filter(c => c.kind === 'call'), all = calls.flatMap(c => c.tools), count = (list, k) => list.filter(x => x.outcome === k).length;
+  const calls = cells.filter(c => c.kind === 'call'), all = cells.flatMap(c => [...c.tools, ...c.strays]), count = (list, k) => list.filter(x => x.outcome === k).length;
   return {
     id: s.id, asked: id, agent, service: s.meta.service ?? '', version: s.meta.version ?? '', title, prompt: first?.prompts[0] ?? clean(s.title), promptKey: first ? first.promptKey : unanswered[0]?.key ?? null,
     models: s.models, subagents: subs, started: s.first, last: s.last, exited: s.exited != null, cells,
@@ -239,8 +240,14 @@ function titleOf(text) {
   try { const t = JSON.parse(text)?.title; return typeof t === 'string' && t.trim() ? t.trim() : null; } catch { return null; }
 }
 
-// The cells of a column that are shown.
-export const shown = (column, { side = false, subagents = true } = {}) => column.cells.filter(c => (side || !c.side) && (subagents || !c.who));
+// What a tool call returned, or why it failed, on one line.
+export const resultOf = t => ((t.why ? t.why + ' ' : '') + t.result).replace(/\s+/g, ' ').trim();
+// The notes of a cell, with a line for each tool call beside it whose own request was not captured.
+export const notesOf = c => [...c.notes, ...c.strays.map(t => `request not captured: ${[TOOL_OUTCOMES[t.outcome][0], t.name, t.what, resultOf(t) && '→ ' + resultOf(t)].filter(Boolean).join(' ').replace(/\s+/g, ' ').slice(0, 300)}`)];
+
+// The cells of a column that are shown. The last one may hold tool calls of subagents: hidden with them.
+export const shown = (column, { side = false, subagents = true } = {}) => column.cells.filter(c => (side || !c.side) && (subagents || !c.who))
+  .map(c => (!subagents && c.strays.some(t => t.who) ? { ...c, strays: c.strays.filter(t => !t.who) } : c));
 
 // Columns side by side: rows of one cell per column, null where a session has none.
 // `by`: 'request', the nth request of each session beside the nth of the others; or 'prompt', each
@@ -266,6 +273,7 @@ export function samePrompt(columns) {
 // requests, as in its totals, also those the grid hides (side calls, subagents).
 export function asked(column, index, cells, whole = false) {
   if (whole) cells = column.cells;
-  const call = c => ({ tag: c.tag ?? 0, at: c.at, outcome: c.outcome, tools: c.tools.map(t => ({ id: t.id, at: t.at, outcome: t.outcome })) });
-  return { column: index, session: column.id, whole, calls: cells.filter(c => c.kind !== 'end').map(call), after: whole ? column.cells.at(-1).at : [] };
+  const tools = list => list.map(t => ({ id: t.id, at: t.at, outcome: t.outcome })), end = cells.find(c => c.kind === 'end');
+  const call = c => ({ tag: c.tag, at: c.at, outcome: c.outcome, tools: tools(c.tools), strays: tools(c.strays) });
+  return { column: index, session: column.id, whole, calls: cells.filter(c => c.kind !== 'end').map(call), after: end?.at ?? [], strays: tools(end?.strays ?? []) };
 }

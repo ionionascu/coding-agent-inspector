@@ -1,7 +1,7 @@
 // The page: which sessions are shown (named in the address, so a comparison can be bookmarked), the
 // grid, the details panel and the questions. Everything captured is shown as text, never as HTML.
 import { createInspector } from './logic.js';
-import { MAX_SESSIONS, OUTCOMES, TOOL_OUTCOMES, align, asked, buildColumn, letter, samePrompt } from './cells.js';
+import { MAX_SESSIONS, OUTCOMES, TOOL_OUTCOMES, align, asked, buildColumn, letter, notesOf, resultOf, samePrompt } from './cells.js';
 import { DENSITY, plan, sizes } from './sizes.js';
 
 const $ = id => document.getElementById(id);
@@ -139,7 +139,7 @@ function size() {
 }
 // A session's id may hold any character: encoded, it holds no "|".
 const cellId = (id, key) => encodeURIComponent(id) + '|' + key;
-const label = key => { const [id, k] = split(key), i = S.ids.indexOf(id); return k === ABOUT ? `${letter(i)}, whole session` : `${letter(i)} #${cellOf(key)?.tag ?? '?'}`; };
+const label = key => { const [id, k] = split(key), i = S.ids.indexOf(id); return k === ABOUT ? `${letter(i)}, whole session` : cellOf(key)?.kind === 'end' ? `${letter(i)}, end` : `${letter(i)} #${cellOf(key)?.tag ?? '?'}`; };
 const split = key => { const i = key.indexOf('|'); return [decodeURIComponent(key.slice(0, i)), key.slice(i + 1)]; };
 const cellOf = key => { const [id, k] = split(key); return columnOf(id)?.cells.find(c => c.key === k) ?? null; };
 
@@ -178,19 +178,24 @@ const check = key => h('input', { type: 'checkbox', 'aria-label': `Select ${labe
 
 function cell(id, column, c, z) {
   const i = S.ids.indexOf(id), since = '+' + (fmtDur(c.ts - column.started) || '0ms');
-  if (c.kind === 'end') return h('div', { class: 'cell end', 'data-column': i }, h('b', {}, c.text), h('div', { class: 'clamp', vars: { n: z.lines } }, [...c.prompts.map(p => 'Not answered: ' + p), ...c.notes].join('\n')));
-  const [word, look] = OUTCOMES[c.outcome], key = cellId(id, c.key);
+  const key = cellId(id, c.key);
+  if (c.kind === 'end') {
+    const kids = [h('b', {}, c.text), h('div', { class: 'clamp', vars: { n: z.lines } }, [...c.prompts.map(p => 'Not answered: ' + p), ...notesOf(c)].join('\n'))];
+    // It opens only for tool calls no request shows: the rest it says itself.
+    return c.strays.length ? button('end', key, i, ...kids) : h('div', { class: 'cell end', 'data-column': i }, ...kids);
+  }
+  const [word, look] = OUTCOMES[c.outcome];
   const chars = z.column / (z.font * 0.52), need = s => (s ? s.split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / chars)), 0) : 0);
   // What went in: your prompt, else what else the request added, else whose results it carries.
-  const given = c.prompts.join('\n') || c.input, notes = c.notes.join('\n');
+  const given = c.prompts.join('\n') || c.input, notes = notesOf(c).join('\n');
   const said = c.why || c.text, thought = !said && !c.tools.length ? c.thinking : '';
   const n = plan(z, { notes: need(notes), given: need(given), answer: need(said || thought), tools: c.tools.map(t => !!resultOf(t)) });
   const tools = toolLines(c.tools, n);
-  const foot = c.kind === 'tool' ? [since] : [since, c.dur != null && fmtDur(c.dur), c.tin != null && `${fmtTok(c.tin)} in`, c.tout != null && `${fmtTok(c.tout)} out`, c.cost != null && fmtCost(c.cost)];
+  const foot = [since, c.dur != null && fmtDur(c.dur), c.tin != null && `${fmtTok(c.tin)} in`, c.tout != null && `${fmtTok(c.tout)} out`, c.cost != null && fmtCost(c.cost)];
   return button([c.sub && 'sub', c.side && 'side', look === 'bad' && 'o-bad', look === 'warn' && 'o-warn'].filter(Boolean).join(' '), key, i,
     h('div', { class: 'top' }, c.tag && h('span', { class: 'tag' }, '#' + c.tag), c.sub && h('span', { class: 'chip sub', title: c.sub.task || c.sub.name }, c.sub.name),
       c.purpose && h('span', { class: 'dim' }, c.purpose.replace(/_/g, ' ')), h('span', { class: 'model', title: c.model }, (c.model ?? '').replace(/^claude-/, '')),
-      h('span', { class: 'grow' }), word && h('span', { class: `chip ${look}` }, word), c.stop === 'max_tokens' && h('span', { class: 'chip warn' }, 'max tokens'), c.kind === 'call' && check(key)),
+      h('span', { class: 'grow' }), word && h('span', { class: `chip ${look}` }, word), c.stop === 'max_tokens' && h('span', { class: 'chip warn' }, 'max tokens'), check(key)),
     n.notes > 0 && h('div', { class: 'in clamp', vars: { n: n.notes } }, notes),
     // Notes without a line of their own follow the text, where its … tells there is more.
     given && h('div', { class: 'in clamp' + (c.prompts.length ? ' you' : ''), vars: { n: n.given } }, notes && !n.notes ? given + '\n' + notes : given),
@@ -198,7 +203,6 @@ function cell(id, column, c, z) {
     thought && h('div', { class: 'think clamp', vars: { n: n.answer } }, thought),
     tools.length > 0 && h('div', {}, tools), h('div', { class: 'foot' }, foot.filter(Boolean).join(' · ')));
 }
-const resultOf = t => ((t.why ? t.why + ' ' : '') + t.result).replace(/\s+/g, ' ').trim();
 // The tool calls of a cell, on the lines `plan` gave them.
 function toolLines(tools, { shown, more, inline, results }) {
   const out = tools.slice(0, shown).flatMap((t, i) => {
@@ -301,23 +305,30 @@ async function renderDetails(key, name) {
   if (!key || split(key)[1] === ABOUT) { box.replaceChildren(); return; }
   box.replaceChildren(h('p', { class: 'dim' }, 'Reading…'));
   let kids;
-  try { kids = detail((await api('/api/details', { cells: [request(key)] })).cells[0].requests[0]); }
+  try { const v = (await api('/api/details', { cells: [request(key)] })).cells[0]; kids = v.requests.length ? detail(v.requests[0]) : detailEnd(v); }
   catch (e) { kids = [h('p', { class: 'bad' }, e.message)]; }
   if (detailsFor === what) box.replaceChildren(...(name ? [h('h2', {}, name)] : []), ...kids);
 }
-function detail(r) {
-  const text = v => (typeof v === 'string' ? v : JSON.stringify(v, null, 2));
-  const part = (name, v, prose = false) => (v == null || v === '' ? [] : [h('h3', {}, name), h('pre', { class: prose && 'prose' }, text(v))]);
+const text = v => (typeof v === 'string' ? v : JSON.stringify(v, null, 2));
+const part = (name, v, prose = false) => (v == null || v === '' ? [] : [h('h3', {}, name), h('pre', { class: prose && 'prose' }, text(v))]);
+const list = v => (v ? v.join('\n\n') : null);
+// Tool calls, whole. `also`: what their names say beside how they ended.
+function toolParts(calls, also = '') {
   const input = v => v?.command ?? v?.cmd ?? v ?? '(input not captured)';
   // A call rewritten before it ran (a hook or a permission decision): what ran, which its result belongs to, and
   // what its model asked for.
   const toolInput = t => {
-    const name = `${t.tool ?? 'Tool'}: ${t.outcome}${t.duration_ms != null ? `, ${fmtDur(t.duration_ms)}` : ''}`;
+    const name = `${t.tool ?? 'Tool'}: ${t.outcome}${t.duration_ms != null ? `, ${fmtDur(t.duration_ms)}` : ''}${also}`;
     if (t.proposed_input === undefined) return part(name, input(t.input));
     const gaps = t.executed_input_not_whole ? ` (not logged whole: ${t.executed_input_not_whole.join(', ')})` : '';
     return [...part(`${name}. Rewritten before it ran, to${gaps}`, t.executed_input), ...part('What its model asked for', t.proposed_input)];
   };
-  const list = v => (v ? v.join('\n\n') : null);
+  return (calls ?? []).flatMap(t => [...toolInput(t), ...part('Error', t.error), ...part('Result', t.result)]);
+}
+const strayParts = v => toolParts(v.tool_calls_of_missing_requests, '. Its request was not captured');
+// The last cell of a session: what came after its last request.
+const detailEnd = v => [...part('Not answered', list(v.prompts_without_a_request), true), ...(v.after_last_request.length ? part('Logged at the end', v.after_last_request) : []), ...strayParts(v)];
+function detail(r) {
   const facts = [['Outcome', r.outcome], ['Model', r.model], ['Stop reason', r.stop_reason], ['Time', new Date(r.time).toLocaleString()], ['Duration', fmtDur(r.duration_ms)],
     ['Tokens', [['in', r.input_tokens], ['cache read', r.cache_read_tokens ?? r.cached_tokens], ['cache write', r.cache_write_tokens], ['out', r.output_tokens]].filter(([, n]) => n != null).map(([w, n]) => `${n.toLocaleString()} ${w}`).join(', ')],
     ['Cost', fmtCost(r.cost_usd)]].filter(([, v]) => v);
@@ -325,7 +336,7 @@ function detail(r) {
     ...part('Refusal', r.stop_details), ...part('Errors', list(r.errors), true), ...part('Your prompt', list(r.prompt), true), ...part(r.prompt ? 'Also given' : 'Given', list(r.other_input), true),
     ...(r.tool_results_given ? [h('p', { class: 'dim' }, `Given ${plural(r.tool_results_given, 'tool result')}: see the request that asked for them.`)] : []),
     ...part('Thinking', r.thinking, true), ...part('Answer', r.answer, true),
-    ...(r.tool_calls ?? []).flatMap(t => [...toolInput(t), ...part('Error', t.error), ...part('Result', t.result)])];
+    ...toolParts(r.tool_calls), ...strayParts(r)];
 }
 
 // ------------------------------------------------------------------ finding sessions

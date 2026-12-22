@@ -51,6 +51,7 @@ Prioritize the model, request data and prompt on requests, and content, tool cal
 - When a tool call's end was not logged, the result a later request gave the model says how it ended. An output only its span or event holds makes it *returned*, never a call without a result.
 - Closing the panel keeps the selection, with a bar to open it again. Where the panel covers the grid, selecting doesn't open it. Forget what is selected or open in a session no longer shown, also after Back.
 - Mark two prompts as the same only by the hash of their whole texts, spacing included (but for blank ends, line-end style and reminders). A question about a whole session has all its requests, whatever the grid hides.
+- Only a model request, and the session's end, takes a row. A tool call whose own request was not captured goes with the next captured request of its agent, else the session's end, as a `stray`: apart from the tools that request asked for, in the cell, the details and a question's evidence. It counts in the totals.
 - Mark each request of a subagent as its own. A session's end, and what an agent of your own logged there, has a cell too.
 - Questions go to the Anthropic API only when you ask, from the page itself (`Origin`), with evidence the server reads from the capture. The page sends only where events are stored, outcomes as fixed words and what you typed. Leave out account attributes.
 

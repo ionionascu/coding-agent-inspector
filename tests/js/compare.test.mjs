@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { log, span, reset } from './harness.mjs';
-import { align, asked, buildColumn, samePrompt, shown, OUTCOMES, TOOL_OUTCOMES } from '../../assets/compare/cells.js';
+import { align, asked, buildColumn, notesOf, samePrompt, shown, OUTCOMES, TOOL_OUTCOMES } from '../../assets/compare/cells.js';
 import { DENSITY, plan, share, sizes } from '../../assets/compare/sizes.js';
 
 const asset = f => fs.readFileSync(new URL(`../../assets/${f}`, import.meta.url), 'utf8');
@@ -170,17 +170,48 @@ test('a Codex session has cells too, with its results and no cost', () => {
   assert.ok(one.at.length >= 3 && one.at.every(a => /^f@\d$/.test(a)), 'where its events are stored is kept');
 });
 
-test('a tool call whose request was not captured has a cell of its own', () => {
+test('a tool call whose request was not captured takes no row: it goes with the next request of its agent', () => {
+  const tags = rows => rows.map(r => r.cells.map(c => (c ? c.tag ?? c.kind : null)));
   reset();
-  const c = column([...tool('t1', 'gone', 1)]);
-  assert.deepEqual(c.cells.map(x => x.kind), ['tool', 'end']);
-  assert.equal(c.cells[0].tools[0].id, 't1');
+  const lost = column([prompt(1, 'go'), ...call(1, 1), ...tool('t1', 'gone', 3, { ok: 'false' }), ...call(2, 5, { results: [{ id: 't1', text: 'broke', error: true }] })]);
+  reset();
+  const whole = column([prompt(1, 'go'), ...call(1, 1), ...call(2, 5)]);
+  for (const by of ['request', 'prompt']) assert.deepEqual(tags(align([lost, whole], { by })), [[1, 1], [2, 2], ['end', 'end']], by);
+  const [one, two, end] = lost.cells;
+  assert.deepEqual([one.strays, end.strays], [[], []]);
+  assert.deepEqual(two.tools, [], 'not said to be asked for by that request');
+  assert.deepEqual(two.strays.map(t => [t.id, t.outcome, t.result]), [['t1', 'failed', 'broke']]);
+  assert.deepEqual(notesOf(two), ['request not captured: ✗ failed Bash ls → broke']);
+  assert.deepEqual([lost.totals.calls, lost.totals.tools, lost.totals.failed], [2, 1, 1], 'it counts as a tool call, not as a request');
+  const q = asked(lost, 0, [two]);
+  assert.deepEqual([q.calls[0].tools, q.calls[0].strays.map(t => [t.id, t.at.length]), q.strays], [[], [['t1', 2]], []]);
+});
+
+test('a tool call without its request waits for its own agent, past side calls, else for the session\'s end', () => {
+  const by = { agent_id: 'a1111111111111111' };
+  reset();
+  const c = column([prompt(1, 'go'), ...call(1, 1), ...tool('m', 'gone', 2), ...tool('s', 'gone2', 2, by),
+    ...call(2, 3, { src: 'prompt_suggestion' }), ...call(3, 4, { ...by, src: 'agent:x' }), ...call(4, 6), ...tool('late', 'gone3', 8), ...tool('sub', 'gone4', 8, by)]);
+  assert.deepEqual(c.cells.map(x => [x.tag ?? x.kind, x.strays.map(t => t.id)]), [[1, []], [2, []], [3, ['s']], [4, ['m']], ['end', ['late', 'sub']]]);
+  assert.deepEqual(shown(c, { subagents: false }).at(-1).strays.map(t => t.id), ['late'], 'a subagent\'s hides with its requests');
+  // The end can be asked about for them, and a whole session has each of them once.
+  const end = asked(c, 0, [c.cells.at(-1)]), all = asked(c, 0, [], true);
+  assert.deepEqual([end.calls, end.strays.map(t => t.id)], [[], ['late', 'sub']]);
+  assert.deepEqual([all.calls.length, all.calls.flatMap(x => x.strays.map(t => t.id)), all.strays.map(t => t.id)], [4, ['s', 'm'], ['late', 'sub']]);
+});
+
+test('a session of nothing but such tool calls has them in its last cell', () => {
+  reset();
+  const c = column([...tool('t1', 'gone', 1, { ok: 'false', error: 'no such file' })]);
+  assert.deepEqual(c.cells.map(x => x.kind), ['end']);
+  assert.equal(c.cells[0].strays[0].id, 't1');
+  assert.deepEqual(notesOf(c.cells[0]), ['request not captured: ✗ failed Bash ls → no such file'], 'with why it failed');
 });
 
 test('a span alone gives a tool call and its output', () => {
   reset();
   const e = { ...span('claude_code.tool', { 'gen_ai.tool.call.id': 't1', tool_use_id: 't1', tool_name: 'Bash', full_command: 'ls' }, { ts: T(1), end: T(2) }), cell: { output: 'a.txt' } };
-  assert.equal(column([e]).cells[0].tools[0].result, 'a.txt');
+  assert.equal(column([e]).cells[0].strays[0].result, 'a.txt');
 });
 
 test('a session with no events is an error', () => {
@@ -342,7 +373,7 @@ test('odd events give plain words too', () => {
   assert.equal(two.why, 'claude-opus-5-6 refused, another model answered');
   assert.deepEqual([two.tools[0].outcome, two.tools[0].why], ['failed', '']);
   assert.deepEqual([sub.sub.calls, sub.sub.tokens], [1, 0], 'a call without an end counts, with no tokens made up');
-  assert.deepEqual(asked(c, 0, [c.cells.find(x => x.kind === 'tool')]).calls.map(x => [x.tag, x.at]), [[0, []]]);
+  assert.deepEqual(asked(c, 0, [c.cells.at(-1)]).strays.map(x => [x.id, x.at.length]), [['lost', 2]]);
 });
 
 test('a prompt goes with the first request of its turn, also one you sent while the agent worked', () => {
@@ -384,9 +415,11 @@ test('a cell stays the same request when the session is read again with more eve
   const after = read([...turn(1, 'late'), ...turn(10, 'chosen'), ...turn(20, 'other')]);
   assert.deepEqual(after.cells.find(c => c.key === key).prompts, ['chosen']);
   assert.equal(new Set(after.cells.map(c => c.key)).size, after.cells.length);
-  // A tool event that names no call has only its place too.
+  // A request event without an id has only its place too, and so has a tool event that names no call.
+  assert.equal(column([log('api_error', { model: 'm', error: 'x' }, { ts: T(1) })]).cells[0].key, 'ev:f@0');
   reset();
-  assert.equal(column([log('tool_result', { tool_name: 'Bash', success: 'true' }, { ts: T(1) })]).cells[0].key, 'ev:f@0');
+  reset();
+  assert.deepEqual(column([log('tool_result', { tool_name: 'Bash', success: 'true' }, { ts: T(1) })]).cells[0].strays[0].at, ['f@0']);
 });
 
 test('a question about a whole session has the requests the grid hides too', () => {

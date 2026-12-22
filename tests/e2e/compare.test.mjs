@@ -41,10 +41,11 @@ function session(id, { service = 'claude-code', model = 'claude-opus-5-6', promp
   const messages = [{ role: 'user', content: prompt }];
   calls.forEach((c, i) => {
     const who = c.agent ? { agent_id: c.agent, query_source: 'agent:builtin:Explore' } : c.source ? { query_source: c.source } : {}, tools = c.tools ?? [];
-    add('api_request_body', { request_body_id: `b${i}`, ...who }, { model, messages: c.agent ? [{ role: 'user', content: 'Subagent task' }] : messages });
-    add('api_request', { request_id: `r${i}`, request_body_id: `b${i}`, input_tokens: 1000, output_tokens: 50, cost_usd: 0.01, duration_ms: 700, ...who });
+    // `gone`: the request was not captured, only its tool calls.
+    if (!c.gone) add('api_request_body', { request_body_id: `b${i}`, ...who }, { model, messages: c.agent ? [{ role: 'user', content: 'Subagent task' }] : messages });
+    if (!c.gone) add('api_request', { request_id: `r${i}`, request_body_id: `b${i}`, input_tokens: 1000, output_tokens: 50, cost_usd: 0.01, duration_ms: 700, ...who });
     const content = [{ type: 'text', text: c.text ?? '' }, ...tools.map((cmd, k) => ({ type: 'tool_use', id: `t${i}-${k}`, name: 'Bash', input: { command: cmd } }))];
-    add('api_response_body', { request_id: `r${i}`, request_body_id: `b${i}`, ...who }, { model, stop_reason: c.stop ?? 'end_turn', content }, { model, stop_reason: c.stop ?? 'end_turn' });
+    if (!c.gone) add('api_response_body', { request_id: `r${i}`, request_body_id: `b${i}`, ...who }, { model, stop_reason: c.stop ?? 'end_turn', content }, { model, stop_reason: c.stop ?? 'end_turn' });
     for (const [k, cmd] of tools.entries()) {
       const t = { tool_use_id: `t${i}-${k}`, tool_name: 'Bash', request_id: `r${i}`, ...who };
       add('tool_decision', { ...t, decision: 'accept', source: 'config' });
@@ -121,6 +122,7 @@ before(async () => {
   session('tight-5', { prompt: 'Look around', service: 'my-agent', at: 4e5, note: true, unanswered: 6, calls: [{ text: long(5), tools: ['ls', 'pwd', 'id'], stop: 'tool_use' }, { text: 'Done.', source: 'custom_loop' }, { text: '{"title": "Tour"}', source: 'generate_session_title' }] });
   session('lost-7', { prompt: 'Look', at: 5e5, lost: true, calls: [{ text: 'Looking.', tools: ['ls'], stop: 'tool_use' }, { text: 'Seen.' }] });
   session('odd|8', { prompt: 'An odd id', at: 6e5, calls: [{ text: 'Odd.' }] });
+  session('gone-9', { prompt: 'Look twice', at: 7e5, calls: [{ text: 'First.', tools: ['ls'], stop: 'tool_use' }, { gone: true, tools: ['cat lost.txt'] }, { text: 'Second.' }, { gone: true, tools: ['echo last'] }] });
   codex('codex-6', [20]);
   api = http.createServer((q, s) => {
     let body = '';
@@ -383,6 +385,32 @@ test('a session id may hold any character', { skip }, async () => {
   assert.equal(await page.evaluate(`document.getElementById('pTitle').textContent`), 'A #1');
   await page.evaluate(`document.querySelector('.name button').click()`);
   assert.equal(await page.evaluate(`${panel}.hidden`), true);
+});
+
+test('a tool call whose request was not captured shifts no request off its row, and still opens', { skip }, async () => {
+  for (const [width, height] of [[1440, 900], [390, 500]]) {
+    await screen(width, height);
+    await open('?s=gone-9&s=bbbb-2&rows=compact', 2);
+    const over = await page.evaluate(`[...document.querySelectorAll('.cell:not(.about)')].map(c => c.scrollHeight - c.clientHeight)`);
+    assert.ok(over.every(o => o <= 1), `cut off by ${over} at ${width}x${height}`);
+  }
+  await screen(1440);
+  await open('?s=gone-9&s=bbbb-2', 2);
+  const rows = await page.evaluate(`Object.values(Object.groupBy([...document.querySelectorAll('.sheet > .cell:not(.about)')], c => Math.round(c.getBoundingClientRect().top))).map(r => r.map(c => c.querySelector('.tag')?.textContent ?? 'end'))`);
+  assert.deepEqual(rows, [['#1', '#1'], ['#2', '#2'], ['end', 'end']]);
+  assert.match(await page.evaluate(`${cell(0, 1)}.innerText`), /request not captured: ✓ Bash cat lost\.txt → result 1-0[\s\S]*Second\./);
+  await page.evaluate(`${cell(0, 1)}.click()`);
+  await waitFor(`/Bash: succeeded, 5ms\\. Its request was not captured\\s+cat lost\\.txt\\s+Result\\s+result 1-0/i.test(document.getElementById('details').innerText)`, 'the tool call in the details');
+  // No request follows the last one: the session's last cell has it, and opens for it.
+  const end = `document.querySelector('.cell.end[data-column="0"]')`;
+  assert.match(await page.evaluate(`${end}.innerText`), /request not captured: ✓ Bash echo last/);
+  await page.evaluate(`${end}.click()`);
+  await waitFor(`document.getElementById('details').innerText.includes('echo last')`, 'the last tool call in the details');
+  assert.equal(await page.evaluate(`document.getElementById('pTitle').textContent`), 'A, end');
+  assert.equal(await page.evaluate(`document.querySelector('.cell.end[data-column="1"]').getAttribute('role')`), null, 'an end with nothing more to show does not open');
+  // Selecting the row compares the same request of both.
+  await page.evaluate(`document.querySelectorAll('.no button')[1].click()`);
+  assert.match(await page.evaluate(`document.getElementById('scope').innerText`), /A #2[\s\S]*B #2/);
 });
 
 test('the page ran without an error', { skip }, () => assert.deepEqual(page.errors, []));

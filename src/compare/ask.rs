@@ -44,7 +44,10 @@ what the agents were asked, how they went about it, what they ran, how it ended 
 rejected, cut off) and what it cost, where that matters to the question. A tool call with \
 proposed_input and executed_input was rewritten before it ran, by a hook or a permission decision: \
 the model asked for proposed_input, executed_input ran, and the outcome and result belong to \
-executed_input. Its values named in executed_input_not_whole are known in part or not at all. Sessions may differ in \
+executed_input. Its values named in executed_input_not_whole are known in part or not at all. \
+tool_calls_of_missing_requests ran, or were refused, but the request that asked for each was not \
+captured: the request they are listed with did not ask for them, it is only the next one captured \
+of the same agent. Sessions may differ in \
 model, agent, prompt or all three: do not credit a difference to one of them when another could \
 explain it as well. Texts marked as cut were shortened to fit, and \"calls_left_out\" counts \
 requests not included: when the answer may depend on what is missing, say so. Say when the \
@@ -80,6 +83,9 @@ pub enum Outcome {
     Returned,
     Unknown,
 }
+
+/// What the evidence calls tool calls whose own request was not captured (SYSTEM_PROMPT, app.js).
+const MISSING_REQUESTS: &str = "tool_calls_of_missing_requests";
 
 /// Events a call's facts are read from: said there, not again as events.
 const KNOWN_EVENTS: [&str; 7] = [
@@ -160,6 +166,9 @@ pub struct Call {
     pub outcome: Outcome,
     #[serde(default)]
     pub tools: Vec<Tool>,
+    /// Tool calls shown with it whose own request was not captured: it did not ask for them.
+    #[serde(default)]
+    pub strays: Vec<Tool>,
 }
 
 /// One selected cell: a request, or the whole session its column shows.
@@ -171,9 +180,13 @@ pub struct Cell {
     #[serde(default)]
     pub whole: bool,
     pub calls: Vec<Call>,
-    /// Of a whole session: what it logged after its last request, by where it is stored.
+    /// Of a whole session, or its last cell: what it logged after its last request, by where it is
+    /// stored.
     #[serde(default)]
     pub after: Vec<String>,
+    /// And the tool calls there whose own request was not captured.
+    #[serde(default)]
+    pub strays: Vec<Tool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -397,7 +410,17 @@ impl Session {
             .map(|t| self.tool(t, asked.get(&t.id)))
             .collect::<Result<Vec<_>, _>>()?;
         put("tool_calls", (!tools.is_empty()).then(|| tools.into()));
+        put(MISSING_REQUESTS, self.strays(&c.strays)?);
         Ok(Value::Object(o))
+    }
+
+    /// Tool calls whose own request was not captured, if any.
+    fn strays(&self, tools: &[Tool]) -> Result<Option<Value>, String> {
+        let tools = tools
+            .iter()
+            .map(|t| self.tool(t, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((!tools.is_empty()).then(|| tools.into()))
     }
 
     /// What a tool call was given: as the response asked for it, and as its events say it ran. A hook or
@@ -516,6 +539,9 @@ pub fn cells(capture: &Capture, cells: &[Cell]) -> Result<Vec<Value>, String> {
         if !unanswered.is_empty() {
             cell["prompts_without_a_request"] = json!(unanswered);
         }
+        if let Some(strays) = s.strays(&c.strays)? {
+            cell[MISSING_REQUESTS] = strays;
+        }
         out.push(cell);
     }
     Ok(out)
@@ -573,6 +599,9 @@ fn default_question(cells: &[Cell]) -> &'static str {
     match cells {
         [one] if one.whole => {
             "Summarize this session: what was asked, how the agent went about it, and how it ended."
+        }
+        [one] if one.calls.is_empty() && !one.strays.is_empty() => {
+            "Explain how this session ended: what these last tool calls did, and how each ended."
         }
         [_] => {
             "Explain this request: what the model was given, what it decided and why, what its tool calls did, and how it ended."
@@ -644,6 +673,7 @@ mod tests {
             whole,
             calls: vec![],
             after: vec![],
+            strays: vec![],
         }
     }
     fn ask(cells: Vec<Cell>, question: &str, before: Vec<Turn>) -> Ask {
