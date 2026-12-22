@@ -20,7 +20,7 @@ export const OUTCOMES = {
 };
 export const TOOL_OUTCOMES = {
   ok: ['✓', 'good'], failed: ['✗ failed', 'bad'], rejected: ['⊘ rejected', 'bad'], blocked: ['⊘ blocked by reviewer', 'bad'],
-  running: ['… running', 'dim'], no_result: ['∅ no result', 'dim'], unknown: ['? unknown', 'dim'],
+  running: ['… running', 'dim'], no_result: ['∅ no result', 'dim'], returned: ['↩ returned', 'dim'], unknown: ['? unknown', 'dim'],
 };
 
 function callOutcome(r) {
@@ -34,19 +34,26 @@ function callOutcome(r) {
   if (r.events.some(e => e.name !== 'api_request_body')) return 'completed';
   return ['dropped', 'interrupted', 'retried', 'cancelled', 'superseded', 'exited'].find(k => r[k]) ?? 'waiting';
 }
-function toolOutcome(r) {
+// `error`: whether a later request told the model that the call failed, if one gave it the result.
+// `output`: whether its own events hold what it returned.
+function toolOutcome(r, error, output) {
   const v = r.view;
   if (v.blocked) return 'blocked';
   if (v.badge === 'rejected') return 'rejected';
   if (v.failed) return 'failed';
   if (v.l2.includes('✓ success')) return 'ok';
+  // Its end was not logged, but its result was captured.
+  if (error != null) return error ? 'failed' : 'ok';
+  if (output) return 'returned';
   return r.superseded || r.exited ? 'no_result' : 'running';
 }
 
 const at = events => [...new Set(events.map(e => (e.raw ?? e).at).filter(Boolean))];
 // Without Claude Code's reminders and blank lines: a cell has few lines to show.
 const clean = s => String(s ?? '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').replace(/\n\s*\n/g, '\n').trim();
-const hidden = p => p == null || p === '' || p === '<REDACTED>';
+const hidden = p => p == null || p === '' || /^\s*(<redacted>|\[redacted\])/i.test(p);
+// The text of a prompt event, whichever name its agent logs it under.
+const promptText = e => e.attrs.prompt ?? e.attrs.prompt_text;
 
 // The column of session `id`: what its first cell says of it, and its cells, oldest first.
 // `app`: an inspector (createInspector) of its own. `events`: as /api/sessions/<id> sends them.
@@ -72,8 +79,8 @@ export function buildColumn(app, id, events) {
 
   // What each request told the model of its tool calls, by call id; spans and Codex tell it themselves.
   const results = new Map(), told = new Map();   // told: whether the request said that the call failed
+  for (const e of s.cevents) for (const x of e.cell?.results ?? []) if (!told.has(x.id)) { results.set(x.id, x.text); told.set(x.id, !!x.error); }
   for (const e of s.cevents) {
-    for (const x of e.cell?.results ?? []) if (!results.has(x.id)) { results.set(x.id, x.text); told.set(x.id, x.error); }
     const own = e.cell?.output ?? (e.rawName === 'codex.tool_result' ? e.attrs.output : null), tid = e.attrs?.tool_use_id ?? e.attrs?.['gen_ai.tool.call.id'];
     if (own != null && tid && !results.has(tid)) results.set(tid, String(own));
   }
@@ -81,7 +88,7 @@ export function buildColumn(app, id, events) {
   const callOf = app.toolCallers(s.rows), tools = new Map(), loose = [];
   for (const r of s.rows) {
     if (r.type !== 'tool') continue;
-    const tid = r.key.startsWith('tool:') ? r.key.slice(5) : '', o = toolOutcome(r), call = callOf(r);
+    const tid = r.key.startsWith('tool:') ? r.key.slice(5) : '', o = toolOutcome(r, told.get(tid), results.has(tid)), call = callOf(r);
     const d = r.events.find(e => e.name === 'tool_decision' || e.name === 'tool_result');
     const t = { id: tid, name: r.view.tool, what: r.view.l1, outcome: o, why: whyOf(r, o), result: results.get(tid) ?? '', dur: r.view.dur, exitCode: r.view.exitCode,
       subagent: subByCall.get(tid) ?? null, at: at(r.events), ts: d?.ts_ms ?? r.ts };
@@ -112,8 +119,20 @@ export function buildColumn(app, id, events) {
     if (head && !answers.has(head)) { answers.set(head, r); headOf.set(r, head); }
   }
   const askedIn = r => {
-    const { prompt: p, prompt_length: n } = r.events[0].attrs;
-    return { text: hidden(p) ? `(prompt not logged, ${n ?? '?'} characters)` : clean(p), key: r.events[0].cell?.prompt_key ?? null, at: at(r.events) };
+    const e = r.events[0], p = promptText(e), lost = hidden(p);
+    return { text: lost ? `(prompt not logged, ${e.attrs.prompt_length ?? '?'} characters)` : clean(p), lost, key: e.cell?.prompt_key ?? null, at: at(r.events) };
+  };
+  // A prompt no event tells of (its log lost, or its agent logs none) is known from the request that
+  // carried it: one of the main agent, before any prompt was logged, that adds text and no tool result.
+  // Later in a session that logs its prompts, such a text is the agent's own (a hook's feedback, say).
+  let promptLogged = false, lastAsked = null;
+  const unlogged = (r, req, w, given) => {
+    if (promptLogged || !given.length || r.who || r.view.qsrc === 'compact' || w.compacted || given.some(t => Graph.taskNotice(t) || Graph.agentMessage(t))) return null;
+    const key = req.cell?.input_key ?? null, place = [Graph.convPos(req.summary), key ?? given.join('\n')].join(' ');
+    // The same request sent again asks nothing new.
+    if (place === lastAsked) return null;
+    lastAsked = place;
+    return { text: given.join('\n'), key, at: [] };
   };
 
   const cells = [], waiting = new Map();   // agent -> what its next request answers to
@@ -123,12 +142,13 @@ export function buildColumn(app, id, events) {
   for (const r of s.rows) {
     const e = r.events[0];
     if (r.type === 'prompt') {
-      const a = e.attrs, p = a.prompt, w = pending(r.who);
+      const a = e.attrs, p = promptText(e), w = pending(r.who);
       if (Graph.taskNotice(p)) { w.notes.push(`background task ${Graph.taskNotice(p).status ?? 'reported'}`); continue; }
       const msg = Graph.agentMessage(p);
       if (msg) { w.notes.push(`message from ${subById.get(msg.from)?.name ?? 'an agent'}: ${msg.text}`); w.at.push(...at(r.events)); continue; }
       // A command Claude Code runs itself (/model, /exit) asks no model.
       if (!isPrompt(r)) { if (ENDS.has(a.command_name)) ended = a.command_name; else w.notes.push(`you ran /${a.command_name}`); continue; }
+      promptLogged ||= !r.who;
       if (!answers.has(r)) w.prompts.push(askedIn(r));
     } else if (r.type === 'api') {
       if (minor(r)) continue;
@@ -142,20 +162,29 @@ export function buildColumn(app, id, events) {
       // belongs to another turn (prompt.id): it then waits on, and may never be answered.
       if (w.prompts.length && !r.who && r.events.some(x => x.attrs?.['prompt.id'])) pending(r.who).prompts.push(...w.prompts.splice(0));
       if (headOf.has(r) && isPrompt(headOf.get(r))) w.prompts.push(askedIn(headOf.get(r)));
+      const fed = req?.cell?.results?.length ?? req?.summary?.last_user_tool_results ?? 0, added = req?.cell?.input?.map(clean).filter(Boolean) ?? [];
+      // What the request added beside tool results: from its body, else as its summary keeps it.
+      const given = added.length || fed ? added : [clean(req?.summary?.last_user_text)].filter(Boolean);
+      const asks = !side && !fed && !w.prompts.length ? unlogged(r, req, w, given) : null;
+      if (asks) w.prompts.push(asks);
+      // Prompts logged without their text are what the request added, when it is clear which is which.
+      const lost = w.prompts.filter(p => p.lost), read = lost.length > 0 && lost.length === w.prompts.length && (lost.length === 1 ? given.length > 0 : lost.length === given.length);
+      if (read) lost.forEach((p, i) => { p.text = lost.length === 1 ? given.join('\n') : given[i]; });
       const prompts = w.prompts.map(p => p.text);
       const sub = r.who ? subById.get(r.who) ?? { id: r.who, index: subs.length, name: r.who.replace(/^name:/, '') } : null;
       const tok = v.tokens ?? {}, parts = [tok.in, tok.cr, tok.cw].filter(n => n), tin = parts.length || tok.out ? parts.reduce((a, b) => a + b, 0) : null, outcome = callOutcome(r);
       if (sub && subById.has(sub.id)) { sub.calls++; sub.tokens += (tin ?? 0) + (tok.out ?? 0); }
-      // Without a prompt or results, what else the request added (a subagent's task, say).
-      const given = req?.cell?.input?.map(clean).filter(Boolean) ?? [], fed = req?.cell?.results?.length ?? req?.summary?.last_user_tool_results ?? 0;
+      // Without a prompt, or beside prompts whose texts are not known, what the request added (a subagent's
+      // task, say).
       cells.push({ kind: 'call', key: keyOf(r), tag: r.link.tag, ts: r.ts, side, purpose: side || v.qsrc === 'compact' ? v.qsrc : '', who: r.who, sub,
-        model: v.model.replace(/^↪ /, ''), prompts, promptKey: w.prompts[0] ? w.prompts[0].key ?? req?.cell?.input_key ?? null : null, notes: w.notes, input: prompts.length ? '' : given.join('\n') || (fed ? '' : clean(req?.summary?.last_user_text)),
+        model: v.model.replace(/^↪ /, ''), prompts, promptKey: w.prompts[0] ? w.prompts[0].key ?? req?.cell?.input_key ?? null : null, notes: w.notes, input: prompts.length && (read || !lost.length) ? '' : given.join('\n'),
         fed, thinking: clean(resp?.cell?.thinking), text: clean(text), outcome, why: callWhy(r, outcome), stop: v.stop ?? '', tools: tools.get(r) ?? [],
         tin, tout: tok.out ?? null, cost: v.cost, dur: v.dur, at: [...w.prompts.flatMap(p => p.at), ...w.at, ...at(r.events)] });
     } else if (looseOf.has(r)) {
       cells.push({ kind: 'tool', key: keyOf(r), ts: r.ts, who: r.who, sub: subById.get(r.who) ?? null, prompts: [], notes: ['the request that asked for this tool was not captured'], tools: [looseOf.get(r)], outcome: 'completed', at: [] });
     } else if (r.type === 'event' && e.name === 'compaction') {
       pending(r.who).at.push(...at(r.events));
+      pending(r.who).compacted = true;
       pending(r.who).notes.push(`conversation compacted (${num(e.attrs.pre_tokens) ?? '?'} → ${num(e.attrs.post_tokens) ?? '?'} tokens)`);
     } else if (r.type === 'event' && !known && e.name !== 'subagent_completed') {
       // An agent of your own may log events the inspector doesn't know: they say what they say.

@@ -414,3 +414,85 @@ test('a cell never shows more lines than it has', () => {
   assert.deepEqual(plan(three, { notes: 1, given: 1, answer: 1, tools: [true, true, true] }), { notes: 0, given: 1, answer: 1, shown: 1, more: 2, inline: true, results: [false] });
   assert.deepEqual(plan({ lines: 12, input: 3, answer: 4, tools: 5 }, { notes: 2, given: 1, answer: 1, tools: [true, false] }), { notes: 1, given: 1, answer: 1, shown: 2, more: 0, inline: false, results: [true, false] });
 });
+
+// A request with its response, that adds the texts `input` at place `n_messages` of the conversation.
+function sent(n, t, input, { n_messages = 1, input_key = input.length ? 'k:' + input.join('|') : null, summary, ...a } = {}) {
+  const c = call(n, t, { input, ...a });
+  c[0].cell.input_key = input_key;
+  c[0].summary = { n_messages, fingerprint: 'f' + n, ...summary };
+  return c;
+}
+
+test('a prompt no event tells of is read from the request that carried it', () => {
+  reset();
+  const c = column([...sent(1, 1, ['Fix the bug'], { text: 'Looking.' }), ...sent(2, 3, [], { n_messages: 3, results: [{ id: 't', text: 'x', error: false }] }),
+    ...sent(3, 5, ['And test'], { n_messages: 5 })]);
+  assert.deepEqual(calls(c).map(x => [x.prompts, x.input, x.turn]), [[['Fix the bug'], '', 1], [[], '', 1], [['And test'], '', 2]]);
+  assert.deepEqual([c.prompt, c.promptKey, c.totals.prompts], ['Fix the bug', 'k:Fix the bug', 2]);
+  reset();
+  const logged = column([{ ...prompt(1, 'Fix the bug'), cell: { prompt_key: 'k:Fix the bug' } }, ...call(1, 1)]);
+  assert.deepEqual(samePrompt([c, logged]), [['B'], ['A']], 'the same as one that was logged');
+});
+
+test('a prompt known only from the summary of its request claims to be the same as no other', () => {
+  const one = () => { reset(); const c = sent(1, 1, [], { summary: { last_user_text: 'Fix the bug' } }); delete c[0].cell; return column(c); };
+  const [a, b] = [one(), one()];
+  assert.deepEqual([calls(a)[0].prompts, a.prompt, a.promptKey], [['Fix the bug'], 'Fix the bug', null]);
+  assert.deepEqual(samePrompt([a, b]), [[], []], 'the summary is cut short: its text can differ further on');
+});
+
+test('what a request adds is no prompt of yours when a prompt was logged before it, or when it is none', () => {
+  const of = (...events) => { reset(); return calls(column(events.flat())).map(x => [x.prompts, x.input]); };
+  assert.deepEqual(of(prompt(1, 'go'), sent(1, 1, ['go']), sent(2, 3, ['Stop hook feedback'], { n_messages: 3 })), [[['go'], ''], [[], 'Stop hook feedback']]);
+  assert.deepEqual(of(sent(1, 1, ['Find it'], { agent_id: 'a1111111111111111', src: 'agent:x' })), [[[], 'Find it']], 'a subagent\'s task');
+  assert.deepEqual(of(sent(1, 1, ['Sum up'], { src: 'compact' })), [[[], 'Sum up']]);
+  assert.deepEqual(of(sent(1, 1, ['Name it'], { src: 'generate_session_title' })), [[[], 'Name it']]);
+  assert.deepEqual(of(sent(1, 1, ['also this'], { results: [{ id: 't', text: 'x', error: false }] })), [[[], 'also this']], 'said beside a tool result');
+  const note = '<task-notification><tool-use-id>x</tool-use-id><status>completed</status></task-notification>';
+  assert.deepEqual(of(sent(1, 1, [note])), [[[], note]]);
+  assert.deepEqual(of(log('compaction', {}, { ts: T(0), seq: 1 }), sent(1, 1, ['This session is being continued']))[0][0], [], 'the summary of a compaction');
+  // The same request sent again asks once; the same words later in the conversation ask again.
+  assert.deepEqual(of(sent(1, 1, ['go']), sent(2, 3, ['go']), sent(3, 5, ['go'], { n_messages: 3 })).map(x => x[0]), [['go'], [], ['go']]);
+});
+
+test('a prompt hidden in the log is read from its request', () => {
+  const hide = (t, n) => log('user_prompt', { prompt: '<REDACTED>', prompt_length: n }, { ts: T(t) - 500, seq: t * 10 - 5 });
+  const of = (...events) => { reset(); return column(events.flat()); };
+  const c = of(hide(1, 11), sent(1, 1, ['Fix the bug']));
+  assert.deepEqual([calls(c)[0].prompts, calls(c)[0].input, c.prompt, c.promptKey, c.totals.prompts], [['Fix the bug'], '', 'Fix the bug', 'k:Fix the bug', 1]);
+  assert.deepEqual(calls(of(hide(1, 3), hide(2, 3), sent(1, 3, ['one', 'two'])))[0].prompts, ['one', 'two']);
+  // Which text belongs to which prompt is not known: both are shown.
+  const both = calls(of(hide(1, 3), hide(2, 3), sent(1, 3, ['one and two'])))[0];
+  assert.deepEqual([both.prompts, both.input], [['(prompt not logged, 3 characters)', '(prompt not logged, 3 characters)'], 'one and two']);
+  assert.deepEqual(calls(of(hide(1, 3), sent(1, 1, [], { summary: { last_user_text: 'kept' } })))[0].prompts, ['kept'], 'its body is gone, its summary is not');
+});
+
+test('a prompt under the name prompt_text is a prompt too', () => {
+  reset();
+  const p = (t, text) => log('user_prompt', { prompt_text: text }, { ts: T(t) - 500, seq: t * 10 - 5 });
+  const c = column([p(1, 'Fix the bug'), ...call(1, 1), p(3, '<task-notification><status>completed</status></task-notification>'), p(4, '<agent-message from="a1111111111111111">\nHi.\n</agent-message>'), ...call(2, 4), p(8, 'Never sent')]);
+  assert.deepEqual([calls(c)[0].prompts, c.prompt], [['Fix the bug'], 'Fix the bug']);
+  assert.deepEqual([calls(c)[1].prompts, calls(c)[1].notes], [[], ['background task completed', 'message from an agent: Hi.']]);
+  assert.deepEqual(c.cells.at(-1).prompts, ['Never sent']);
+});
+
+test('a tool call without a result event ends as the result its model was given says', () => {
+  reset();
+  const ids = ['good', 'bad', 'open'];
+  const c = column([prompt(1, 'go'), ...call(1, 1, { tools: ids.map(id => ({ id, name: 'Bash' })), stop: 'tool_use' }), ...ids.flatMap(id => tool(id, 1, 1, { ok: null })), ...tool('no', 1, 1, { decision: 'reject' }),
+    ...call(2, 3, { results: [{ id: 'good', text: 'fine', error: false }, { id: 'bad', text: 'broke', error: true }, { id: 'no', text: 'not wanted', error: true }] })]);
+  const by = Object.fromEntries(calls(c)[0].tools.map(t => [t.id, [t.outcome, t.result]]));
+  assert.deepEqual(by, { good: ['ok', 'fine'], bad: ['failed', 'broke'], open: ['no_result', ''], no: ['rejected', 'not wanted'] });
+  assert.equal(c.totals.failed, 1);
+  assert.deepEqual(asked(c, 0, [c.cells[0]]).calls[0].tools.map(t => t.outcome).sort(), ['failed', 'no_result', 'ok', 'rejected']);
+});
+
+test('a tool call whose output only its span tells returned, and a later request still says how', () => {
+  const printed = { ...span('claude_code.tool', { tool_use_id: 't1', tool_name: 'Bash', full_command: 'ls' }, { ts: T(1) + 850, end: T(2) }), cell: { output: 'printed' } };
+  reset();
+  const first = calls(column([prompt(1, 'go'), ...call(1, 1), ...tool('t1', 1, 1, { ok: null }), printed]))[0].tools[0];
+  assert.deepEqual([first.outcome, first.result], ['returned', 'printed']);
+  reset();
+  const told = calls(column([prompt(1, 'go'), ...call(1, 1), ...tool('t1', 1, 1, { ok: null }), printed, ...call(2, 3, { results: [{ id: 't1', text: 'told', error: true }] })]))[0].tools[0];
+  assert.deepEqual([told.outcome, told.result], ['failed', 'told'], 'what the model was told wins, as for the server');
+});

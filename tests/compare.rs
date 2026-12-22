@@ -669,6 +669,121 @@ async fn a_prompt_no_request_answered_is_told_and_one_that_waited_sets_no_time()
 }
 
 #[tokio::test]
+async fn sessions_that_share_a_file_do_not_reach_each_others_questions() {
+    let dir = Dir::new();
+    // Both ids give the file name team_a, and both sessions name a tool call t1.
+    dir.body("one.json", &json!({"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "result of one"}]}]}));
+    dir.body("two.json", &json!({"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "secret of two"}]}]}));
+    let of = |id: &str, file: &str, seq: i64| {
+        [
+            event(
+                id,
+                "tool_decision",
+                10 + seq,
+                json!({"tool_use_id": "t1", "tool_name": "Bash", "decision": "accept"}),
+            ),
+            with_body(
+                event(
+                    id,
+                    "api_request_body",
+                    20 + seq,
+                    json!({"model": "m", "request_body_id": "b"}),
+                ),
+                file,
+            ),
+        ]
+    };
+    dir.session(
+        "team_a",
+        &[of("team_a", "two.json", 0), of("team:a", "one.json", 1)].concat(),
+    );
+    let reply = json!({"model": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}], "usage": {}});
+    let (base, seen) = fake_api(vec![(200, reply)]).await;
+    let env = [
+        ("INSPECTOR_ANTHROPIC_API_KEY", KEY),
+        ("INSPECTOR_ANTHROPIC_BASE_URL", base.as_str()),
+    ];
+    let srv = Server::start(&dir, &["team:a", "team_a"], &env);
+    let one = srv.json("/api/sessions/team%3Aa").await;
+    let two = srv.json("/api/sessions/team_a").await;
+    assert_eq!(
+        (&one["id"], &two["id"]),
+        (&json!("team:a"), &json!("team_a"))
+    );
+    assert_eq!(one["events"].as_array().unwrap().len(), 2);
+    let ask = |at: &Value| {
+        json!({"cells": [{"column": 0, "session": "team:a", "calls": [{"tag": 1, "at": [], "outcome": "completed",
+            "tools": [{"id": "t1", "at": [at], "outcome": "ok"}]}]}]})
+    };
+    let (status, v) = srv.post("/api/ask", &ask(&one["events"][0]["at"])).await;
+    assert_eq!(status, 200, "{v}");
+    let sent = seen.lock().unwrap()[0].1.to_string();
+    assert!(
+        sent.contains("result of one") && !sent.contains("secret of two"),
+        "{sent}"
+    );
+    // Nor can a cell name an event of the other session.
+    let (status, _) = srv
+        .post("/api/details", &ask(&two["events"][0]["at"]))
+        .await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn a_hidden_prompt_is_read_from_the_request_that_carried_it() {
+    let dir = Dir::new();
+    dir.body(
+        "q.json",
+        &json!({"messages": [{"role": "user", "content": "Fix it"}]}),
+    );
+    let body = |id: &str| {
+        with_body(
+            event(id, "api_request_body", 2, json!({"model": "m"})),
+            "q.json",
+        )
+    };
+    for (id, prompt) in [
+        (
+            "hidden",
+            json!({"prompt": "<REDACTED>", "prompt_length": 6}),
+        ),
+        ("bare", json!({"prompt_length": 6})),
+        (
+            "message",
+            json!({"prompt": "<agent-message from=\"a1\">x</agent-message>"}),
+        ),
+        (
+            "command",
+            json!({"prompt": "<REDACTED>", "command_name": "model", "command_source": "builtin"}),
+        ),
+    ] {
+        dir.session(id, &[event(id, "user_prompt", 1, prompt), body(id)]);
+    }
+    let srv = Server::start(&dir, &[], &[]);
+    for (id, prompt) in [
+        ("hidden", true),
+        ("bare", true),
+        ("message", false),
+        ("command", false),
+    ] {
+        let e = srv.json(&format!("/api/sessions/{id}")).await["events"].clone();
+        let cell = json!({"column": 0, "session": id, "calls": [{"tag": 1, "at": [e[0]["at"], e[1]["at"]], "outcome": "completed"}]});
+        let (_, v) = srv.post("/api/details", &json!({"cells": [cell]})).await;
+        let (is, not) = if prompt {
+            ("prompt", "other_input")
+        } else {
+            ("other_input", "prompt")
+        };
+        let r = &v["cells"][0]["requests"][0];
+        assert_eq!(
+            (&r[is], &r[not]),
+            (&json!(["Fix it"]), &Value::Null),
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_capture_that_cannot_be_read_says_so() {
     let dir = Dir::new();
     capture(&dir, "s");

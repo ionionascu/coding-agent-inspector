@@ -11,7 +11,7 @@ use coding_agent_inspector::model::{Event, UNKNOWN_SESSION, fnv64, is_codex, reb
 use coding_agent_inspector::store::{dedupe_key, par_map};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -51,7 +51,9 @@ pub struct Card {
 struct Known {
     len: u64,
     modified: Option<SystemTime>,
-    card: Option<Card>,
+    /// The sessions in it: mostly one, but the store gives ids that differ only in characters it
+    /// keeps out of file names (`team:a`, `team_a`) the same file.
+    cards: Vec<Card>,
     /// Codex thread links its events tell: (child, parent).
     links: Vec<(String, String)>,
 }
@@ -126,19 +128,43 @@ fn thread_link(e: &Event) -> Option<(String, String)> {
     (child != parent).then(|| (child.to_string(), parent.to_string()))
 }
 
-fn card(events: &[(usize, Event)]) -> Option<Card> {
-    let id = &events.first()?.1.session_id;
-    if id == UNKNOWN_SESSION {
-        return None;
+/// What the list says of each session in a file.
+fn cards(events: &[(usize, Event)]) -> Vec<Card> {
+    let mut by_id: BTreeMap<&str, Vec<&Event>> = BTreeMap::new();
+    for (_, e) in events {
+        by_id.entry(&e.session_id).or_default().push(e);
     }
+    by_id.remove(UNKNOWN_SESSION);
+    by_id.iter().map(|(id, events)| card(id, events)).collect()
+}
+
+fn title(s: &str) -> Option<String> {
+    let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!one.is_empty()).then(|| one.chars().take(TITLE_CHARS).collect())
+}
+
+/// The text a request of the main agent adds, when it answers no tool result: a prompt of yours
+/// that was logged hidden or not at all. From the summary stored with the event, cut short.
+fn asked(e: &Event) -> Option<String> {
+    let of = |k: &str| e.summary.as_ref()?.get(k);
+    let side = ["generate_session_title", "prompt_suggestion", "compact"];
+    let own = text(&e.attrs, "agent_id").is_none()
+        && text(&e.attrs, "query_source").is_none_or(|q| !side.contains(&q))
+        && of("last_user_tool_results").and_then(Value::as_i64) == Some(0);
+    own.then(|| title(&without_reminders(of("last_user_text")?.as_str()?)))
+        .flatten()
+}
+
+fn card(id: &str, events: &[&Event]) -> Card {
     let mut c = Card {
-        id: id.clone(),
+        id: id.to_string(),
         first: i64::MAX,
         last: i64::MIN,
         ..Card::default()
     };
     let mut requests = 0;
-    for (_, e) in events {
+    let mut first_asked = None;
+    for e in events {
         c.first = c.first.min(e.ts_ms);
         c.last = c.last.max(e.end_ts_ms.unwrap_or(e.ts_ms)).max(e.ts_ms);
         c.service = c
@@ -149,10 +175,7 @@ fn card(events: &[(usize, Event)]) -> Option<Card> {
             .or_else(|| text(&e.resource, "service.version").map(str::to_string));
         match e.name.as_str() {
             "user_prompt" | "codex.user_prompt" if c.title.is_none() && !built_in_command(e) => {
-                c.title = your_prompt(e).map(|p| {
-                    let one = p.split_whitespace().collect::<Vec<_>>().join(" ");
-                    one.chars().take(TITLE_CHARS).collect()
-                });
+                c.title = your_prompt(e).and_then(title);
             }
             "api_request" | "codex.sse_event" => {
                 if e.name == "api_request"
@@ -162,16 +185,20 @@ fn card(events: &[(usize, Event)]) -> Option<Card> {
                 }
                 c.models.extend(text(&e.attrs, "model").map(str::to_string));
             }
-            "api_request_body" => requests += 1,
+            "api_request_body" => {
+                requests += 1;
+                first_asked = first_asked.or_else(|| asked(e));
+            }
             _ => {}
         }
     }
     c.calls = c.calls.max(requests);
-    Some(c)
+    c.title = c.title.or(first_asked);
+    c
 }
 
 /// Whether a prompt is a command the agent runs itself (/model, /clear): it asks no model.
-fn built_in_command(e: &Event) -> bool {
+pub fn built_in_command(e: &Event) -> bool {
     text(&e.attrs, "command_name").is_some()
         && text(&e.attrs, "command_source").is_none_or(|s| s == "builtin")
 }
@@ -179,15 +206,25 @@ fn built_in_command(e: &Event) -> bool {
 /// The text of a prompt of yours: not hidden, and not a message of another agent or a background
 /// task, which reach the agent as prompts too.
 pub fn your_prompt(e: &Event) -> Option<&str> {
-    let p = text(&e.attrs, "prompt").or_else(|| text(&e.attrs, "prompt_text"))?;
+    let p = prompt_text(e)?;
     let t = p.trim_start();
-    let other = [
-        "<REDACTED>",
-        "[REDACTED]",
-        "<agent-message",
-        "<task-notification>",
-    ];
-    (!other.iter().any(|o| t.starts_with(o))).then_some(p)
+    let other = ["<agent-message", "<task-notification>"];
+    (!hidden(p) && !other.iter().any(|o| t.starts_with(o))).then_some(p)
+}
+
+/// Whether a prompt was logged without its text. It can still be in the body of its request.
+pub fn hidden_prompt(e: &Event) -> bool {
+    e.name.ends_with("user_prompt") && prompt_text(e).is_none_or(hidden)
+}
+
+fn prompt_text(e: &Event) -> Option<&str> {
+    text(&e.attrs, "prompt").or_else(|| text(&e.attrs, "prompt_text"))
+}
+
+fn hidden(p: &str) -> bool {
+    ["<REDACTED>", "[REDACTED]"]
+        .iter()
+        .any(|o| p.trim_start().starts_with(o))
 }
 
 fn blocks(content: Option<&Value>) -> Vec<Value> {
@@ -218,11 +255,15 @@ fn without_reminders(s: &str) -> String {
 }
 
 /// What tells whether two sessions were given the same prompt: a hash of the whole text, without
-/// Claude Code's reminders and whatever its spacing. None of an empty one.
+/// Claude Code's reminders. Its spacing counts, as code indented otherwise is another program: only
+/// blank lines before it, blanks after it and the kind of line ends don't. None of an empty one.
 fn prompt_key(s: &str) -> Option<String> {
-    let s = without_reminders(s);
-    let words = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!words.is_empty()).then(|| fnv64(words.as_bytes()))
+    let s = without_reminders(s).replace("\r\n", "\n");
+    let s = s.trim_end();
+    // The first line keeps its indentation.
+    let blank = s.len() - s.trim_start().len();
+    let from = s[..blank].rfind('\n').map_or(0, |i| i + 1);
+    (!s.is_empty()).then(|| fnv64(&s.as_bytes()[from..]))
 }
 
 fn result_text(content: Option<&Value>) -> String {
@@ -374,7 +415,7 @@ impl Capture {
             let known = Known {
                 len: *len,
                 modified: *modified,
-                card: card(&events),
+                cards: cards(&events),
                 links: events.iter().filter_map(|(_, e)| thread_link(e)).collect(),
             };
             Some((stem.clone(), Arc::new(known)))
@@ -399,7 +440,7 @@ impl Capture {
             .collect();
         let mut cards: Vec<Card> = index
             .values()
-            .filter_map(|k| k.card.clone())
+            .flat_map(|k| k.cards.clone())
             .map(|c| Card {
                 parent: parents.get(c.id.as_str()).map(|p| p.to_string()),
                 ..c
@@ -414,7 +455,7 @@ impl Capture {
         let index = self.index()?;
         let ids: BTreeSet<&str> = index
             .values()
-            .filter_map(|k| Some(k.card.as_ref()?.id.as_str()))
+            .flat_map(|k| k.cards.iter().map(|c| c.id.as_str()))
             .collect();
         if ids.contains(id) {
             return Ok(Ok(id.to_string()));
@@ -451,11 +492,7 @@ impl Capture {
         }
         let mut stems: Vec<&String> = index
             .iter()
-            .filter(|(_, k)| {
-                k.card
-                    .as_ref()
-                    .is_some_and(|c| wanted.contains(c.id.as_str()))
-            })
+            .filter(|(_, k)| k.cards.iter().any(|c| wanted.contains(c.id.as_str())))
             .map(|(stem, _)| stem)
             .collect();
         stems.sort();
@@ -463,7 +500,10 @@ impl Capture {
         let mut seen = HashSet::new();
         for stem in stems {
             for (at, e) in read_file(&self.events.join(format!("{stem}.jsonl")))? {
-                if dedupe_key(&e).is_none_or(|k| seen.insert(k)) {
+                // Another session's events in the same file are none of this one's.
+                if wanted.contains(e.session_id.as_str())
+                    && dedupe_key(&e).is_none_or(|k| seen.insert(k))
+                {
                     out.push(Stored {
                         at: format!("{stem}@{at}"),
                         event: Arc::new(e),
@@ -686,6 +726,92 @@ mod tests {
     }
 
     #[test]
+    fn sessions_whose_ids_give_one_file_name_stay_apart() {
+        // The inspector's store writes an id's odd characters as "_" (session_file in src/store.rs).
+        let s = Scratch::new();
+        let result = |id: &str, seq, output: &str| {
+            let mut e = event(id, "claude_code.tool", seq, json!({"tool_use_id": "t1"}));
+            e["kind"] = "span".into();
+            e["span"] = json!({"events": [{"name": "tool.output", "attrs": {"output": output}}]});
+            e
+        };
+        s.write(
+            "team_a",
+            &[
+                event("team:a", "user_prompt", 1, json!({"prompt": "one"})),
+                event("team_a", "user_prompt", 1, json!({"prompt": "two"})),
+                result("team_a", 2, "secret of two"),
+                result("team:a", 3, "of one"),
+                event(UNKNOWN_SESSION, "api_request", 4, json!({})),
+            ],
+        );
+        let titles: Vec<_> = s.capture.sessions().unwrap();
+        let titles: Vec<_> = titles
+            .iter()
+            .map(|c| (c.id.as_str(), c.title.as_deref().unwrap()))
+            .collect();
+        assert_eq!(titles, [("team:a", "one"), ("team_a", "two")]);
+        for (id, output) in [("team:a", "of one"), ("team_a", "secret of two")] {
+            assert_eq!(s.capture.find(id).unwrap(), Ok(id.into()));
+            let events = s.capture.events(id).unwrap();
+            assert_eq!(events.len(), 2);
+            assert!(events.iter().all(|e| e.event.session_id == id));
+            assert_eq!(s.capture.results(&events)["t1"], output);
+        }
+        assert_eq!(
+            s.capture.find("team").unwrap(),
+            Err(Missing::Several(vec!["team:a".into(), "team_a".into()]))
+        );
+    }
+
+    #[test]
+    fn a_session_without_a_logged_prompt_is_listed_by_its_first_request() {
+        let s = Scratch::new();
+        let body = |id: &str, seq, attrs: Value, text: &str, results: i64| {
+            let mut e = event(id, "api_request_body", seq, attrs);
+            e["summary"] = json!({"last_user_text": text, "last_user_tool_results": results});
+            e
+        };
+        let hidden = event("s", "user_prompt", 1, json!({"prompt": "<REDACTED>"}));
+        s.write(
+            "s",
+            &[
+                hidden,
+                body(
+                    "s",
+                    2,
+                    json!({"query_source": "generate_session_title"}),
+                    "title it",
+                    0,
+                ),
+                body("s", 3, json!({"agent_id": "a1"}), "a task", 0),
+                body("s", 4, json!({}), "tool output", 1),
+                body(
+                    "s",
+                    5,
+                    json!({}),
+                    "<system-reminder>x</system-reminder>Fix\n it",
+                    0,
+                ),
+                body("s", 6, json!({}), "Later", 0),
+            ],
+        );
+        s.write(
+            "t",
+            &[
+                body("t", 1, json!({}), "of the body", 0),
+                event("t", "user_prompt", 2, json!({"prompt": "Logged"})),
+            ],
+        );
+        let title = |id: &str| {
+            let all = s.capture.sessions().unwrap();
+            all.into_iter().find(|c| c.id == id).unwrap().title
+        };
+        assert_eq!(title("s").as_deref(), Some("Fix it"));
+        assert_eq!(title("t").as_deref(), Some("Logged"));
+    }
+
+    #[test]
     fn events_come_in_order_once_each_with_where_they_are_stored() {
         let s = Scratch::new();
         let (a, b) = (
@@ -782,9 +908,15 @@ mod tests {
         let long = |mid: &str| format!("{}{mid}{}", "a".repeat(40_000), "z".repeat(40_000));
         assert!(body("Fix it").is_some());
         assert_eq!(
-            body("<system-reminder>x</system-reminder>Fix\n  it "),
-            body("Fix it")
+            body("<system-reminder>x</system-reminder>\r\n \r\nFix\r\n  it \n"),
+            body("Fix\n  it"),
+            "reminders, blank ends and the kind of line ends are no part of it"
         );
+        // Spacing can be what a prompt says: code indented otherwise is another program.
+        let python = |last: &str| body(&format!("if True:\n    a()\n{last}"));
+        assert_ne!(python("    b()"), python("b()"));
+        assert_ne!(body("    a()\nb()"), body("a()\nb()"));
+        assert_ne!(body("a\n\nb"), body("a\nb"));
         assert_ne!(body("alpha"), body("gamma"));
         assert_ne!(
             body(&long("one")),

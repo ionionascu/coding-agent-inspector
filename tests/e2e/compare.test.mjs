@@ -27,7 +27,7 @@ let api, asked = [], server, chrome, page, port, dir, chromeDir;
 
 // ------------------------------------------------------------------ sessions, as the inspector stores them
 const T0 = 1_800_000_000_000;
-function session(id, { service = 'claude-code', model = 'claude-opus-5-6', prompt, calls, at = 0, note, unanswered = 0 }) {
+function session(id, { service = 'claude-code', model = 'claude-opus-5-6', prompt, calls, at = 0, note, unanswered = 0, lost = false }) {
   let seq = 0;
   const events = [], raw = path.join(dir, 'raw-bodies');
   const add = (name, attrs, body, summary) => {
@@ -48,7 +48,7 @@ function session(id, { service = 'claude-code', model = 'claude-opus-5-6', promp
     for (const [k, cmd] of tools.entries()) {
       const t = { tool_use_id: `t${i}-${k}`, tool_name: 'Bash', request_id: `r${i}`, ...who };
       add('tool_decision', { ...t, decision: 'accept', source: 'config' });
-      add('tool_result', { ...t, success: 'true', duration_ms: 5, tool_input: JSON.stringify({ command: cmd }) });
+      if (!lost) add('tool_result', { ...t, success: 'true', duration_ms: 5, tool_input: JSON.stringify({ command: cmd }) });
     }
     if (!c.agent) messages.push({ role: 'assistant', content }, { role: 'user', content: tools.map((_, k) => ({ type: 'tool_result', tool_use_id: `t${i}-${k}`, content: `result ${i}-${k} <img src=x onerror=boom>` })) });
   });
@@ -105,6 +105,7 @@ const type = async (sel, text) => { await page.evaluate(`document.querySelector(
 async function key(name) { for (const t of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent', { type: t, key: name, code: name, windowsVirtualKeyCode: name === 'Enter' ? 13 : 27, ...(name === 'Enter' && t === 'keyDown' ? { text: '\r' } : {}) }); }
 const cell = (col, n) => `[...document.querySelectorAll('.cell[data-column="${col}"]:not(.about):not(.end)')][${n}]`;
 const panel = `document.getElementById('panel')`;
+const picks = `(b => b.hidden ? null : [...b.children].map(x => x.textContent).join(' | '))(document.getElementById('picks'))`;
 
 before(async () => {
   if (!CHROME) return;
@@ -118,6 +119,8 @@ before(async () => {
   session('dddd-4', { prompt: 'Find me by search', at: 3e5, calls: [{ text: 'Here.' }] });
   // The least room a cell has: a note, a prompt, an answer and several tool calls. And prompts never answered.
   session('tight-5', { prompt: 'Look around', service: 'my-agent', at: 4e5, note: true, unanswered: 6, calls: [{ text: long(5), tools: ['ls', 'pwd', 'id'], stop: 'tool_use' }, { text: 'Done.', source: 'custom_loop' }, { text: '{"title": "Tour"}', source: 'generate_session_title' }] });
+  session('lost-7', { prompt: 'Look', at: 5e5, lost: true, calls: [{ text: 'Looking.', tools: ['ls'], stop: 'tool_use' }, { text: 'Seen.' }] });
+  session('odd|8', { prompt: 'An odd id', at: 6e5, calls: [{ text: 'Odd.' }] });
   codex('codex-6', [20]);
   api = http.createServer((q, s) => {
     let body = '';
@@ -239,9 +242,17 @@ test('a click opens all of a request; selected cells are asked about, and asked 
   assert.deepEqual(asked[2].messages.map(m => m.role), ['user', 'assistant', 'user']);
   assert.deepEqual(asked[2].messages[0], asked[1].messages[0]);
 
-  // Whole sessions, by their first cells.
+  // Closing the panel keeps what is selected, with a way back to it.
   await page.evaluate(`document.getElementById('pClose').click()`);
-  assert.equal(await page.evaluate(`${panel}.hidden && !document.querySelector('.picked')`), true);
+  assert.equal(await page.evaluate(`${panel}.hidden && document.querySelectorAll('.picked').length`), 2);
+  assert.equal(await page.evaluate(picks), '2 cells selected | Compare | Clear');
+  await page.evaluate(`document.getElementById('picksOpen').click()`);
+  assert.equal(await page.evaluate(`!${panel}.hidden && document.getElementById('picks').hidden && document.querySelectorAll('.qa .a').length`), 2, 'with its answers');
+  await page.evaluate(`document.getElementById('pClose').click()`);
+  await page.evaluate(`document.getElementById('picksClear').click()`);
+  assert.equal(await page.evaluate(`${panel}.hidden && document.getElementById('picks').hidden && !document.querySelector('.picked')`), true);
+
+  // Whole sessions, by their first cells.
   await page.evaluate(`document.querySelectorAll('.about input').forEach(i => i.click())`);
   await page.evaluate(`document.getElementById('askBtn').click()`);
   await waitFor(`document.querySelector('.qa .a')?.textContent.startsWith('Answer 4')`);
@@ -298,6 +309,80 @@ test('a question about a whole session has all its requests, whatever the grid h
   const data = JSON.parse(/<session_data>\n([\s\S]*)\n<\/session_data>/.exec(asked[0].messages[0].content[0].text)[1]);
   assert.deepEqual(data.map(c => c.requests.length), [3, 3]);
   assert.equal(data[0].prompts_without_a_request.length, 6);
+});
+
+test('on a phone cells of several columns are selected before the panel covers them', { skip }, async () => {
+  await screen(390, 800);
+  await open('?s=aaaa-1&s=bbbb-2', 2);
+  await waitFor(`!document.getElementById('askForm').hidden`);
+  await page.evaluate(`${cell(0, 0)}.querySelector('input').click()`);
+  assert.equal(await page.evaluate(`${panel}.hidden`), true, 'ticking covers nothing');
+  assert.equal(await page.evaluate(picks), '1 cell selected | Explain | Clear');
+  // Reading another cell shows that one, and closing it keeps the selection.
+  await page.evaluate(`${cell(1, 1)}.click()`);
+  await waitFor(`document.getElementById('details').innerText.includes('Done.')`);
+  assert.match(await page.evaluate(`document.querySelector('#details h2').textContent`), /^B #2$/);
+  await page.evaluate(`document.getElementById('pClose').click()`);
+  assert.equal(await page.evaluate(`document.querySelectorAll('.picked').length`), 1);
+  await page.evaluate(`${cell(1, 0)}.querySelector('input').click()`);
+  assert.equal(await page.evaluate(picks), '2 cells selected | Compare | Clear');
+  const box = await page.evaluate(`(r => ({ left: r.left, right: r.right, bottom: r.bottom }))(document.getElementById('picks').getBoundingClientRect())`);
+  assert.ok(box.left >= 0 && box.right <= 390 && box.bottom <= 800, JSON.stringify(box));
+  // The end of the grid can be scrolled clear of the bar.
+  assert.ok(await page.evaluate(`(g => { g.scrollTop = g.scrollHeight; return Math.max(...[...document.querySelectorAll('.cell')].map(c => c.getBoundingClientRect().bottom)) <= document.getElementById('picks').getBoundingClientRect().top; })(document.getElementById('grid'))`));
+  asked = [];
+  await page.evaluate(`document.getElementById('picksOpen').click()`);
+  assert.deepEqual([await page.evaluate(`!${panel}.hidden`), asked.length], [true, 0], 'nothing is sent before you ask');
+  await page.evaluate(`document.getElementById('askBtn').click()`);
+  await waitFor(`document.querySelector('.qa .a')`);
+  assert.match(asked[0].messages[0].content[0].text, /"column":"A"[\s\S]*"column":"B"/);
+  await screen(1440);
+});
+
+test('Back leaves no selection of a session that is no longer shown', { skip }, async () => {
+  await open('?s=aaaa-1&s=bbbb-2', 2);
+  await waitFor(`!document.getElementById('askForm').hidden`);
+  await page.evaluate(`${cell(0, 0)}.querySelector('input').click()`);
+  await type('#addId', 'cccc-3');
+  await waitFor(`document.querySelectorAll('.hit').length === 1`);
+  await key('Enter');
+  await waitFor(`document.querySelectorAll('.about dl').length === 3`);
+  await page.evaluate(`${cell(2, 0)}.click()`);
+  await page.evaluate(`${cell(2, 0)}.querySelector('input').click()`);
+  assert.match(await page.evaluate(`document.getElementById('scope').innerText`), /C #1/);
+  await page.evaluate('history.back()');
+  await waitFor(`document.querySelectorAll('.name').length === 2`);
+  const scope = await waitFor(`(t => !t.includes('#?') && !/C #|undefined/.test(t) && t)(document.getElementById('scope').innerText)`, 'the panel without C');
+  assert.match(scope, /A #1/, 'the rest stays selected');
+  asked = [];
+  await page.evaluate(`document.getElementById('askBtn').click()`);
+  await waitFor(`document.querySelector('.qa .a')`);
+  assert.equal(await page.evaluate(`document.querySelectorAll('.qa .bad').length`), 0);
+  // With only C selected, nothing is left to show.
+  await page.evaluate('history.forward()');
+  await waitFor(`document.querySelectorAll('.about dl').length === 3`);
+  assert.equal(await page.evaluate(`document.querySelectorAll('.picked').length`), 1);
+  await page.evaluate(`${cell(0, 0)}.querySelector('input').click()`);
+  await page.evaluate(`${cell(2, 0)}.querySelector('input').click()`);
+  await page.evaluate('history.back()');
+  await waitFor(`${panel}.hidden && document.querySelectorAll('.name').length === 2`);
+  assert.equal(await page.evaluate(picks), null);
+});
+
+test('a tool call whose result event was lost is not shown without one', { skip }, async () => {
+  await open('?s=lost-7&s=aaaa-1', 2);
+  const text = await page.evaluate(`${cell(0, 0)}.innerText`);
+  assert.match(text, /✓ Bash\s+result 0-0/);
+  assert.doesNotMatch(text, /no result/);
+});
+
+test('a session id may hold any character', { skip }, async () => {
+  await open('?s=odd%7C8&s=aaaa-1', 2);
+  await page.evaluate(`${cell(0, 0)}.click()`);
+  await waitFor(`document.getElementById('details').innerText.includes('Odd.')`);
+  assert.equal(await page.evaluate(`document.getElementById('pTitle').textContent`), 'A #1');
+  await page.evaluate(`document.querySelector('.name button').click()`);
+  assert.equal(await page.evaluate(`${panel}.hidden`), true);
 });
 
 test('the page ran without an error', { skip }, () => assert.deepEqual(page.errors, []));

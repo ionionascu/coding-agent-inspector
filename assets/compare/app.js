@@ -9,7 +9,8 @@ const S = {
   ids: [], by: 'request', density: 'normal', side: false, subagents: true,
   columns: new Map(),      // asked id -> { column } | { error } | { loading }
   info: null, sessions: null,
-  open: null, picked: new Set(),   // cells, as "<id>|<cell key>"; the key "about" is a column's first cell
+  open: null, picked: new Set(),   // cells, as cellId names them; the key "about" is a column's first cell
+  panel: false,            // whether the panel shows them: closing it keeps what is selected
   talks: new Map(),        // what was asked about the same cells: [{ question, answer, … }]
 };
 const ABOUT = 'about';
@@ -74,7 +75,7 @@ async function load(id, again = false) {
 // Draws a session that was read. The same one named twice (by its id and by the start of it) is one column.
 function settle(id) {
   const c = columnOf(id);
-  if (c && S.ids.some(x => x !== id && columnOf(x)?.id === c.id)) { S.ids = S.ids.filter(x => x !== id); writeAddress(); }
+  if (c && S.ids.some(x => x !== id && columnOf(x)?.id === c.id)) { S.ids = S.ids.filter(x => x !== id); writeAddress(); dropGone(); }
   render();
 }
 const loadAll = again => Promise.all(S.ids.map(id => load(id, again)));
@@ -86,10 +87,15 @@ function add(id) {
 }
 function remove(id) {
   S.ids = S.ids.filter(x => x !== id);
-  S.picked = new Set([...S.picked].filter(k => !k.startsWith(id + '|')));
-  if (S.open?.startsWith(id + '|')) S.open = null;
   writeAddress(true);
+  dropGone();
   render(); renderPanel();
+}
+// Forgets what is selected or open in sessions no longer shown.
+function dropGone() {
+  const gone = k => !S.ids.includes(split(k)[0]);
+  for (const k of [...S.picked]) if (gone(k)) S.picked.delete(k);
+  if (S.open && gone(S.open)) S.open = null;
 }
 const columnOf = id => S.columns.get(id)?.column ?? null;
 
@@ -131,9 +137,10 @@ function size() {
   for (const k of ['gutter', 'gap', 'column', 'font', 'line', 'cell']) g.style.setProperty('--' + k, z[k] + 'px');
   return z;
 }
-const cellId = (id, key) => id + '|' + key;
+// A session's id may hold any character: encoded, it holds no "|".
+const cellId = (id, key) => encodeURIComponent(id) + '|' + key;
 const label = key => { const [id, k] = split(key), i = S.ids.indexOf(id); return k === ABOUT ? `${letter(i)}, whole session` : `${letter(i)} #${cellOf(key)?.tag ?? '?'}`; };
-const split = key => { const i = key.indexOf('|'); return [key.slice(0, i), key.slice(i + 1)]; };
+const split = key => { const i = key.indexOf('|'); return [decodeURIComponent(key.slice(0, i)), key.slice(i + 1)]; };
 const cellOf = key => { const [id, k] = split(key); return columnOf(id)?.cells.find(c => c.key === k) ?? null; };
 
 function nameBar(id, i) {
@@ -214,14 +221,20 @@ function mark() {
 }
 
 // ------------------------------------------------------------------ selecting
+// Where the panel lies over the grid (style.css), selecting a cell doesn't open it: the others stay in reach.
+const covers = matchMedia('(max-width: 900px)');
 function pick(keys, on = true) {
   for (const k of keys) if (on) S.picked.add(k); else S.picked.delete(k);
+  if (on && !covers.matches) S.panel = true;
   mark(); renderPanel();
 }
 function show(key) {
   S.open = S.open === key ? null : key;
+  if (S.open) S.panel = true;
   mark(); renderPanel();
 }
+function closePanel() { S.open = null; S.panel = false; mark(); renderPanel(); }
+function clearPicks() { S.picked.clear(); mark(); renderPanel(); }
 // The cells a question is about: those selected, else the one open. In the order of the columns.
 function scope() {
   const keys = S.picked.size ? [...S.picked] : S.open ? [S.open] : [], place = k => { const [id, c] = split(k); return S.ids.indexOf(id) * 1e6 + (c === ABOUT ? -1 : columnOf(id)?.cells.findIndex(x => x.key === c) ?? 0); };
@@ -236,12 +249,17 @@ function request(key) {
 let detailsFor = null;
 function renderPanel() {
   const keys = scope(), was = $('panel').hidden;
-  $('panel').hidden = !keys.length;
+  if (!keys.length) S.panel = false;
+  $('panel').hidden = !S.panel;
   if (was !== $('panel').hidden) resized();
-  if (!keys.length) { detailsFor = null; return; }
+  // With the panel closed, a bar over the grid keeps what is selected at hand.
+  $('picks').hidden = S.panel || !keys.length;
+  $('picksText').textContent = plural(keys.length, 'cell') + ' selected';
+  $('picksOpen').textContent = keys.length > 1 ? 'Compare' : 'Explain';
+  if (!S.panel) { detailsFor = null; return; }
   $('pTitle').textContent = S.open && keys.includes(S.open) && keys.length === 1 ? label(S.open) : plural(keys.length, 'cell') + ' selected';
   $('scope').replaceChildren(h('span', { class: 'dim' }, 'About'), ...keys.map(k => (S.picked.has(k) ? h('button', { title: 'Take out', onclick: () => pick([k], false) }, label(k) + ' ✕') : h('b', {}, label(k)))),
-    S.picked.size > 1 ? h('button', { onclick: () => { S.picked.clear(); mark(); renderPanel(); } }, 'Clear') : h('span', { class: 'dim' }, S.picked.size ? '' : '(tick other cells to compare them)'));
+    S.picked.size > 1 ? h('button', { onclick: clearPicks }, 'Clear') : h('span', { class: 'dim' }, S.picked.size ? '' : '(tick other cells to compare them)'));
   const on = !!S.info?.ask, talk = S.talks.get(keys.join('\n')) ?? [];
   $('askForm').hidden = !on; $('askOff').hidden = on;
   $('askOff').textContent = `To ask a Claude model about these cells, start session-compare with ${S.info?.key_var ?? 'an API key'} set.`;
@@ -252,7 +270,9 @@ function renderPanel() {
   $('answers').replaceChildren(...talk.map(t => h('div', { class: 'qa' }, h('div', { class: 'q' }, t.question || (keys.length > 1 ? 'Compare these cells' : 'Explain this')),
     t.busy ? h('div', { class: 'dim' }, `Asking ${S.info.ask.model}…`) : t.error ? h('div', { class: 'a bad' }, t.error) : h('div', { class: 'a' }, t.answer),
     t.answer && h('div', { class: 'dim' }, `${t.model}, ${fmtTok(t.tokens)} tokens${t.cut ? '. Some captured text was shortened to fit the question.' : ''}`))));
-  renderDetails(S.open && keys.includes(S.open) ? S.open : keys.length === 1 ? keys[0] : null);
+  // The cell opened last is shown also when the question is about others: it is then named.
+  const shown = S.open && cellOf(S.open) ? S.open : keys.length === 1 ? keys[0] : null;
+  renderDetails(shown, shown && !(keys.length === 1 && keys[0] === shown) ? label(shown) : '');
 }
 async function ask() {
   const keys = scope(), id = keys.join('\n'), question = $('question').value.trim();
@@ -273,16 +293,17 @@ async function ask() {
 }
 
 // Everything captured of one request, whole. A whole session's first cell shows it all already.
-async function renderDetails(key) {
-  if (key === detailsFor) return;
-  detailsFor = key;
+async function renderDetails(key, name) {
+  const what = key && key + '\n' + name;
+  if (what === detailsFor) return;
+  detailsFor = what;
   const box = $('details');
   if (!key || split(key)[1] === ABOUT) { box.replaceChildren(); return; }
   box.replaceChildren(h('p', { class: 'dim' }, 'Reading…'));
   let kids;
   try { kids = detail((await api('/api/details', { cells: [request(key)] })).cells[0].requests[0]); }
   catch (e) { kids = [h('p', { class: 'bad' }, e.message)]; }
-  if (detailsFor === key) box.replaceChildren(...kids);
+  if (detailsFor === what) box.replaceChildren(...(name ? [h('h2', {}, name)] : []), ...kids);
 }
 function detail(r) {
   const text = v => (typeof v === 'string' ? v : JSON.stringify(v, null, 2));
@@ -301,7 +322,7 @@ function detail(r) {
     ['Tokens', [['in', r.input_tokens], ['cache read', r.cache_read_tokens ?? r.cached_tokens], ['cache write', r.cache_write_tokens], ['out', r.output_tokens]].filter(([, n]) => n != null).map(([w, n]) => `${n.toLocaleString()} ${w}`).join(', ')],
     ['Cost', fmtCost(r.cost_usd)]].filter(([, v]) => v);
   return [h('div', {}, facts.map(([k, v]) => h('div', {}, h('span', { class: 'dim' }, k + ': '), v))),
-    ...part('Refusal', r.stop_details), ...part('Errors', list(r.errors), true), ...part('Your prompt', list(r.prompt), true), ...part('Also given', list(r.other_input), true),
+    ...part('Refusal', r.stop_details), ...part('Errors', list(r.errors), true), ...part('Your prompt', list(r.prompt), true), ...part(r.prompt ? 'Also given' : 'Given', list(r.other_input), true),
     ...(r.tool_results_given ? [h('p', { class: 'dim' }, `Given ${plural(r.tool_results_given, 'tool result')}: see the request that asked for them.`)] : []),
     ...part('Thinking', r.thinking, true), ...part('Answer', r.answer, true),
     ...(r.tool_calls ?? []).flatMap(t => [...toolInput(t), ...part('Error', t.error), ...part('Result', t.result)])];
@@ -352,11 +373,13 @@ function start() {
   $('side').addEventListener('change', e => set('side', e.target.checked));
   $('subagents').addEventListener('change', e => set('subagents', e.target.checked));
   $('reload').addEventListener('click', () => { detailsFor = null; loadAll(true).then(renderPanel); });
-  $('pClose').addEventListener('click', () => { S.open = null; S.picked.clear(); mark(); renderPanel(); });
+  $('pClose').addEventListener('click', closePanel);
+  $('picksOpen').addEventListener('click', () => { S.panel = true; renderPanel(); });
+  $('picksClear').addEventListener('click', clearPicks);
   $('askForm').addEventListener('submit', e => { e.preventDefault(); ask(); });
   $('question').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(); } });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('panel').hidden && $('found').hidden) $('pClose').click(); });
-  addEventListener('popstate', () => { readAddress(); loadAll(); render(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('panel').hidden && $('found').hidden) closePanel(); });
+  addEventListener('popstate', () => { readAddress(); dropGone(); render(); renderPanel(); loadAll().then(renderPanel); });
   new ResizeObserver(resized).observe($('grid'));
   api('/api/info').then(v => { S.info = v; renderPanel(); }, () => {});
   readAddress();

@@ -43,10 +43,14 @@ Prioritize the model, request data and prompt on requests, and content, tool cal
 - `session-compare` (`src/compare/`, page in `assets/compare/`, [docs/compare.md](docs/compare.md)) shows 2 to 4 stored sessions as columns, a row per model request. It is a server of its own: it only reads the data folder, and makes no page per comparison. The page fetches the sessions as JSON and draws them, from ES modules without a build step.
 - Judge calls with the inspector's own page logic (`/logic.js`), never with rules written again. The server only adds what cells need of the raw bodies (`cell`) and where an event is stored (`at`).
 - All cells of a row are equally high and cut nothing they show half off, on any screen: `plan` in `sizes.js` gives out a cell's lines, notes and counts included, and `sizes.js` counts what surrounds a cell's texts in `style.css`, so change the two together.
+- A session file can hold several sessions, since the store writes an id's odd characters as `_`: list each, and never let one's events reach another's column, details or question.
 - Key a cell by an id its agent logged, or by where its event is stored, never by an event's number: a reload renumbers events, and a question must go out with the request you selected.
 - A prompt goes with the first request of its turn, as `linkRows` links them (`turnOf`). Hide as side calls only what a known agent (Claude Code, Codex) or Claude Code's own names mark as such: show every other request.
 - Tell a tool call's input as the inspector does (`executed_input` in `src/provenance.rs`, `Inputs` in `src/explain.rs`): when it was rewritten before it ran, both what was asked for and what ran. Read a Codex call's subagent, duration and cost as `assets/codex.js` does (`src/codex.rs`).
-- Mark two prompts as the same only by the hash of their whole texts. A question about a whole session has all its requests, whatever the grid hides.
+- Read a prompt under either name (`prompt`, `prompt_text`). One logged hidden, or not at all, is what its request adds: without a prompt event, only for a main-agent request that adds text and no tool result, before any prompt was logged.
+- When a tool call's end was not logged, the result a later request gave the model says how it ended. An output only its span or event holds makes it *returned*, never a call without a result.
+- Closing the panel keeps the selection, with a bar to open it again. Where the panel covers the grid, selecting doesn't open it. Forget what is selected or open in a session no longer shown, also after Back.
+- Mark two prompts as the same only by the hash of their whole texts, spacing included (but for blank ends, line-end style and reminders). A question about a whole session has all its requests, whatever the grid hides.
 - Mark each request of a subagent as its own. A session's end, and what an agent of your own logged there, has a cell too.
 - Questions go to the Anthropic API only when you ask, from the page itself (`Origin`), with evidence the server reads from the capture. The page sends only where events are stored, outcomes as fixed words and what you typed. Leave out account attributes.
 

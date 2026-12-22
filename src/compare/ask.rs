@@ -5,7 +5,7 @@
 //! rules judged each call as a fixed word. The only text it sends is the question you typed and the
 //! questions and answers before it. Everything the model reads of a session comes from the capture.
 
-use crate::capture::{Capture, Stored, your_prompt};
+use crate::capture::{Capture, Stored, built_in_command, hidden_prompt, your_prompt};
 use coding_agent_inspector::codex;
 use coding_agent_inspector::explain::{Inputs, clip};
 use coding_agent_inspector::model::Event;
@@ -77,6 +77,7 @@ pub enum Outcome {
     Blocked,
     Running,
     NoResult,
+    Returned,
     Unknown,
 }
 
@@ -135,6 +136,7 @@ impl Outcome {
             Outcome::Blocked => "blocked by the agent's automatic reviewer: it never ran",
             Outcome::Running => "still running",
             Outcome::NoResult => "no result logged",
+            Outcome::Returned => "returned a result; whether it succeeded was not logged",
             Outcome::Unknown => "asked for; whether it ran is unknown",
         }
     }
@@ -378,8 +380,13 @@ impl Session {
                 }
             }
         }
-        // The prompt is what the request adds too, mostly: said once.
+        // The prompt is what the request adds too, mostly: said once. One whose text was not logged
+        // is known from there alone.
         input.retain(|t| !prompts.iter().any(|p| p.trim() == t.trim()));
+        let hidden = |s: &&Stored| hidden_prompt(&s.event) && !built_in_command(&s.event);
+        if prompts.is_empty() && events.iter().any(hidden) {
+            prompts = std::mem::take(&mut input);
+        }
         put("prompt", (!prompts.is_empty()).then(|| prompts.into()));
         put("other_input", (!input.is_empty()).then(|| input.into()));
         put("other_events", (!other.is_empty()).then(|| other.into()));
@@ -800,6 +807,7 @@ mod tests {
             "blocked",
             "running",
             "no_result",
+            "returned",
             "unknown",
         ];
         let words: std::collections::HashSet<_> = names
