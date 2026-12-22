@@ -175,10 +175,14 @@ mod tests {
                 .await
                 .starts_with("not a .json file")
         );
-        // A file where a folder should be, and a file that is no text.
+        // A name no system can open, a file where a folder should be (which Windows reports as a
+        // path that does not exist), and a file that is no text.
+        let m = read(&t.path().join("a\0b.json")).await;
+        assert!(m.contains("b.json: ") && !m.ends_with("not found"), "{m}");
         std::fs::write(t.path().join("file"), "x").unwrap();
         let m = read(&t.path().join("file/b.json")).await;
-        assert!(m.contains("b.json: ") && !m.ends_with("not found"), "{m}");
+        assert!(m.contains("b.json: "), "{m}");
+        assert_eq!(m.ends_with("not found"), cfg!(windows), "{m}");
         std::fs::write(t.path().join("bin.json"), b"\xff\xfe").unwrap();
         assert!(
             read(&t.path().join("bin.json"))
