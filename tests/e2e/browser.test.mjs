@@ -1732,6 +1732,18 @@ test('a command copied from a fetched page is marked live in the list and the fl
   await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/flow/${sid}` });
   await waitFor(`document.querySelectorAll('#fCanvas .fb-prov').length === 1`, 'the mark in the flow');
   assert.match(await page.evaluate(`document.querySelector('#fCanvas .fb-prov').closest('.fb').textContent`), /Terminal/);
+  // A dashed arrow runs back from the command's block to the fetch's, its head at the fetch's left side.
+  await waitFor(`document.querySelectorAll('#fCanvas path.f-copy').length === 1`, 'the arrow back to the fetch');
+  const arrow = await page.evaluate(`(() => {
+    const p = document.querySelector('#fCanvas path.f-copy'), end = p.getPointAtLength(p.getTotalLength());
+    const to = document.querySelector('#fCanvas .fb[data-id="' + p.dataset.to + '"]');
+    return { from: p.dataset.from, to: p.dataset.to, head: p.getAttribute('marker-end'), dash: getComputedStyle(p).strokeDasharray,
+      end: [Math.round(end.x), Math.round(end.y)], block: [Math.round(parseFloat(to.style.left)), Math.round(parseFloat(to.style.top))],
+      headDrawn: !!document.querySelector('#fArrowCopy path') };
+  })()`);
+  assert.deepEqual([arrow.from, arrow.to, arrow.head, arrow.headDrawn], ['t:ptu9', 't:ptu1', 'url(#fArrowCopy)', true]);
+  assert.notEqual(arrow.dash, 'none');
+  assert.deepEqual(arrow.end, [arrow.block[0], arrow.block[1] + 14]);
   // Its mark opens what was copied, from where, on its own, without toggling the block's details;
   // a line's whole text is on hover.
   await page.evaluate(`document.querySelector('#fCanvas .fb-prov').click()`);

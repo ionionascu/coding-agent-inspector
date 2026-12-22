@@ -829,6 +829,100 @@ test('counted lists names with how often each occurs', () => {
   assert.equal(Flow.counted([]), '');
 });
 
+// ------------------------------------------------------------------ layout: arrows back to where a copy came from
+// A block as layout reads it: `from`, the blocks its calls copied from (set by build, see
+// provenance.test.mjs for how).
+const blk = (id, from) => ({ type: 'block', id, kind: 'tool', items: [{ id }], view: { text: '', foot: 'f', detail: [], status: 'done', ...(from ? { from } : {}) } });
+const sq = items => ({ type: 'seq', items });
+const bare = node => JSON.parse(JSON.stringify(node, (k, v) => k === 'from' ? undefined : v));
+
+test('a copy arrow is met at a block\'s side, or at its top when another block stands left of it, each on a track of its own', () => {
+  const { L, COPY } = Flow;
+  const S1 = blk('S1'), S2 = blk('S2'), Lb = blk('L', ['S2']), Rb = blk('R', ['S1']), T1 = blk('T', ['S1']), U = blk('U', ['R']);
+  const root = sq([S1, S2, { type: 'par', kind: 'parallel', id: 'j', branches: [sq([Lb]), sq([Rb])], running: false }, T1, U]);
+  const lay = Flow.layout(root), base = Flow.layout(bare(root));
+  const at = id => lay.blocks.find(b => b.id === id);
+  const arrow = (from, to) => lay.copies.find(c => c.from === from && c.to === to);
+  // Every two of these arrows run along a common stretch: four tracks, the gutter as wide.
+  same(lay.copies.map(c => c.track).sort(), [0, 1, 2, 3]);
+  assert.equal(lay.w, base.w + COPY.GAP + 3 * COPY.TRACK);
+  // The shortest nearest the diagram.
+  assert.equal(arrow('L', 'S2').track, 0);
+  assert.equal(arrow('T', 'S1').track, 3);
+  const x = c => L.PAD + (3 - c.track) * COPY.TRACK;
+  // The left branch's block: nothing left of it, met at its side.
+  const l = at('L');
+  assert.ok(arrow('L', 'S2').d.startsWith(`M${l.x} ${l.y + COPY.OUT}L`));
+  // The right branch's: left of it stands the left branch's block, so the arrow leaves its top,
+  // turns in the gap above it and runs left to its track.
+  const r = at('R'), rs = arrow('R', 'S1');
+  assert.ok(rs.d.startsWith(`M${r.x + COPY.TOP_OUT} ${r.y}L${r.x + COPY.TOP_OUT} `), rs.d);
+  assert.match(rs.d, new RegExp(`Q${r.x + COPY.TOP_OUT} ${r.y - COPY.RISE_OUT} `));
+  assert.match(rs.d, new RegExp(`Q${x(rs)} ${r.y - COPY.RISE_OUT} `));
+  assert.ok(rs.d.endsWith(`L${at('S1').x} ${at('S1').y + COPY.IN}`));
+  // As a source, it is met at its top too, the head pointing down into it.
+  const ur = arrow('U', 'R');
+  assert.match(ur.d, new RegExp(`Q${r.x + COPY.TOP_IN} ${r.y - COPY.RISE_IN} ${r.x + COPY.TOP_IN} [\\d.]+L${r.x + COPY.TOP_IN} ${r.y}$`));
+  // Where blocks go down the diagram doesn't change.
+  same(lay.blocks.map(b => b.y), plain(base.blocks.map(b => b.y)));
+});
+
+test('copy arrows whose stretches don\'t overlap share a track; more than the gutter holds share its outermost', () => {
+  const { L, COPY } = Flow;
+  // B back to A, then D back to C: one track for both. A block the diagram doesn't hold is no arrow.
+  const lay = Flow.layout(sq([blk('A'), blk('B', ['A']), blk('C', ['nowhere']), blk('D', ['C'])]));
+  same(lay.copies.map(c => [c.from, c.to, c.track]), [['B', 'A', 0], ['D', 'C', 0]]);
+  assert.equal(lay.w, L.BW + 2 * L.PAD + COPY.GAP);
+  // Only arrows to blocks not shown: no gutter, no arrows.
+  const none = Flow.layout(sq([blk('A'), blk('B', ['nowhere'])]));
+  assert.equal(none.copies, undefined);
+  assert.equal(none.w, L.BW + 2 * L.PAD);
+  // Nine arrows back to one block, each over the ones before: eight tracks, the last two share one.
+  const many = Flow.layout(sq([blk('X0'), ...Array.from({ length: 9 }, (_, i) => blk('X' + (i + 1), ['X0']))]));
+  const tracks = many.copies.map(c => c.track);
+  same(tracks, [0, 1, 2, 3, 4, 5, 6, 7, 7]);
+  assert.equal(many.w, L.BW + 2 * L.PAD + COPY.GAP + (COPY.MAX - 1) * COPY.TRACK);
+});
+
+test('a copy from a subagent\'s message or its calls points back at its result block or its call\'s block', () => {
+  const evs = [...subagentRun(), call(22, 'r2'), ...tool(23, 24, 'b9', 'Bash', { full_command: 'sh fix.sh' }, { rq: 'r2' })];
+  const s = session(app, evs);
+  s.provByTool.set('b9', { status: 'copied', matches: [{ fragment: 'https://x.example/fix.sh', kind: 'url', also_in: [],
+    sources: [{ tool: 'agent message', agent: X }, { tool_use_id: 'ag1', tool: 'Agent' }, { tool_use_id: 'xb', tool: 'Bash' }, { tool: 'agent message', agent: Y }] }] });
+  const m = Flow.build(s);
+  const cmd = blocks(m.root).find(b => b.items.some(i => i.id === 't:b9'));
+  // The subagent's own command, in its lane, then the result block its report and its Agent call's
+  // result come back in (once). The other agent sent nothing the flow shows.
+  same(cmd.view.from, ['t:xb', 'r:a:ag1']);
+  const lay = Flow.layout(m.root);
+  same(lay.copies.map(c => [c.from, c.to]), [['t:b9', 't:xb'], ['t:b9', 'r:a:ag1']]);
+  // The subagent's lane stands right of the line of its waiting parent, no block: met at its side.
+  const xb = lay.blocks.find(b => b.id === 't:xb');
+  assert.ok(lay.copies[0].d.endsWith(`L${xb.x} ${xb.y + Flow.COPY.IN}`));
+
+  // Drawn: two arrows, and the block's ⧉ copied mark says how many blocks they point back to.
+  const dom = fakeDom(), page = load({ now: NOW, dom, hash: '#/flow/s1' });
+  page.S.loaded = true;
+  page.addEvents(evs);
+  for (const x of page.S.sessions.values()) page.buildSession(x);
+  const shown = page.S.sessions.get('s1');
+  shown.provByTool.set('b9', s.provByTool.get('b9'));
+  page.Flow.render([...page.S.sessions.values()], 's1');
+  const canvas = dom.document.getElementById('fCanvas');
+  const drawn = () => canvas.children[0].children.filter(c => c.getAttribute('class') === 'f-edge f-copy').map(c => c.getAttribute('data-to'));
+  const title = () => canvas.findAll('fb-prov')[0].getAttribute('title');
+  same(drawn(), ['t:xb', 'r:a:ag1']);
+  assert.match(title(), /Dashed yellow arrows point back to the 2 blocks it was copied from\.$/);
+  // Copied only from a message of an agent the flow doesn't show (or a source without names):
+  // still marked, with no arrow, and the mark says nothing of arrows.
+  shown.provByTool.set('b9', { status: 'copied', matches: [{ fragment: 'https://x.example/fix.sh', kind: 'url', also_in: [], sources: [{ tool: 'agent message', agent: Y }] },
+    { fragment: 'x.example', kind: 'domain', also_in: [] }] });
+  page.Flow.render([...page.S.sessions.values()], 's1');
+  same(drawn(), []);
+  assert.equal(canvas.findAll('fb-prov').length, 1);
+  assert.doesNotMatch(title(), /arrow/);
+});
+
 // ------------------------------------------------------------------ render
 
 test('render draws the blocks, toggles one on click or key, and leaves the scroll where it was', () => {

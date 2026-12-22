@@ -240,6 +240,7 @@ const Flow = (() => {
     // after the main lane, with the lanes it leads to.
     for (const key of ctx.lanes.keys()) if (!ctx.seen.has(key)) { ctx.seen.add(key); root.items.push(...laneItems(key, ctx)); }
     walk(root, b => describe(b, ctx));
+    copiedFrom(root, ctx);
     let blocks = 0, stepsN = 0;
     walk(root, b => { blocks++; if (b.kind !== 'merge' && b.kind !== 'agent') stepsN += b.items.length; });
     const out = { root, blocks, steps: stepsN, agents: ctx.agents.size, noCost: ctx.noCost };
@@ -537,6 +538,34 @@ const Flow = (() => {
     b.view = v;
   }
 
+  // ------------------------------------------------------------ where copies came from
+  // A block of calls found copied from untrusted content (provenance) points back at the blocks
+  // of their sources: a source call's own block or, for a message from a subagent (or what an
+  // Agent call returned), the result block that brings it back. A source in the copying block
+  // itself gets no arrow: merged with it, the block's details already name it. Nor does a source
+  // the flow doesn't show. Sets `view.from`: the ids of those blocks, in the diagram's order.
+  function copiedFrom(root, ctx) {
+    const where = new Map(), order = new Map();
+    walk(root, b => {
+      order.set(b.id, order.size);
+      if (b.kind === 'tool' || b.kind === 'ask') for (const i of b.items) where.set(i.id, b.id);
+      if (b.kind === 'merge') for (const sp of b.items) { where.set(sp.id, b.id); where.set(sp.key, b.id); }
+    });
+    const blockOf = x => x.tool_use_id ? where.get('t:' + x.tool_use_id) ?? where.get('a:' + x.tool_use_id)
+      : isAgentMessage(x) && x.agent ? where.get(ctx.f.keyOf(x.agent)) : undefined;
+    walk(root, b => {
+      if (!b.view?.prov) return;
+      const from = new Set();
+      for (const i of b.items) for (const p of [i.prov, i.prov?.proposed]) if (p?.status === 'copied') {
+        for (const m of p.matches) for (const x of m.sources || []) {
+          const id = blockOf(x);
+          if (id != null && id !== b.id) from.add(id);
+        }
+      }
+      if (from.size) b.view.from = [...from].sort((x, y) => order.get(x) - order.get(y));
+    });
+  }
+
   // ------------------------------------------------------------ layout
   // How many lines a block's text takes: as many as it needs, up to 3 for a prompt and 2 for the
   // rest, or 10 when the block is open.
@@ -563,7 +592,10 @@ const Flow = (() => {
   // group spreads its branches evenly to both sides of it, then joins them at a circle back on the
   // axis. The lines between steps end in arrows. Returns { w, h, blocks: [{id, kind, x, y, w, h,
   // lines, open, prov, detail, tips, view}], edges: [{d, kind, live}], joins: [{id, x, y, r, live}],
-  // lanes: [{id, x, y, w, h}] }. An edge is live (drawn moving) while the step it leads to runs.
+  // lanes: [{id, x, y, w, h}], copies: [{from, to, track, d}] (only when there are any) }. An edge
+  // is live (drawn moving) while the step it leads to runs. A copy arrow runs from a block of
+  // copied calls (`from`) back to a block they copied from (`to`), on a track of a gutter left of
+  // the diagram (see copyArrows).
   // `open`: the blocks open; `provOpen`: those opened from their ⧉ copied mark, which show only
   // what was copied (`prov`).
   function layout(root, open = new Set(), provOpen = new Set()) {
@@ -632,11 +664,78 @@ const Flow = (() => {
     }
     if (root.items.length) {
       const e = measure(root);
-      const r = place(root, L.PAD + e.l, L.PAD);
-      out.w = e.l + e.r + 2 * L.PAD;
+      // Placed again, right of a gutter, when copy arrows need one: the arrows' heights, and so
+      // their tracks, don't depend on where across the diagram goes.
+      const run = shift => {
+        Object.assign(out, { blocks: [], edges: [], joins: [], lanes: [] });
+        return place(root, L.PAD + shift + e.l, L.PAD);
+      };
+      let r = run(0), copies = copyArrows(out.blocks), shift = 0;
+      if (copies.length) {
+        const n = Math.max(...copies.map(c => c.track)) + 1;
+        shift = COPY.GAP + (n - 1) * COPY.TRACK;
+        r = run(shift);
+        copies = copyArrows(out.blocks);
+        out.copies = copies.map(c => ({ from: c.from.id, to: c.to.id, track: c.track,
+          d: rounded(copyRoute(c, L.PAD + (n - 1 - c.track) * COPY.TRACK, out.blocks), COPY.R) }));
+      }
+      out.w = e.l + e.r + 2 * L.PAD + shift;
       out.h = r.bottom + L.PAD;
     }
     return out;
+  }
+
+  // Copy arrows (see copiedFrom): each leaves its copying block on the left, runs up (or down) a
+  // track of a gutter left of the diagram to its source's height, and ends at its source's left
+  // side, the head there. An end whose side something else stands left of (a block of another
+  // branch) is met at its top instead, from the gap above it. TRACK: between two tracks; GAP:
+  // from the innermost track to the diagram; MAX: tracks at most (more arrows share the
+  // outermost); IN, OUT: where an arrow meets a block's side, from its top, as head and as tail;
+  // TOP_IN, TOP_OUT: where one meets its top, from its left edge; RISE_IN, RISE_OUT: how far above
+  // the block it turns; R: corner radius.
+  const COPY = { TRACK: 10, GAP: 18, MAX: 8, IN: 14, OUT: 30, TOP_IN: 18, TOP_OUT: 30, RISE_IN: 10, RISE_OUT: 5, R: 6 };
+  // Where an arrow meets block b of the placed `blocks`, as its head or its tail.
+  function copyEnd(b, blocks, head) {
+    const y = b.y + Math.min(head ? COPY.IN : COPY.OUT, b.h - 4);
+    const clear = !blocks.some(o => o !== b && o.x + o.w <= b.x && o.y - COPY.RISE_IN <= y && y <= o.y + o.h + COPY.RISE_IN);
+    return clear ? { x: b.x, y, turn: y, side: true }
+      : { x: b.x + (head ? COPY.TOP_IN : COPY.TOP_OUT), y: b.y, turn: b.y - (head ? COPY.RISE_IN : COPY.RISE_OUT), side: false };
+  }
+  // The arrows between placed blocks, each on a track (0 nearest the diagram). The shortest go
+  // nearest, and arrows share a track when the stretches of it they run along don't overlap.
+  function copyArrows(blocks) {
+    const at = new Map(blocks.map(b => [b.id, b])), list = [];
+    for (const b of blocks) for (const id of b.view?.from || []) {
+      const s = at.get(id);
+      if (!s) continue;
+      const ys = [copyEnd(b, blocks, false).turn, copyEnd(s, blocks, true).turn];
+      list.push({ from: b, to: s, lo: Math.min(...ys), hi: Math.max(...ys), track: 0 });
+    }
+    const used = [];
+    for (const c of [...list].sort((x, y) => (x.hi - x.lo) - (y.hi - y.lo))) {
+      let k = 0;
+      while (k < COPY.MAX - 1 && (used[k] || []).some(u => c.lo <= u.hi + 6 && u.lo <= c.hi + 6)) k++;
+      (used[k] ||= []).push(c);
+      c.track = k;
+    }
+    return list;
+  }
+  // The corners of arrow c on the track at x.
+  function copyRoute(c, x, blocks) {
+    const t = copyEnd(c.from, blocks, false), h = copyEnd(c.to, blocks, true);
+    return [[t.x, t.y], ...(t.side ? [] : [[t.x, t.turn]]), [x, t.turn], [x, h.turn], ...(h.side ? [] : [[h.x, h.turn]]), [h.x, h.y]];
+  }
+  // A line through points joined by straight lines across and down, its corners rounded.
+  function rounded(points, r) {
+    const p = points.filter((q, i) => i === 0 || q[0] !== points[i - 1][0] || q[1] !== points[i - 1][1]);
+    let d = `M${p[0][0]} ${p[0][1]}`;
+    for (let i = 1; i < p.length - 1; i++) {
+      const [ax, ay] = p[i - 1], [x, y] = p[i], [bx, by] = p[i + 1];
+      const a = Math.min(r, Math.hypot(x - ax, y - ay) / 2, Math.hypot(bx - x, by - y) / 2);
+      d += `L${x - Math.sign(x - ax) * a} ${y - Math.sign(y - ay) * a}Q${x} ${y} ${x + Math.sign(bx - x) * a} ${y + Math.sign(by - y) * a}`;
+    }
+    const [lx, ly] = p[p.length - 1];
+    return d + `L${lx} ${ly}`;
   }
 
   // ------------------------------------------------------------ explanations
@@ -1075,7 +1174,8 @@ const Flow = (() => {
     if (!v.prov) return null;
     const m = el('button', { class: 'fb-prov' + (b.prov ? ' on' : ''), text: '⧉ copied', 'aria-pressed': String(b.prov),
       title: `${v.prov === 1 ? 'A call' : v.prov + ' calls'} of this block hold fragments that also appear in untrusted content their model had. `
-        + `${b.prov ? 'Click to close' : 'Click to show what was copied, from where'}; hover a line for all of it. Evidence of copying, not of cause.` });
+        + `${b.prov ? 'Click to close' : 'Click to show what was copied, from where'}; hover a line for all of it. Evidence of copying, not of cause.`
+        + (v.from?.length ? ` Dashed yellow arrows point back to the ${v.from.length === 1 ? 'block' : v.from.length + ' blocks'} it was copied from.` : '') });
     m.addEventListener('click', ev => { ev.stopPropagation(); toggleProv(b.id); });
     m.addEventListener('keydown', ev => ev.stopPropagation());
     return m;
@@ -1107,9 +1207,10 @@ const Flow = (() => {
     const top = stage.scrollTop, left = stage.scrollLeft;
     canvas.setAttribute('style', `width:${lay.w}px;height:${lay.h}px`);
     const svg = sv('svg', { class: 'f-lines', width: lay.w, height: lay.h, 'aria-hidden': 'true' });
-    // Arrowheads: one for finished steps, one in the accent colour for lines into running steps.
+    // Arrowheads: one for finished steps, one in the accent colour for lines into running steps,
+    // and one for the arrows back to where a block's calls copied from.
     const defs = sv('defs', {});
-    for (const [id, cls] of [['fArrow', 'f-arrow'], ['fArrowLive', 'f-arrow live']]) {
+    for (const [id, cls] of [['fArrow', 'f-arrow'], ['fArrowLive', 'f-arrow live'], ...(lay.copies ? [['fArrowCopy', 'f-arrow copy']] : [])]) {
       const m = sv('marker', { id, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 9, markerHeight: 9, markerUnits: 'userSpaceOnUse', orient: 'auto' });
       m.append(sv('path', { class: cls, d: 'M0 0L10 5L0 10z' }));
       defs.append(m);
@@ -1118,6 +1219,10 @@ const Flow = (() => {
     for (const l of lay.lanes) svg.append(sv('rect', { class: 'f-lane', x: l.x, y: l.y, width: l.w, height: l.h, rx: 10 }));
     for (const x of lay.edges) {
       svg.append(sv('path', { class: `f-edge f-${x.kind}${x.live ? ' live' : ''}`, d: x.d, 'marker-end': `url(#${x.live ? 'fArrowLive' : 'fArrow'})` }));
+    }
+    // Back from a block of copied calls to where they were copied from.
+    for (const c of lay.copies || []) {
+      svg.append(sv('path', { class: 'f-edge f-copy', d: c.d, 'data-from': c.from, 'data-to': c.to, 'marker-end': 'url(#fArrowCopy)' }));
     }
     for (const j of lay.joins) svg.append(sv('circle', { class: 'f-joint' + (j.live ? ' live' : ''), cx: j.x, cy: j.y, r: j.r }));
     canvas.replaceChildren(svg, ...lay.blocks.map(blockEl));
@@ -1220,6 +1325,6 @@ const Flow = (() => {
     draw(lay);
   }
 
-  return { L, NOTE, MAX_BRANCHES, isSide, counted, steps, build, cluster, parallel, mergeUnits, layout, elbow, blockHeight, textLines, render, leave, toggle, toggleProv, fitDetail, askInfo,
+  return { L, NOTE, COPY, MAX_BRANCHES, isSide, counted, steps, build, cluster, parallel, mergeUnits, layout, elbow, blockHeight, textLines, render, leave, toggle, toggleProv, fitDetail, askInfo,
     isTerminal, peers, statusOf, askFor, explain, dismiss, toggleNote, placeNotes, noteHeight, needsMore, coverage, evidence, outputSources, fnv64, F };
 })();

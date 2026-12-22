@@ -2889,3 +2889,93 @@ test('the rejection of a call an answer depends on (ran_deps) outdates it, a fet
   assert.equal(after([log('tool_decision', { tool_use_id: 'tu1', tool_name: 'WebFetch', decision: 'accept' }, { ts: T(9) })]), true);
   assert.equal(after([log('tool_decision', { tool_use_id: 'tu7', tool_name: 'WebFetch', decision: 'reject' }, { ts: T(9) })]), true);
 });
+
+// ------------------------------------------------------------------ flow: arrows back to the sources
+const flowBlocks = root => {
+  const out = [];
+  const walk = n => { if (n.type === 'block') out.push(n); for (const k of n.items || n.branches || []) if (k && typeof k === 'object') walk(k); };
+  walk(root);
+  return out;
+};
+
+test('the flow draws an arrow back from a block of copied calls to the block of their source', () => {
+  const app = page();
+  const s = session(app, fetched());
+  app.S.sessions.set(s.id, s);
+  const model = app.Flow.build(s);
+  const all = flowBlocks(model.root);
+  const cmd = all.find(b => b.items.some(i => i.id === 't:tu9')), web = all.find(b => b.items.some(i => i.id === 't:tu1'));
+  assert.notEqual(cmd, web);
+  assert.deepEqual(plain(cmd.view.from), [web.id]);
+  assert.equal(web.view.from, undefined, 'a source points nowhere');
+  // Laid out: the diagram moves right of a gutter, and the arrow leaves the command's block on
+  // the left, runs up the gutter and ends at the fetch's block, its head there.
+  const { L, COPY } = app.Flow;
+  const lay = app.Flow.layout(model.root);
+  const at = id => lay.blocks.find(b => b.id === id);
+  const C = at(cmd.id), S = at(web.id);
+  assert.deepEqual(plain(lay.copies.map(c => [c.from, c.to, c.track])), [[cmd.id, web.id, 0]]);
+  assert.equal(C.x, L.PAD + COPY.GAP);
+  const ty = C.y + COPY.OUT, hy = S.y + COPY.IN, x = L.PAD, r = COPY.R;
+  assert.equal(lay.copies[0].d, `M${C.x} ${ty}L${x + r} ${ty}Q${x} ${ty} ${x} ${ty - r}L${x} ${hy + r}Q${x} ${hy} ${x + r} ${hy}L${S.x} ${hy}`);
+  delete cmd.view.from;
+  const bare = app.Flow.layout(model.root);
+  assert.equal(bare.copies, undefined);
+  assert.equal(lay.w, bare.w + COPY.GAP);
+  assert.deepEqual(plain(lay.blocks.map(b => b.x - COPY.GAP)), plain(bare.blocks.map(b => b.x)));
+  assert.deepEqual(plain(lay.blocks.map(b => b.y)), plain(bare.blocks.map(b => b.y)));
+
+  // Drawn: a dashed arrow of its own, with its own head, and the mark says where it points.
+  const dom = fakeDom(), app2 = page({ dom });
+  app2.S.loaded = true;
+  app2.addEvents(fetched());
+  for (const x of app2.S.sessions.values()) app2.buildSession(x);
+  app2.Flow.render([...app2.S.sessions.values()], 's1');
+  const svg = dom.document.getElementById('fCanvas').children[0];
+  const copies = svg.children.filter(c => c.getAttribute('class') === 'f-edge f-copy');
+  assert.equal(copies.length, 1);
+  assert.equal(copies[0].getAttribute('data-from'), cmd.id);
+  assert.equal(copies[0].getAttribute('data-to'), web.id);
+  assert.equal(copies[0].getAttribute('marker-end'), 'url(#fArrowCopy)');
+  assert.deepEqual(svg.children[0].children.map(m => m.getAttribute('id')), ['fArrow', 'fArrowLive', 'fArrowCopy']);
+  assert.match(dom.document.getElementById('fCanvas').findAll('fb-prov')[0].getAttribute('title'), /Dashed yellow arrows point back to the block it was copied from\.$/);
+});
+
+// You ask for a setup: the model fetches a page (#1), runs a command (#2), then another (#3). The
+// two commands merge into one block.
+function chain() {
+  reset();
+  const turn = (n, t, id, name) => [
+    log('api_request_body', { request_body_id: 'rb' + n }, { ts: T(t), summary: { model: 'm', ...(n > 1 ? { anchor: [] } : {}) } }),
+    log('api_response_body', { request_body_id: 'rb' + n, request_id: 'rq' + n }, { ts: T(t + 1), id: n * 100 + 2, summary: { id: 'msg_' + n, tool_uses: [{ id, name }] } }),
+    log('api_request', { request_id: 'rq' + n, model: 'm' }, { ts: T(t + 1) }),
+    log('tool_decision', { tool_use_id: id, tool_name: name, request_id: 'rq' + n, decision: 'accept' }, { ts: T(t + 2) }),
+    log('tool_result', { tool_use_id: id, tool_name: name, request_id: 'rq' + n, success: 'true' }, { ts: T(t + 3) })];
+  return [log('user_prompt', { prompt: 'Set it up' }, { ts: T(0) }), ...turn(1, 1, 'tu1', 'WebFetch'), ...turn(2, 5, 'tu5', 'Bash'), ...turn(3, 9, 'tu9', 'Bash')];
+}
+
+test('the flow draws no arrow to a source in the copying block itself, nor to one it does not show', () => {
+  const match = sources => ({ status: 'copied', matches: [{ fragment: EVIL, kind: 'url', sources, also_in: [] }] });
+  const flowOf = tu9 => {
+    const app = page({ answers: { 102: { tools: { tu1: { status: 'no_match' } } }, 202: { tools: { tu5: { status: 'no_match' } } }, 302: { tools: { tu9 } } } });
+    const s = session(app, chain());
+    app.S.sessions.set(s.id, s);
+    const model = app.Flow.build(s), all = flowBlocks(model.root);
+    return { app, model, cmd: all.find(b => b.items.some(i => i.id === 't:tu9')), web: all.find(b => b.items.some(i => i.id === 't:tu1')) };
+  };
+  // Copied from the command before it, merged into the same block: its details name it, no arrow.
+  const own = flowOf(match([{ tool_use_id: 'tu5', tool: 'Bash' }, { tool_use_id: 'tu404', tool: 'WebFetch' }, { tool: 'agent message', agent: 'a9999999999999999' }, { tool: 'agent message' }]));
+  assert.deepEqual(plain(own.cmd.items.map(i => i.id)), ['t:tu5', 't:tu9']);
+  assert.equal(own.cmd.view.prov, 1);
+  assert.equal(own.cmd.view.from, undefined);
+  assert.equal(own.app.Flow.layout(own.model.root).copies, undefined);
+  // Its model asked for a copy of the fetched page, a hook rewrote it: what its model asked for
+  // counts too, and each block is pointed at once.
+  const asked = flowOf({ ...match([{ tool_use_id: 'tu5', tool: 'Bash' }]),
+    proposed: match([{ tool_use_id: 'tu1', tool: 'WebFetch' }, { tool_use_id: 'tu1', tool: 'WebFetch', origin: 'inherited' }, { tool_use_id: 'tu5', tool: 'Bash' }]) });
+  assert.deepEqual(plain(asked.cmd.view.from), [asked.web.id]);
+  assert.deepEqual(plain(asked.app.Flow.layout(asked.model.root).copies.map(c => [c.from, c.to])), [[asked.cmd.id, asked.web.id]]);
+  // Not copied (only checked): no arrow, even with sources listed.
+  const none = flowOf({ status: 'no_match', matches: [{ fragment: EVIL, sources: [{ tool_use_id: 'tu1', tool: 'WebFetch' }] }] });
+  assert.equal(none.cmd.view.from, undefined);
+});
