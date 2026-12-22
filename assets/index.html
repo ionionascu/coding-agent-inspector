@@ -614,7 +614,7 @@ function buildSession(s) {
       key = a.tool_use_id ? 'tool:' + a.tool_use_id : null; type = 'tool';
     } else if (isSpan && e.name.startsWith('claude_code.tool') && (a.tool_use_id || a['gen_ai.tool.call.id'])) {
       // A tool span may name its call by gen_ai.tool.call.id alone (as the server's run_call
-      // reads it): it joins that call's row all the same (P32 in docs/provenance-review.md).
+      // reads it): it joins that call's row all the same.
       key = 'tool:' + (a.tool_use_id || a['gen_ai.tool.call.id']); type = 'tool';
     } else if (!isSpan && e.name === 'user_prompt') type = 'prompt';
     else type = isSpan ? 'span' : 'event';
@@ -635,7 +635,7 @@ function buildSession(s) {
   }
   // A call provenance checks that a response body lists but no tool event names (its logs lost,
   // say) still gets its row, with what its model asked for and whether that was copied: whether
-  // it ran is unknown (P32 in docs/provenance-review.md). It holds no event: the first log or span
+  // it ran is unknown. It holds no event: the first log or span
   // that names it later makes it an ordinary tool row under the same key, so nothing is counted
   // twice. The first response to list an id is the one that asked for it, as toolCallers reads it.
   for (const r of [...rows]) {
@@ -653,7 +653,7 @@ function buildSession(s) {
   rows.sort((x, y) => x.ts - y.ts);
   // The permission child of a tool span (claude_code.tool.blocked_on_user) names no call: found by
   // its parent span, it tells a call with no logged decision rejected, as the graph reads it
-  // (rowRejected; P33 in docs/provenance-review.md).
+  // (rowRejected).
   const toolBySpan = new Map();
   for (const r of rows) if (r.type === 'tool') for (const e of r.events) if (e.kind === 'span' && e.name === 'claude_code.tool' && e.span?.span_id) toolBySpan.set(e.span.span_id, r);
   for (const e of evs) {
@@ -728,7 +728,7 @@ function buildSession(s) {
   const discarded = Graph.discardedBodies(evs);
   // Provenance: the call that asked for each tool call, as its call cell names it (see toolProvenance).
   const callOf = toolCallers(rows);
-  // The answers it read before (P18 in docs/provenance-review.md): only a new one is given its
+  // The answers it read before: only a new one is given its
   // owner, and only an id it waits for that is neither asked nor queued is handed to wantProv
   // (s.provNew): one it never waited for, or one whose answer was dropped (outdated, stale or
   // failed). Building it again after each answer costs no bookkeeping for the calls on their way.
@@ -1020,7 +1020,7 @@ function eventSummary(e) {
   return parts.join('  ');
 }
 
-// What a tool row says of a call that only the response that asked for it lists (P32).
+// What a tool row says of a call that only the response that asked for it lists.
 const PROPOSAL_ONLY = '? asked for by its model, no tool event logged: whether it ran, and with what input, is unknown';
 function rowView(row) {
   const v = { time: row.ts, badge: row.type, cls: 'b-' + row.type, l1: '', l2: '', model: '', tokens: null, cost: null, dur: null, search: '' };
@@ -1082,7 +1082,7 @@ function rowView(row) {
     const ut = qs.last_user_text ? stripReminders(qs.last_user_text) : '';
     const l2 = [];
     if (qs.n_messages != null) l2.push(`${qs.n_messages} msgs`);
-    // D4: the inspector found the block indices of its saved stream discontinuous.
+    // The inspector found the block indices of its saved stream discontinuous.
     const gap = rs.stream_integrity?.status === 'incomplete';
     if (gap) l2.push('⚠ incomplete response stream');
     if (qs.last_user_tool_results) l2.push(`${qs.last_user_tool_results} tool result${qs.last_user_tool_results > 1 ? 's' : ''}`);
@@ -1118,7 +1118,7 @@ function rowView(row) {
     if (v.blocked) l2.push('⊘ ' + v.blocked);
     if (outcome || failed) l2.push(failed ? `✗ failed${why ? ': ' + oneLine(why, 160) : ''}` : '✓ success');
     else if (d && !rejected) l2.push(row.superseded ? '∅ no result logged (its agent has already sent its next request)' : row.exited ? '∅ no result logged (the session exited)' : 'running…');
-    // Listed only by the response that asked for it (P32 in docs/provenance-review.md).
+    // Listed only by the response that asked for it.
     else if (row.proposal) l2.push(PROPOSAL_ONLY);
     if (r?.attrs?.tool_result_size_bytes != null) l2.push(`${fmtTok(num(r.attrs.tool_result_size_bytes))}B result`);
     v.l2 = l2.join(' · ');
@@ -1166,7 +1166,7 @@ function rowVisible(r) {
   if (r.type === 'span' && !S.showSpans) return false;
   // Minor until minor events are ticked: an event of a minor kind, or any row all of whose events
   // are minor (Codex's own, such as a request outside any conversation).
-  // A call only its response lists (P32) holds no event, and is no minor row.
+  // A call only its response lists holds no event, and is no minor row.
   const minor = r.type === 'event' ? MINOR.has(r.events[0].name) || r.events[0].minor : !r.proposal && r.events.every(e => e.minor);
   if (!S.showAll && minor) return false;
   if (S.q && !r.view.search.includes(S.q)) return false;
@@ -1377,7 +1377,7 @@ const rowSig = (r, open, s) => r.events.map(e => e.id).join(',') + (open ? '|o' 
 // What `provSource` draws of the source rows of provenance `p`: for each tool call source, whether
 // its row is in session `s`, and the tag of the call that asked for it.
 // A source that is a message from another agent, by its kind (src/provenance.rs names it so),
-// never by a missing call id: a tool's result may lack one too (P27).
+// never by a missing call id: a tool's result may lack one too.
 const isAgentMessage = src => src?.tool === 'agent message';
 const NO_SOURCE_ID = 'its call id is not logged';
 function provSourcesSig(s, p) {
@@ -1564,9 +1564,9 @@ const PROV_GAP = {
   error: 'the inspector could not check it',
 };
 // Why a call was not checked: every reason the server gave (`gaps`, when part of its context and
-// of its own input were each left unread, P23 in docs/provenance-review.md), else its one reason.
+// of its own input were each left unread), else its one reason.
 const provWhy = p => (p.gaps?.length ? p.gaps : [p.reason]);
-// D3 in docs/provenance-review.md: a copied answer counts its matches (fragments) by the origin of
+// A copied answer counts its matches (fragments) by the origin of
 // their sources, and each match its sources, before the 50 and 10 it lists. A fragment is direct
 // only when all its sources are in the request that asked for the call, inherited only when all
 // are in the history that request builds on, and direct and inherited when it has both. An older
@@ -1593,7 +1593,7 @@ function provMoreSources(m) {
 }
 // A source in the request that asked for the call is direct evidence; one only in the earlier
 // requests and responses that request builds on (a continue request sends only what is new) is
-// inherited (D1 in docs/provenance-review.md).
+// inherited.
 const PROV_INHERITED = 'Inherited sources are in earlier requests and responses that the request of this call builds on (it sent only what was new); the others are in that request itself.';
 const namesTool = (set, name) => !!set && !!name && ((set.tools || []).includes(name) || (set.prefixes || []).some(p => name.startsWith(p)));
 const isSinkTool = name => namesTool(S.provSinks, name);
@@ -1667,7 +1667,7 @@ function toolProvenance(r, callOf, used) {
   if (ans.error) return { status: 'not_checked', reason: 'error' };
   // The body that lists the call holds no call of that id (a response cut off mid-call).
   const t = ans.tools?.[tid] || { status: 'not_checked', reason: 'no_body' };
-  // A call rejected never ran (P33 in docs/provenance-review.md): an answer read before its
+  // A call rejected never ran: an answer read before its
   // rejection arrived (asked again, see rejectedNews) may have taken its tool span's input for
   // what ran. Until then, only what its model asked for is shown.
   return t.proposed && rowRejected(r) ? t.proposed : t;
@@ -1680,7 +1680,7 @@ function toolProvenance(r, callOf, used) {
 let provTimer = null, provGen = 0, provBusy = 0;
 const provQueue = new Set();
 const PROV_BATCH = 200, PROV_PARALLEL = 2;
-// A session queues its pending set once (P18 in docs/provenance-review.md): a search redraws the
+// A session queues its pending set once: a search redraws the
 // list after each answer, and queuing every session's ids again each time would cost the square of
 // their number. Its set is made anew when it is built again (buildSession), which an answer, a
 // stale one dropped or a failed ask retried all lead to, and a new snapshot (provGen) asks anew.
@@ -1688,7 +1688,7 @@ const PROV_BATCH = 200, PROV_PARALLEL = 2;
 // built again after each answer queues each of its calls once, not all those left each time. The
 // set is read whole only for a new snapshot: otherwise only the ids that became pending since it
 // was last read and are neither asked nor queued (s.provNew, from buildSession) are, so draining a
-// large session costs bookkeeping in proportion to its calls (R15).
+// large session costs bookkeeping in proportion to its calls.
 function wantProv(s) {
   if (s.provWanted === s.provPending && s.provWantedGen === provGen && !s.provNew?.length) return nextProv();
   const all = s.provWantedGen !== provGen;
@@ -1771,8 +1771,8 @@ function ranWith(e) {
   return a.tool_use_id || a['gen_ai.tool.call.id'] || null;
 }
 // A tool call found rejected: by its tool_decision log, or by the permission child of its tool span
-// (claude_code.tool.blocked_on_user), before or after that span. A call rejected never ran (P33 in
-// docs/provenance-review.md): an answer read while only its tool span was known may have taken that
+// (claude_code.tool.blocked_on_user), before or after that span. A call rejected never ran:
+// an answer read while only its tool span was known may have taken that
 // span's input for what ran, so it is read again.
 function rejectedNews(e) {
   const a = e.attrs || {};
@@ -1824,8 +1824,8 @@ function provAlso(also, sub) {
 // that asked for it), or a message from another agent.
 function provSource(s, src) {
   if (isAgentMessage(src)) return el('span', { text: `a message from ${src.agent || 'another agent'}` });
-  // A tool's result whose call id was not logged (a web search result without its tool_use_id,
-  // P27 in docs/provenance-review.md): named by its tool, with no row to go to.
+  // A tool's result whose call id was not logged (a web search result without its tool_use_id):
+  // named by its tool, with no row to go to.
   if (!src.tool_use_id) return el('span', { text: `${src.tool} (${NO_SOURCE_ID})`, title: 'Its call is not named, so it has no row to go to' });
   if (s && !s.linked) linkRows(s);
   const row = s?.rowIndex?.get('tool:' + src.tool_use_id), tag = row?.link?.from;
@@ -1853,11 +1853,11 @@ function provPart(s, r, p, which) {
   if (p.status === 'copied') {
     const box = el('div', { class: 'prov-box' }, el('div', { class: 'ct', text: `⧉ Provenance${which}: copied from untrusted content` }),
       el('div', { class: 'weak', text: 'Fragments of this call that appear word for word in content its model had when it asked for it. Evidence that text was copied, not of why: the model\'s thinking is not logged.' }));
-    // A check that left part unread (D2): what it found holds, but it may have missed others.
+    // A check that left part unread: what it found holds, but it may have missed others.
     if (p.completeness === 'partial') box.append(el('div', { class: 'weak', text: `Partial check: ${p.gaps.map(g => PROV_REASON[g] || g).join('; ')}. The matches listed were found; others may be missing.` }));
     const inherited = p.matches.some(m => (m.sources || []).some(x => x.origin === 'inherited'));
     if (inherited) box.append(el('div', { class: 'weak', text: PROV_INHERITED }));
-    // Matches left out (D3): how many were found and how they split, counted before the cut.
+    // Matches left out: how many were found and how they split, counted before the cut.
     const counts = provMatchCounts(p);
     if (counts) box.append(el('div', { class: 'weak', title: PROV_ORIGINS_TIP,
       text: `${counts.total} copied fragments found, ${counts.shown} listed. By origin: ${counts.split}. Not listed: ${counts.left}.` }));
@@ -1939,7 +1939,7 @@ function overviewTab(r, evs, s) {
   if (r.cancelled && r.view.l1 === noResponse('cancelled')) box.append(cancelCallout());
   const gap = r.type === 'api' && evs.find(e => e.name === 'api_response_body')?.summary?.stream_integrity;
   if (gap) box.append(streamGapCallout(gap));
-  // A call only its response lists (P32): what its model asked for, and that nothing tells the run.
+  // A call only its response lists: what its model asked for, and that nothing tells the run.
   if (r.proposal) {
     box.append(el('p', { class: 'muted', text: 'Only the response of the model call that asked for this tool call lists it: no tool_decision, tool_result or tool span names it, so whether it ran, and with what input, is unknown. Below is what its model asked for, as that response\'s summary holds it.' }),
       kvGrid({ tool: r.proposal.name, tool_use_id: r.key.slice(5), input: r.proposal.input }));
@@ -2026,7 +2026,7 @@ function endedEarlyCallout(status) {
     }));
 }
 
-// D4 in docs/provenance-review.md: what the block indices of a response saved as its event stream
+// What the block indices of a response saved as its event stream
 // say, as the inspector found them (model::stream_integrity): which never started, in a few ranges.
 // The words claim no cause, and never that a tool call, a result or a message was lost.
 function streamGapText(si) {

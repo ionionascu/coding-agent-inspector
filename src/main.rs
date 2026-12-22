@@ -692,7 +692,7 @@ async fn get_event(State(st): St, AxPath(id): AxPath<u64>) -> Response {
         }
     }
     // What a response stream's block indices say of it, read from the body itself: a summary
-    // stored before the inspector looked for gaps says it too (D4 in docs/provenance-review.md).
+    // stored before the inspector looked for gaps says it too.
     ev.refresh_stream_integrity();
     Json(ev).into_response()
 }
@@ -1572,7 +1572,7 @@ mod tests {
 
     #[test]
     fn provenance_reads_each_stored_event_of_a_session_once_however_many_questions() {
-        // A session asked about a batch at a time (P18): each question reads only the events
+        // A session asked about a batch at a time: each question reads only the events
         // stored since the one before, not the whole session again.
         let ev = |id: u64, name: &str, rb: &str| {
             let mut e = body_event(name, json!({"request_body_id": rb}));

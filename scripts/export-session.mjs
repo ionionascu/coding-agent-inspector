@@ -123,7 +123,7 @@ export function readBody(rawDir, ref, maxBytes = Infinity) {
   if (path.relative(root, file).startsWith('..') || path.isAbsolute(path.relative(root, file))) return { error: `body file is outside the raw-bodies folder: ${ref}` };
   // A body that can't be read (a folder of its name, say) or is not UTF-8 is unavailable, as the
   // inspector reads it (load_body in src/main.rs, which reads it strictly, a byte-order mark
-  // kept): never read with its bad bytes replaced (P26, P31 in docs/provenance-review.md).
+  // kept): never read with its bad bytes replaced.
   let bytes;
   try {
     if (fs.statSync(file).size > maxBytes) return { tooLarge: true, error: `body file is over ${maxBytes} bytes: ${ref}` };
@@ -169,8 +169,8 @@ const byIndex = (a, b) => a.length - b.length || (a < b ? -1 : 1);
 const SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 const indexJson = n => (n <= SAFE ? Number(n) : n.toString());
 const MAX_GAP_RANGES = 10;
-// What the indices of the blocks a stream started say of it, as model::stream_integrity says it
-// (D4 in docs/provenance-review.md): null when they run from 0 without a gap, else the inspector's
+// What the indices of the blocks a stream started say of it, as model::stream_integrity says it:
+// null when they run from 0 without a gap, else the inspector's
 // diagnostic. Read once all are known, in order, one step per block: a gap is told by its bounds.
 function streamIntegrity(keys) {
   let next = 0n, observed = 0n, highest = 0n, more = 0;
@@ -189,7 +189,7 @@ function streamIntegrity(keys) {
 }
 // The message a stream holds and what its block indices say (`integrity`, null without a gap), or
 // null when it holds no message. Blocks are kept by the index their events name, only those the
-// stream started (P28 in docs/provenance-review.md): a far index leaves no empty blocks for its
+// stream started: a far index leaves no empty blocks for its
 // gap, as model::rebuild_sse reads it.
 export function rebuildSse(text) {
   let msg = null;
@@ -201,10 +201,10 @@ export function rebuildSse(text) {
     const { v, index: i } = ev;
     const b = blocks.get(i);
     if (v.type === 'message_start') msg = v.message ?? null;
-    // A block started again at its index replaces the one before, its input and its end too (P02).
+    // A block started again at its index replaces the one before, its input and its end too.
     else if (v.type === 'content_block_start') blocks.set(i, { value: v.content_block ?? null, partial: '', stopped: false });
     else if (v.type === 'content_block_stop') { if (b) b.stopped = true; }
-    // Only a block, message or delta that is an object is added to (P26): one of another shape is
+    // Only a block, message or delta that is an object is added to: one of another shape is
     // kept as it came, or no message at all, as model::rebuild_sse reads it.
     else if (v.type === 'content_block_delta' && isObj(b?.value) && isObj(v.delta)) {
       const d = v.delta, o = b.value;
@@ -254,7 +254,7 @@ export function runInspector(bin) {
 // the inspector says too large, as it does of one sent inline over the limit. With them, the events that tell what a tool call ran with
 // (its tool_result and claude_code.tool span), for a call whose input was rewritten before it ran:
 // only the attributes the inspector reads of them, and their span ids. And the events that
-// tell a call was rejected, so never ran (P33 in docs/provenance-review.md): its tool_decision, and
+// tell a call was rejected, so never ran: its tool_decision, and
 // the permission child of its tool span (claude_code.tool.blocked_on_user), found by span ids.
 const RUN_ATTRS = ['tool_use_id', 'gen_ai.tool.call.id', 'tool_input', 'tool_parameters', 'full_command'];
 const spanIds = e => (e.span ? { span: { span_id: e.span.span_id ?? null, parent_span_id: e.span.parent_span_id ?? null } } : {});
@@ -266,7 +266,7 @@ export function provenanceInput(events, rawDir, maxBytes = PROVENANCE_BODY_BYTES
     const isRun = (e.kind === 'log' && e.name === 'tool_result') || (e.kind === 'span' && e.name === 'claude_code.tool');
     const head = { id: e.id, kind: e.kind, name: e.name, ts_ms: e.ts_ms, session_id: e.session_id, received_ms: e.received_ms ?? 0 };
     // Every one, also without an input: a tool span's ids link its call to the permission child
-    // that rejects it (P33, R21).
+    // that rejects it.
     if (isRun) {
       const attrs = Object.fromEntries(RUN_ATTRS.filter(k => e.attrs?.[k] != null).map(k => [k, e.attrs[k]]));
       out.push({ ...head, attrs, ...spanIds(e) });
@@ -290,12 +290,12 @@ export function provenanceInput(events, rawDir, maxBytes = PROVENANCE_BODY_BYTES
 // Every tool call says something of its provenance: a tool provenance does not check (a read, a
 // search: see sinks in rules/provenance.toml) is `not_applicable`.
 const NOT_APPLICABLE = { status: 'not_applicable', reason_text: 'provenance checks only the tools rules/provenance.toml lists as sinks (terminal commands, file writes, fetches, MCP calls, …)' };
-// How complete the check was, apart from its verdict (D2 in docs/provenance-review.md): `complete`
+// How complete the check was, apart from its verdict: `complete`
 // (a match, or none after a whole check), `partial` (a match, but part left unread: `gaps` says
 // what, and others may be missing) or `incomplete` (not checked). A copy names the origin of each
-// source (D1): `direct` in the request that asked for the call, `inherited` in the history that
+// source: `direct` in the request that asked for the call, `inherited` in the history that
 // request builds on; `origins` lists those its sources have. `match_counts` and each match's
-// `source_counts` count them by origin before the inspector's caps of 50 and 10 (D3).
+// `source_counts` count them by origin before the inspector's caps of 50 and 10.
 function provenanceOut(p, app) {
   if (!p) return { ...NOT_APPLICABLE };
   // Still unknown once the inspector answered: it said nothing of this call.
@@ -307,7 +307,7 @@ function provenanceOut(p, app) {
     gaps: p.gaps, gaps_text: p.gaps?.map(g => app.PROV_REASON[g] ?? g), proposed });
   if (p.status === 'no_match') return drop({ status: 'no_match', completeness: 'complete', proposed });
   const origins = ['direct', 'inherited'].filter(o => p.matches.some(m => m.sources.some(x => x.origin === o)));
-  // D3: the counts the inspector made before its caps, passed on as they are (an older answer has
+  // The counts the inspector made before its caps, passed on as they are (an older answer has
   // none, and none are made up here from what it listed).
   return drop({ status: 'copied', completeness: p.completeness, gaps: p.gaps, gaps_text: p.gaps?.map(g => app.PROV_REASON[g] ?? g), origins,
     match_counts: p.match_counts,
@@ -359,7 +359,7 @@ const wholeIn = (v, k, reads) => (typeof v === 'string' ? loggedWhole(v, k, read
   : !v || typeof v !== 'object' || Object.values(v).every(x => wholeIn(x, k, reads)));
 // The whole command an event logged (logged_command): its full_command, else its tool_input's
 // command under `key` when logged whole. The results are asked first, so a result's command wins
-// over a span's, and a span fills one a result cut or left out (P09 in docs/provenance-review.md).
+// over a span's, and a span fills one a result cut or left out.
 const fullCommandOf = e => wholeCommand(parseJson(e.attrs?.tool_parameters)?.full_command) ?? wholeCommand(e.attrs?.full_command);
 function loggedCommand(e, key, reads) {
   const full = fullCommandOf(e);
@@ -370,13 +370,13 @@ function loggedCommand(e, key, reads) {
 // Whether `whole`, a value a later event logged, is the whole of `cut`, one an earlier event logged
 // cut (completes_cut): logged whole, with the cut value's start and the whole length its mark
 // gives (UTF-16 units, as JavaScript's length counts). A tool span can hold whole a Write's
-// content that its result cut (P09 in docs/provenance-review.md, R18).
+// content that its result cut.
 function completesCut(cut, whole, k, reads) {
   const m = typeof cut === 'string' ? cut.match(CUT_MARK) : null;
   return !!m && loggedWhole(whole, k, reads) && whole.startsWith(cut.slice(0, m.index)) && whole.length === Number(m[1]);
 }
 // Whether a later event's value takes the place of one logged before it: the whole of a cut one
-// (completesCut), or a value logged whole where "<nested>" stood (P05, R19).
+// (completesCut), or a value logged whole where "<nested>" stood.
 const fills = (was, v, k, reads) => completesCut(was, v, k, reads) || (was === '<nested>' && loggedWhole(v, k, reads));
 // What the events that tell a run logged (`runs`, results first), as one input: each value from
 // the first event that logged it (`shown`), and the same without the values Claude Code did not
@@ -400,9 +400,9 @@ function loggedInput(runs, reads) {
 // ran with as Claude Code logged it (else what its model asked for), its command the whole one
 // logged, never the cut preview of tool_input; null when it ran as asked for. `fills`: the values
 // the check reads that the logged input tells when the proposal lacks them, or holds them as no
-// text (P05 in docs/provenance-review.md): a Write asked for without its content still ran with
-// one; for a rule that reads every value, any (P03). The command, where the proposal lacks it as
-// text, is filled the same way (P05, R16).
+// text: a Write asked for without its content still ran with
+// one; for a rule that reads every value, any. The command, where the proposal lacks it as
+// text, is filled the same way.
 export function ranWith(runs, asked, reads) {
   const a = asObject(asked);
   const key = commandKey(a, reads.commands);
@@ -413,7 +413,7 @@ export function ranWith(runs, asked, reads) {
     const was = a[k];
     const read = reads.all || reads.fills.includes(k) || k === key;
     // An object or a list logged whole where the proposal held no text fills it, as text logged
-    // whole does (R21); one with a value cut or a placeholder in it establishes no rewrite.
+    // whole does; one with a value cut or a placeholder in it establishes no rewrite.
     if (read && v && typeof v === 'object' && !holdsText(was)) {
       if (wholeIn(v, k, reads)) out[k] = v;
       continue;
@@ -424,7 +424,7 @@ export function ranWith(runs, asked, reads) {
     }
     if (typeof v !== 'string') continue;
     const m = v.match(CUT_MARK);
-    // A placeholder ("<nested>") is no rewrite (P05, R19): what it stands for is unknown.
+    // A placeholder ("<nested>") is no rewrite: what it stands for is unknown.
     if (!m && !loggedWhole(v, k, reads)) continue;
     // Its whole length counts UTF-16 units, as JavaScript's length does.
     if (!m) { if (v !== was) out[k] = v; }
@@ -441,8 +441,7 @@ export function ranWith(runs, asked, reads) {
 // tool_decision, which names what was proposed (run_call in src/provenance.rs).
 const tellsRun = e => (e.kind === 'log' && e.name === 'tool_result') || (e.kind === 'span' && e.name === 'claude_code.tool');
 // The call such an event tells the run of, by either id, as run_call reads it: a span may name its
-// call by gen_ai.tool.call.id alone, and the page then keeps it outside the call's row (P09 in
-// docs/provenance-review.md).
+// call by gen_ai.tool.call.id alone, and the page then keeps it outside the call's row.
 const runCall = e => [e.attrs?.tool_use_id, e.attrs?.['gen_ai.tool.call.id']].find(x => typeof x === 'string' && x) ?? null;
 
 // ------------------------------------------------------------------ content, made readable
@@ -489,7 +488,7 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
   const sid = findSession(app, events, sessionId);
   const s = app.S.sessions.get(sid);
   const notes = [];
-  let streamGaps = 0;   // responses whose stream's block indices leave a gap (D4)
+  let streamGaps = 0;   // responses whose stream's block indices leave a gap
   // Provenance, by the inspector binary: the tools it checks, and each response body's answer.
   // (Codex logs no bodies: the page says so of its calls.)
   let provFailed = null;
@@ -549,7 +548,7 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
     // What ran, as the events that tell the run logged it (never the decision's proposal): its
     // input, and the whole command when logged apart (full_command). They tell a rewrite.
     // Results before spans: what a result logged takes precedence, and a span only fills what no
-    // result holds (AGENTS.md, Logs and spans), whatever order they came in (P09, as Bodies::add
+    // result holds (AGENTS.md, Logs and spans), whatever order they came in (as Bodies::add
     // in src/provenance.rs orders them).
     const found = (r.key.startsWith('tool:') && runsOf.get(r.key.slice(5))) || r.events.filter(tellsRun);
     runsFor.set(t, [...found.filter(e => e.kind === 'log'), ...found.filter(e => e.kind !== 'log')]);
@@ -608,7 +607,7 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
   // assistant messages are known by their tool call ids and texts. Messages are shared between
   // conversations: each is keyed once.
   const keys = new WeakMap();
-  // A block's type is read only as text: one of another kind is no tool call (P26).
+  // A block's type is read only as text: one of another kind is no tool call.
   const blockId = b => (b?.type === 'tool_use' || (typeof b?.type === 'string' && b.type.endsWith('_tool_use')) ? [b.type, b.id] : b?.type === 'text' ? [b.type, b.text] : b);
   const ident = m => JSON.stringify(m.role === 'assistant' && Array.isArray(m.content)
     ? [m.role, m.content.filter(b => b?.type !== 'thinking' && b?.type !== 'redacted_thinking').map(blockId)] : m);
@@ -700,7 +699,7 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
       request.body_available = true;
       Object.assign(request, drop({ max_tokens: b.max_tokens, thinking: b.thinking?.type, effort: b.output_config?.effort, thread: b.thread?.type }));
       // A part of the wrong shape is said to be unreadable, and the rest of the export stays
-      // whole (P26 in docs/provenance-review.md): the inspector says the same of its calls.
+      // whole: the inspector says the same of its calls.
       if (typeof b.system === 'string' || Array.isArray(b.system)) {
         // Claude Code's billing header changes with every request and tells nothing about the task.
         const sys = (typeof b.system === 'string' ? [b.system] : b.system.map(cleanBlock).map(x => (x?.type === 'text' ? x.text : x)))
@@ -739,11 +738,11 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
       const resp = { kind: 'response', time: iso((done || respEv || asr || span).ts_ms) };
       const body = bodyOf(respEv, rawDir, maxBodyBytes);
       let msg = body?.body, integrity = null, unread = null;
-      // A stream with no message that is an object (P26): said, the rest kept from the summary.
+      // A stream with no message that is an object: said, the rest kept from the summary.
       if (typeof msg === 'string') ({ msg = null, integrity = null, unread = null } = rebuildSse(msg) ?? { unread: 'the response stream holds no readable message' });
       // A body that names another message than the one its event was filed under (a body file
-      // replaced, say) is not this response, as the inspector reads it (sinks_of, P25 in
-      // docs/provenance-review.md): none of it is read, so its content, its id (which links
+      // replaced, say) is not this response, as the inspector reads it (sinks_of):
+      // none of it is read, so its content, its id (which links
       // later requests to it) and its tool inputs (which would tell a rewrite) are not this
       // call's. One that names none (an older capture) is read as before.
       if (msg && typeof msg === 'object' && typeof rs.id === 'string' && msg.id != null && msg.id !== rs.id) {
@@ -760,7 +759,7 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
           resp.content = cleanContent(msg.content ?? []);
           respMsg = { role: 'assistant', content: resp.content };
         } else resp.content_unavailable = 'the response body\'s content is not a list';
-        // The inspector's finding, apart from what the provider sent (D4): never a field of its own.
+        // The inspector's finding, apart from what the provider sent: never a field of its own.
         if (integrity) { resp.stream_integrity = { ...integrity, text: app.streamGapText(integrity) }; streamGaps++; }
       } else {
         if (body?.error || unread) resp.body_unavailable = body?.error ?? unread;
@@ -805,7 +804,7 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
     for (const t of uniqTools) {
       if (!asked.has(t.tool_use_id)) continue;
       const ran = ranWith(runsFor.get(t), asked.get(t.tool_use_id), readsOf(app.S.provSinks, askedName.get(t.tool_use_id)));
-      // A call rejected never ran (P33 in docs/provenance-review.md): what was logged of its input
+      // A call rejected never ran: what was logged of its input
       // is kept apart from what ran, and its provenance is that of what its model asked for.
       if (ran && t.status === 'rejected') {
         t.rejected_input = ran;
@@ -841,10 +840,10 @@ function toolCall(r, isCodex) {
   const input = parseJson(a.tool_input ?? raw?.arguments ?? a.tool_parameters);
   const v = r.view;
   let status;
-  // Only the response that asked for it lists it (P32 in docs/provenance-review.md): no event tells its run.
+  // Only the response that asked for it lists it: no event tells its run.
   if (r.proposal) status = 'unknown';
   // Rejected by its decision, else by its tool span's permission child (r.blocked), as the page's
-  // rowRejected reads them (P33 in docs/provenance-review.md).
+  // rowRejected reads them.
   else if (d ? d.attrs?.decision === 'reject' : r.blocked) status = 'rejected';
   else if (res || v.l2.includes('success') || v.l2.includes('failed')) status = v.failed ? 'failed' : 'succeeded';
   else status = 'no_result';

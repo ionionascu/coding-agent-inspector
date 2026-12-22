@@ -131,7 +131,7 @@ const Flow = (() => {
         tin: (num(a.input_tokens) || 0) + (num(a.cache_read_tokens) || 0) + (num(a.cache_creation_tokens) || 0), tout: num(a.output_tokens) || 0,
         cost: num(a.cost_usd), dur: running || lost ? null : end - start, text: rs.text || '', tools: rs.tool_uses ? rs.tool_uses.map(t => t.name) : asked.get(a.request_id) || [],
         cut: early === 'failed', stopped: early === 'cancelled', discarded: !early && f.discarded.has(a.request_id),
-        // D4: the inspector found the block indices of its saved stream discontinuous.
+        // The inspector found the block indices of its saved stream discontinuous.
         gap: rs.stream_integrity?.status === 'incomplete' });
     };
     for (const { e, who } of f.ends) {
@@ -176,7 +176,7 @@ const Flow = (() => {
     }
     // A call provenance checks that only the response asking for it lists, with no tool event (the
     // list's row of it, buildSession in index.html): an action whose run is unknown, with what was
-    // found copied into what its model asked for (P32 in docs/provenance-review.md).
+    // found copied into what its model asked for.
     for (const r of s.rows.filter(r => r.proposal)) {
       const e = r.proposal.resp, id = r.key.slice(5), name = r.view.tool, preview = r.view.l1;
       const start = e.ts_ms, sort = Math.max(start, rqEnd.get(e.attrs.request_id) ?? start);
@@ -428,23 +428,23 @@ const Flow = (() => {
         const named = (x, w) => { const label = `${x.tool} (${w})`; return ids.get(label)?.size > 1 && w !== x.tool_use_id ? `${x.tool} (${w} · ${x.tool_use_id})` : label; };
         const origin = x => (x.origin === 'inherited' ? ' [inherited]' : '');
         // A message from another agent by its kind; a tool's result whose call id was not logged
-        // by its tool alone (P27 in docs/provenance-review.md).
+        // by its tool alone.
         const unnamed = x => (isAgentMessage(x) ? `a message from ${x.agent || 'another agent'}` : !x.tool_use_id ? `${x.tool} (${NO_SOURCE_ID})` : null);
         const src = x => (unnamed(x) ?? named(x, oneLine(what(x), 60))) + origin(x);
         // Each line is cut to fit the block; its tip holds the whole fragment and sources.
         const srcFull = x => (unnamed(x) ?? named(x, what(x))) + origin(x);
-        // Sources left out: how many, and of which origin when the answer counts them (D3).
+        // Sources left out: how many, and of which origin when the answer counts them.
         const matchLine = (m, which, frag, from) => `    ⧉ ${frag}${which} copied from ${(m.sources || []).map(from).join(', ')}`
           + (m.more_sources ? ` and ${m.more_sources} more` + (provMoreSources(m) ? ` sources (${provMoreSources(m)})` : '') : '')
           + (m.also_in?.length ? ` (also appears in ${provAlso(m.also_in, b.lane !== MAIN).join(', ')})` : '');
-        // A check that left part unread (D2): the matches hold, but others may be missing.
+        // A check that left part unread: the matches hold, but others may be missing.
         const partial = (p, which) => p.completeness !== 'partial' ? []
           : [`    ⚠ partial check${which}: ${p.gaps.map(g => PROV_GAP[g] || g).join(', ')}; other copies may be missing`];
-        // A call not checked says why (D2, P22 in docs/provenance-review.md): no match is not
+        // A call not checked says why: no match is not
         // claimed, and no copied mark either. The tip holds the whole reason.
         const unchecked = (p, which) => [{ text: `    ⚠ not checked${which}: ${provWhy(p).map(g => PROV_GAP[g] || g).join(', ')}`,
           tip: `Not checked${which}: ${provWhy(p).map(g => PROV_REASON[g] || g).join('; ')}.` }];
-        // Matches left out (D3): how many were found, listed and of which origins, right after the
+        // Matches left out: how many were found, listed and of which origins, right after the
         // call's line, so a block's details cut short still say it; and the origins of those left
         // out on the last line. An older answer without counts says only how many more.
         const counts = (p, which) => {
@@ -468,7 +468,7 @@ const Flow = (() => {
         const running = its.filter(i => i.running).length, bg = its.filter(i => i.running && i.bg).length, rejected = its.filter(i => i.rejected).length;
         // Of the rejected, those auto mode's reviewer blocked: said so in the foot and in each detail line.
         const blocked = its.filter(i => i.blocked).length;
-        // Calls only their response lists (P32): asked for, with no event that tells their run.
+        // Calls only their response lists: asked for, with no event that tells their run.
         const unknown = its.filter(i => i.unknown).length;
         const dur = sum(its, i => i.dur);
         v = { chip: 'action', title: labels.join(' + '),

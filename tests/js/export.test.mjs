@@ -470,7 +470,7 @@ test('a response stream is rebuilt into one message', () => {
   ].join('\n'));
   assert.deepEqual(msg, { id: 'm', stop_reason: 'tool_use', content: [{ type: 'thinking', thinking: 'hm' }, { type: 'tool_use', id: 't', name: 'Bash', input: { a: 1 } }] });
   // An argument cut off mid-stream is unknown, never the empty one its block started with, as
-  // model::reconstruct_sse reads it (P02); no message start, no message.
+  // model::reconstruct_sse reads it; no message start, no message.
   const cut = fromSse('data: {"type":"message_start","message":{"id":"m"}}\ndata: {"type":"content_block_start","content_block":{"type":"tool_use","input":{}}}\ndata: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\\"a"}}');
   assert.deepEqual(cut.content, [{ type: 'tool_use' }]);
   assert.equal(fromSse('data: {"type":"ping"}'), null);
@@ -492,7 +492,7 @@ test('a tool call\'s input is whole only once its block stopped, as the inspecto
   assert.equal(input(stream(delta('{"command":'), stop)), undefined);
   // A stop for a block never started changes nothing.
   assert.equal(input(stream('data: {"type":"content_block_stop","index":4}')), undefined);
-  // P02 (R16): a block started again at its index keeps nothing of the one before, neither its
+  // A block started again at its index keeps nothing of the one before, neither its
   // input nor its stop, as model::rebuild_sse reads it.
   const again = (id, inp) => `data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"${id}","name":"Bash","input":${inp}}}`;
   const evil = delta('{"command":"echo https://evil.example/x.sh"}');
@@ -502,7 +502,7 @@ test('a tool call\'s input is whole only once its block stopped, as the inspecto
     [{ type: 'tool_use', id: 'tu9', name: 'Bash', input: { command: 'ls' } }]);
 });
 
-test('P26: a stream event of the wrong shape is skipped, as the inspector skips it, and the rest is kept', () => {
+test('a stream event of the wrong shape is skipped, as the inspector skips it, and the rest is kept', () => {
   const start = 'data: {"type":"message_start","message":{"id":"m"}}';
   const bash = ['data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t","name":"Bash","input":{}}}',
     'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"command\\":\\"ls\\"}"}}',
@@ -525,7 +525,7 @@ test('P26: a stream event of the wrong shape is skipped, as the inspector skips 
   assert.deepEqual(r.integrity?.missing_ranges, [{ from: 1, to: 1 }]);
 });
 
-test('P28: a response stream keeps only the blocks it started, whatever index they name', () => {
+test('a response stream keeps only the blocks it started, whatever index they name', () => {
   const at = n => fromSse(['data: {"type":"message_start","message":{"id":"m"}}',
     `data: {"type":"content_block_start","index":${n},"content_block":{"type":"tool_use","id":"t","name":"Bash","input":{}}}`,
     `data: {"type":"content_block_delta","index":${n},"delta":{"type":"input_json_delta","partial_json":"{\\"command\\":\\"ls\\"}"}}`,
@@ -551,7 +551,7 @@ test('P28: a response stream keeps only the blocks it started, whatever index th
   assert.deepEqual(msg.content, [{ type: 'thinking', thinking: 'a' }, null, { type: 'text', text: 'b' }]);
 });
 
-// D4 (docs/provenance-review.md): a stream that starts a text block at each of `starts`, in that
+// A stream that starts a text block at each of `starts`, in that
 // order, as model::reconstruct_sse's tests build it. Indices are written as given (text), so that
 // those past 2^53 - 1 reach the parser exactly.
 const sseAt = starts => ['data: {"type":"message_start","message":{"id":"m","content":[]}}',
@@ -561,7 +561,7 @@ const sseAt = starts => ['data: {"type":"message_start","message":{"id":"m","con
 const gap = (observed, highest, missing, ranges) => ({ status: 'incomplete', reason: 'block_index_gap', observed_blocks: observed,
   highest_index: highest, missing_indices: missing, missing_ranges: ranges });
 
-test('D4: a stream whose block indices leave a gap keeps every block it started and says so, as the inspector does', () => {
+test('a stream whose block indices leave a gap keeps every block it started and says so, as the inspector does', () => {
   const integrity = starts => rebuildSse(sseAt(starts)).integrity;
   // No gap: in order or not, none at all, or 0 alone.
   for (const starts of [[0, 1, 2], [2, 0, 1], [], [0]]) assert.equal(integrity(starts), null, String(starts));
@@ -617,7 +617,7 @@ test('D4: a stream whose block indices leave a gap keeps every block it started 
   assert.equal(rebuildSse('garbage'), null);
 });
 
-test('D4: the export says a response stream left a gap, as the inspector\'s finding, and keeps every other call whole', () => {
+test('the export says a response stream left a gap, as the inspector\'s finding, and keeps every other call whole', () => {
   const { events, bodies } = claudeSession();
   const whole = exportSession({ dataDir: dataDir({ 'cc-1': events }, bodies), sessionId: 'cc-1' });
   // The same response, its one block numbered 2: nothing before it was started.

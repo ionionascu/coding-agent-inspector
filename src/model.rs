@@ -795,8 +795,8 @@ fn index_json(n: u64) -> Value {
     }
 }
 
-/// What the indices of the blocks a stream started say of it (P28, D4 in
-/// docs/provenance-review.md): nothing when they run from 0 without a gap, else a diagnostic. The
+/// What the indices of the blocks a stream started say of it:
+/// nothing when they run from 0 without a gap, else a diagnostic. The
 /// API numbers a message's blocks by their place in its content, from 0, so a gap shows that the
 /// indices observed are discontinuous: why (a capture that missed lines, malformed telemetry, the
 /// provider) is not known, and the diagnostic claims none. It is read from the distinct indices
@@ -845,7 +845,7 @@ fn stream_integrity(indices: impl Iterator<Item = u64>) -> Option<Value> {
 ///
 /// Blocks are kept by the index their events name, in its order, and only those a stream started:
 /// an index past the next one leaves no empty blocks for the gap, so what is kept grows with the
-/// stream's own lines, never with the number an index names (P28 in docs/provenance-review.md).
+/// stream's own lines, never with the number an index names.
 /// No block the stream sent is lost to a gap, but the gap itself is said (`stream_integrity`).
 pub(crate) fn rebuild_sse(s: &str) -> Option<Rebuilt> {
     /// A block, its input's JSON as it arrived, and whether the stream ended it: a call's input
@@ -869,7 +869,7 @@ pub(crate) fn rebuild_sse(s: &str) -> Option<Rebuilt> {
             Some("message_start") => msg = v.get("message").cloned(),
             Some("content_block_start") => {
                 // A block started again at its index replaces the one before, its input and its
-                // end too: the call cut off after it never takes the earlier call's input (P02).
+                // end too: the call cut off after it never takes the earlier call's input.
                 let value = v.get("content_block").cloned().unwrap_or(Value::Null);
                 blocks.insert(
                     idx,
@@ -948,7 +948,7 @@ pub(crate) fn rebuild_sse(s: &str) -> Option<Rebuilt> {
 }
 
 /// Appends a delta's text to its block in place: copying the text so far for each delta would
-/// make a long stream of small deltas quadratic (P29 in docs/provenance-review.md). A value that
+/// make a long stream of small deltas quadratic. A value that
 /// is no text yet starts as the delta's.
 fn append(block: &mut Value, key: &str, add: Option<&Value>) {
     let add = add.and_then(Value::as_str).unwrap_or("");
@@ -2064,7 +2064,7 @@ mod tests {
 
     #[test]
     fn sse_keeps_only_the_blocks_it_started_whatever_index_they_name() {
-        // P28 in docs/provenance-review.md: one block at a far index leaves no empty blocks
+        // One block at a far index leaves no empty blocks
         // before it, so the stream's size bounds what is built.
         let at = |n: u64| {
             [
@@ -2127,7 +2127,7 @@ mod tests {
     }
 
     #[test]
-    fn p28_a_stream_whose_block_indices_leave_a_gap_says_so_and_keeps_every_block() {
+    fn a_stream_whose_block_indices_leave_a_gap_says_so_and_keeps_every_block() {
         let integrity = |starts: &[u64]| rebuild_sse(&sse_at(starts)).unwrap().integrity;
         // Indices without a gap, in order or not, none at all, or 0 alone: nothing to say.
         for starts in [&[0, 1, 2][..], &[2, 0, 1], &[], &[0]] {
@@ -2227,7 +2227,7 @@ mod tests {
     }
 
     #[test]
-    fn p28_only_blocks_the_stream_started_count_and_each_keeps_its_own_end() {
+    fn only_blocks_the_stream_started_count_and_each_keeps_its_own_end() {
         // A whole tool call at 0 and one cut off at 2, events of an unstarted block at 1 and a
         // block started without its content at 4: the gaps are 1 and 3, the cut call has no input.
         let sse = [
@@ -2280,9 +2280,9 @@ mod tests {
     }
 
     #[test]
-    fn p02_a_block_started_again_at_its_index_keeps_nothing_of_the_one_before() {
-        // A whole call at 0, then another started at 0 and cut off before its stop (P02, R16 in
-        // docs/provenance-review.md): the second call's input is unknown, never the first's.
+    fn a_block_started_again_at_its_index_keeps_nothing_of_the_one_before() {
+        // A whole call at 0, then another started at 0 and cut off before its stop:
+        // the second call's input is unknown, never the first's.
         let start = |id: &str, input: &str| {
             format!(
                 r#"data: {{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"{id}","name":"Bash","input":{input}}}}}"#
@@ -2323,7 +2323,7 @@ mod tests {
             ]),
             json!([{"type": "tool_use", "id": "tu9", "name": "Bash", "input": {"command": "ls"}}])
         );
-        // A stopped empty input and distinct indices (D4) are as before.
+        // A stopped empty input and distinct indices are as before.
         assert_eq!(
             content(&[msg, &start("tu9", "{}"), stop]),
             json!([{"type": "tool_use", "id": "tu9", "name": "Bash", "input": {}}])
@@ -2331,9 +2331,9 @@ mod tests {
     }
 
     #[test]
-    fn p29_many_small_deltas_are_appended_in_place() {
-        // 400,000 deltas of 8 bytes: copying the text so far for each would move about 640 GB
-        // (P29 in docs/provenance-review.md); appended in place, it is read in moments.
+    fn many_small_deltas_are_appended_in_place() {
+        // 400,000 deltas of 8 bytes: copying the text so far for each would move about 640 GB;
+        // appended in place, it is read in moments.
         let (n, piece) = (400_000, "a".repeat(8));
         let mut lines = vec![
             r#"data: {"type":"message_start","message":{"id":"m","content":[]}}"#.to_string(),
@@ -2376,7 +2376,7 @@ mod tests {
     }
 
     #[test]
-    fn p28_a_response_summary_says_when_its_stream_left_a_gap_and_only_then() {
+    fn a_response_summary_says_when_its_stream_left_a_gap_and_only_then() {
         let s = summarize("api_response_body", Value::String(sse_at(&[0, 2])));
         assert_eq!(s["stream_integrity"]["reason"], "block_index_gap");
         assert_eq!(s["block_types"], json!(["text", "text"]));

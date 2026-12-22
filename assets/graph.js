@@ -222,7 +222,7 @@ const Graph = (() => {
         const failed = a.success != null ? !truthy(a.success) : (spanFailed(sp) || a.error != null);
         add(sp, failed ? 'api_error' : 'api_request', end, a);
       } else if (sp.name === 'claude_code.tool' && spanToolId(sp) && !resulted.has(spanToolId(sp))) {
-        // A span may name its call by gen_ai.tool.call.id alone (P32 in docs/provenance-review.md):
+        // A span may name its call by gen_ai.tool.call.id alone:
         // what it supplies names the call by tool_use_id, as a log would.
         const tid = spanToolId(sp);
         // A logged result settles the call. Without one, the ended span still carries the

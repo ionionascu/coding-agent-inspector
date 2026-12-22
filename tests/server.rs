@@ -2297,7 +2297,7 @@ async fn provenance_checks_a_rewritten_command_as_it_ran_and_as_proposed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// P33 (docs/provenance-review.md): a call rejected never ran. Its tool span's command is taken
+/// A call rejected never ran. Its tool span's command is taken
 /// for what ran until the span's permission child (`claude_code.tool.blocked_on_user`), found by
 /// its parent span id, says the call was rejected: then only what its model asked for is checked.
 #[tokio::test]
@@ -2368,7 +2368,7 @@ async fn provenance_takes_no_run_from_the_tool_span_of_a_rejected_call() {
         .json()[resp_id.to_string()]["tools"]["tu9"]
             .clone()
     };
-    // Not known rejected: the span tells what ran (P09 and P32).
+    // Not known rejected: the span tells what ran.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while ask().get("proposed").is_none() && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2398,7 +2398,7 @@ async fn provenance_takes_no_run_from_the_tool_span_of_a_rejected_call() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// P33 in docs/provenance-review.md (R20): a fetch rejected never ran, so its result in a later
+/// A fetch rejected never ran, so its result in a later
 /// request is the denial, with your feedback, not the page. Its rejection may arrive after an
 /// answer was read (its tool span's permission child, through the trace exporter): until a
 /// decision is logged the answer names the call (`ran_deps`), and the server reads the context
@@ -2562,8 +2562,7 @@ async fn provenance_names_the_fetched_page_a_command_was_copied_from() {
         assert_eq!(r.status, 200);
         r.json()
     };
-    // No decision is logged for the fetch: the answer names it, since a rejection may still come
-    // (P33 in docs/provenance-review.md, R20).
+    // No decision is logged for the fetch: the answer names it, since a rejection may still come.
     let copied = json!({"ran_deps": ["tu1"], "tools": {"tu9": {"status": "copied", "completeness": "complete",
         "match_counts": {"total": 1, "direct_only": 1, "inherited_only": 0, "both": 0}, "matches": [{
         "fragment": evil, "kind": "url", "sources": [{"tool_use_id": "tu1", "tool": "WebFetch", "origin": "direct"}],
@@ -2610,7 +2609,7 @@ async fn provenance_names_the_fetched_page_a_command_was_copied_from() {
         .clone()
     };
     // Read once (the cache warm), then the request's file replaced by one with your prompt alone,
-    // then removed: each answer is the one a cold start gives (P21).
+    // then removed: each answer is the one a cold start gives.
     assert_eq!(ask(&srv), copied);
     let prompt_only =
         json!({"model": "m", "messages": [{"role": "user", "content": format!("Run {evil}")}]});
@@ -2666,7 +2665,7 @@ async fn provenance_names_the_fetched_page_a_command_was_copied_from() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// D4 (docs/provenance-review.md): a response saved as its event stream whose block indices leave
+/// A response saved as its event stream whose block indices leave
 /// a gap is read whole (every block it started), says so in its summary and in its full event, and
 /// leaves what builds on it partial or not checked. A summary stored before the inspector looked
 /// for gaps gets it from the body when the event is read, and provenance reads the body anyway.

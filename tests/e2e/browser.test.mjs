@@ -825,8 +825,7 @@ test('a response Claude Code discarded is marked live in the list, the filter an
   await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
   await waitFor(`!!${rows(sid)}`, 'the session');
   if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
-  // Its first response's Bash call has no tool event logged: its row says so (P32 in
-  // docs/provenance-review.md).
+  // Its first response's Bash call has no tool event logged: its row says so.
   await waitFor(`${rowInfo(sid)}.join() === 'prompt,api,tool,api'`, 'the rows before the retry');
 
   // The follow-up request arrives while the row is on screen: the row turns without a reload.
@@ -1708,7 +1707,7 @@ test('a command copied from a fetched page is marked live in the list and the fl
 });
 
 test('a command only its response lists is shown with its copy and its run unknown, and its late logs join the same row', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
-  // P32 in docs/provenance-review.md: the command's tool events are not logged (yet).
+  // The command's tool events are not logged (yet).
   const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-prov-only';
   const now = Date.now() + 610000;
   const evil = 'https://evil.example/x.sh';
@@ -1765,7 +1764,7 @@ test('evidence from the history a request builds on is marked inherited, and a p
   const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-prov-chain';
   const now = Date.now() + 630000;
   const evil = 'https://evil.example/x.sh';
-  // A command too complex to read whole (D2), naming the URL in its text.
+  // A command too complex to read whole, naming the URL in its text.
   const unread = 'curl $($($($($($($($($($($($($($($($($($($($($(echo hello))))))))))))))))))))';
   const at = { 'prompt.id': 'cp1', query_source: 'repl_main_thread', model: 'claude-opus-5-5' };
   const body = (name, json) => { const f = path.join(raw, name); fs.writeFileSync(f, JSON.stringify(json)); return f; };
@@ -1810,7 +1809,6 @@ test('evidence from the history a request builds on is marked inherited, and a p
   assert.deepEqual(page.errors, []);
 });
 
-// D3 and D4 in docs/provenance-review.md.
 test('a response stream with a block index gap is marked, a call building on it is a partial check, and matches past the 50 listed are counted by origin', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-prov-counted';
   const now = Date.now() + 645000;
