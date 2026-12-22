@@ -6844,13 +6844,17 @@ mod tests {
         assert!(l.bytes > empty);
     }
 
-    /// Runs `f` and fails if it took longer than a linear read of untrusted content would.
+    /// Runs `f` and fails if it took longer than a linear read of untrusted content would. The
+    /// budget is wall-clock time beside the other tests: what takes under a second in a release
+    /// build here took 8 on a CI runner with musl's allocator, and 6 under coverage. A quadratic
+    /// read of these inputs takes hundreds of times as long, far past it; the exact work is
+    /// checked by counts (`Limits::match_work`, links read).
     fn quick<T>(what: &str, f: impl FnOnce() -> T) -> T {
         use std::time::{Duration, Instant};
         let t = Instant::now();
         let v = f();
         assert!(
-            t.elapsed() < Duration::from_secs(5),
+            t.elapsed() < Duration::from_secs(30),
             "{what} took {:?}",
             t.elapsed()
         );

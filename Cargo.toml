@@ -27,5 +27,9 @@ serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["full"] }
 toml = "1"
 
+# A file's index, to tell a body file from one that replaced it (`body_stamp`). Already in the tree.
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
 [dev-dependencies]
 tokio-tungstenite = "0.30.0"

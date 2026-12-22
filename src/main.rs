@@ -549,18 +549,24 @@ fn body_stamp(e: &Event, raw_dir: &Path) -> provenance::Stamp {
     let Some(r) = e.payload_ref.as_deref() else {
         return Stamp::Gone;
     };
-    let meta = stored_candidate(r, raw_dir)
+    let Some(real) = stored_candidate(r, raw_dir)
         .ok()
         .and_then(|c| confine(raw_dir, &c).ok())
-        .and_then(|real| std::fs::metadata(real).ok());
-    let Some(m) = meta else {
+    else {
         return Stamp::Gone;
     };
-    let nanos = |t: std::io::Result<std::time::SystemTime>| {
-        t.ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos() as u64)
-    };
+    file_stamp(&real).map_or(Stamp::Gone, Stamp::File)
+}
+
+/// A file's size, modification time and identity (inode and change time).
+#[cfg(not(windows))]
+fn file_stamp(path: &Path) -> Option<[u64; 4]> {
+    let m = std::fs::metadata(path).ok()?;
+    let mtime = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64);
     #[cfg(unix)]
     let (ino, ctime) = {
         use std::os::unix::fs::MetadataExt;
@@ -573,7 +579,24 @@ fn body_stamp(e: &Event, raw_dir: &Path) -> provenance::Stamp {
     };
     #[cfg(not(unix))]
     let (ino, ctime) = (0, 0);
-    Stamp::File([m.len(), nanos(m.modified()), ino, ctime])
+    Some([m.len(), mtime, ino, ctime])
+}
+
+/// A file's size, last write time and identity (file index and volume). Times alone can't tell a
+/// file replaced within one tick of the system clock (milliseconds) from the one it replaced.
+#[cfg(windows)]
+fn file_stamp(path: &Path) -> Option<[u64; 4]> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Opened only to read its attributes: no read access needed, and the default sharing lets
+    // others go on writing, renaming or deleting it.
+    let f = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+    let i = winapi_util::file::information(&f).ok()?;
+    Some([
+        i.file_size(),
+        i.last_write_time().unwrap_or(0),
+        i.file_index(),
+        i.volume_serial_number(),
+    ])
 }
 
 /// A stored body event's body for provenance, when it is no larger than `max` bytes: inline, or
@@ -1633,7 +1656,8 @@ mod tests {
         let one = body_stamp(&file, &raw.raw);
         assert!(matches!(one, Stamp::File(_)));
         assert_eq!(body_stamp(&file, &raw.raw), one);
-        // Replaced by another file of the same size, as an editor or a copy would.
+        // Replaced by another file of the same size, as an editor or a copy would, often within
+        // one tick of the clock that stamps file times (on Windows): only its identity tells.
         fs::write(raw.raw.join("c.json"), r#"{"b":2}"#).unwrap();
         fs::rename(raw.raw.join("c.json"), raw.raw.join("b.json")).unwrap();
         assert_ne!(body_stamp(&file, &raw.raw), one);
