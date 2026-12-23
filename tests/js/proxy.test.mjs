@@ -262,6 +262,25 @@ test('a session without telemetry has its prompts and tool calls from the bodies
   assert.match(text(app.linkCell(s, t)), /#1/);
 });
 
+test('a title and a suggestion the proxy alone saw are named as telemetry names them, for Claude Code only', () => {
+  const app = load({ now: NOW });
+  const ask = (i, t, n_tools, last_user_text, o = {}) => [pReq(0, { request_body_id: 'proxy:' + i, ...o.a }, { ts: T(t), summary: { ...Q[0], n_tools, last_user_text, anchor: ['p:' + i] } }),
+    pResp(0, { request_body_id: 'proxy:' + i, request_id: 'rq' + i }, { ts: T(t + 1), summary: { ...R[1], text: o.text ?? 'ok' } })].map(e => ({ ...e, resource: { 'service.name': o.service ?? 'claude-code' } }));
+  const suggest = '[SUGGESTION MODE: Suggest what comes next]', titled = '{"title": "List files"}';
+  const read = evs => { const s = session(app, evs); return { q: s.rows.filter(r => r.type === 'api').map(r => r.view.qsrc ?? null), prompts: s.rows.filter(r => r.type === 'prompt').map(r => r.events[0].attrs.prompt), s }; };
+  const x = read([...ask(1, 1, 0, '<session>\nList\n</session>'), ...ask(2, 3, 0, 'List', { text: titled }), ...ask(3, 5, 3, 'List'), ...ask(4, 7, 3, suggest), ...ask(5, 9, 3, 'Thanks'), ...ask(6, 11, 0, 'quota')]);
+  eq(x.q, ['generate_session_title', 'generate_session_title', null, 'prompt_suggestion', null, null]);
+  eq(x.prompts, ['List', 'Thanks']);
+  // Every event of the call says so, also once it is read whole; what is stored doesn't.
+  const r = x.s.rows.find(r => r.view.qsrc === 'prompt_suggestion');
+  eq(r.events.map(e => [e.attrs.query_source, app.Relay.whole(e, null, e.relayed).attrs.query_source, e.relayed.attrs.query_source ?? null]), [['prompt_suggestion', 'prompt_suggestion', null], ['prompt_suggestion', 'prompt_suggestion', null]]);
+  // An answer of that form to a request with tools is an answer, and another agent's words are its own.
+  eq(read(ask(1, 1, 3, 'Give me JSON', { text: titled })).q, [null]);
+  const other = read(ask(1, 1, 3, suggest, { service: 'my-agent' }));
+  eq([other.q, other.prompts], [[null], [suggest]]);
+  eq(read(ask(1, 1, 3, suggest, { a: { agent_id: 'a1' } })).q, [null]);
+});
+
 test('the diagrams draw a reported call as one, and never say it succeeded', () => {
   const app = load({ now: NOW, dom: fakeDom() });
   const s = session(app, relayed()), m = app.Flow.build(s);

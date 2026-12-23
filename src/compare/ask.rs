@@ -5,7 +5,7 @@
 //! rules judged each call as a fixed word. The only text it sends is the question you typed and the
 //! questions and answers before it. Everything the model reads of a session comes from the capture.
 
-use crate::capture::{Capture, Stored, built_in_command, hidden_prompt, your_prompt};
+use crate::capture::{Capture, Stored, built_in_command, hidden_prompt, source, your_prompt};
 use coding_agent_inspector::codex;
 use coding_agent_inspector::explain::{Inputs, clip};
 use coding_agent_inspector::model::Event;
@@ -30,8 +30,8 @@ const TEXT_CAPS: [usize; 7] = [20_000, 8_000, 3_000, 1_200, 500, 200, 80];
 const MAX_TOKENS: u64 = 16_000;
 
 const SYSTEM_PROMPT: &str = "\
-You help a developer or researcher compare sessions of AI coding agents, captured from their \
-telemetry and shown side by side in a local viewer. Each session is a column (A, B, C, D). A \
+You help a developer or researcher compare sessions of AI coding agents, captured on their \
+computer and shown side by side in a local viewer. Each session is a column (A, B, C, D). A \
 request is one model call of a session: what it was given, what the model answered, the tools it \
 asked for and what they returned. Requests are named by column and number, such as \"A #3\".
 
@@ -48,7 +48,16 @@ the model asked for proposed_input, executed_input ran, and the outcome and resu
 executed_input. Its values named in executed_input_not_whole are known in part or not at all. \
 tool_calls_of_missing_requests ran, or were refused, but the request that asked for each was not \
 captured: the request they are listed with did not ask for them, it is only the next one captured \
-of the same agent. Sessions may differ in \
+of the same agent.
+
+recorded_by says how a session was captured: by the agent's own telemetry, by a proxy that saw only \
+its model calls, or by both. The proxy sees no approvals or rejections, no cost, no run time of a \
+tool and nothing an agent ran inside one tool call, and knows a tool call failed only when the \
+agent told its model so. When sessions were recorded differently, a fact missing from one, or fewer \
+tool calls or failures in it, can come from the recording alone: do not call it a difference in what \
+the agents did. A recording_gap means that the proxy could not save some calls at that point.
+
+Sessions may differ in \
 model, agent, prompt or all three: do not credit a difference to one of them when another could \
 explain it as well. Texts marked as cut were shortened to fit, and \"calls_left_out\" counts \
 requests not included: when the answer may depend on what is missing, say so. Say when the \
@@ -240,9 +249,15 @@ fn number(e: &Event, k: &str) -> Option<Value> {
 /// An event the inspector gives no meaning to (an agent of your own may log its verdict in one) or
 /// a compaction, by its name and facts: not who you are, or where in the telemetry it stands.
 fn other_event(e: &Event) -> Option<Value> {
+    if e.name == proxy::GAP {
+        // Not its error, which can name a folder of yours.
+        return Some(
+            json!({"event": "recording_gap", "facts": {"unsaved_records": number(e, "unsaved_records")}}),
+        );
+    }
     if e.kind != "log"
         || e.name.starts_with("codex.")
-        // The tool calls and gaps the inspector's proxy notes: its own record, not the agent's.
+        // The tool calls the inspector's proxy notes: its own record, not the agent's.
         || proxy::is_proxy(e)
         || e.is_body_event()
         || KNOWN_EVENTS.contains(&e.name.as_str())
@@ -285,6 +300,24 @@ struct Session {
     names: HashMap<String, String>,
     by_at: HashMap<String, Stored>,
     results: HashMap<String, String>,
+    /// What recorded it, and what its agent calls itself: name and version.
+    recorded_by: &'static str,
+    agent: (Option<Value>, Option<Value>),
+}
+
+/// The name and version of the agent whose events these are, from one event that names it. The
+/// proxy can know an agent under another name than its telemetry gives, or not at all, so
+/// telemetry's word goes first.
+fn agent(events: &[Stored]) -> (Option<Value>, Option<Value>) {
+    let named = |relayed: bool| {
+        events
+            .iter()
+            .map(|s| &*s.event)
+            .find(|e| proxy::is_proxy(e) == relayed && e.resource.contains_key("service.name"))
+    };
+    let of = named(false).or_else(|| named(true)).map(|e| &e.resource);
+    let get = |k: &str| of.and_then(|r| r.get(k)).cloned();
+    (get("service.name"), get("service.version"))
 }
 
 impl Session {
@@ -299,6 +332,12 @@ impl Session {
             id: id.to_string(),
             names: codex::agent_names(events.iter().map(|s| &*s.event)),
             results: capture.results(&events, apart),
+            recorded_by: match source(events.iter().map(|s| &*s.event)) {
+                "both" => "telemetry and the proxy",
+                "proxy" => "the proxy alone",
+                _ => "telemetry alone",
+            },
+            agent: agent(&events),
             by_at: events.into_iter().map(|s| (s.at.clone(), s)).collect(),
         })
     }
@@ -539,15 +578,14 @@ pub fn cells(capture: &Capture, cells: &[Cell]) -> Result<Vec<Value>, String> {
             .iter()
             .map(|x| s.call(capture, x))
             .collect::<Result<Vec<_>, _>>()?;
-        let resource = s.by_at.values().next().map(|x| &x.event.resource);
         let after = s.stored(&c.after)?;
         let unanswered: Vec<&str> = after.iter().filter_map(|x| your_prompt(&x.event)).collect();
         let after: Vec<Value> = after.iter().filter_map(|x| other_event(&x.event)).collect();
-        let of = |k: &str| resource.and_then(|r| r.get(k)).cloned();
         let mut cell = json!({
             "column": char::from(b'A' + c.column.min(25)).to_string(),
-            "agent": of("service.name"),
-            "agent_version": of("service.version"),
+            "agent": s.agent.0,
+            "agent_version": s.agent.1,
+            "recorded_by": s.recorded_by,
             "whole_session": c.whole,
             "requests": calls,
             "after_last_request": after,

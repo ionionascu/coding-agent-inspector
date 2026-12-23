@@ -18,6 +18,8 @@ const T0 = 1_800_000_000_000, T = s => T0 + s * 1000;
 const stored = events => events.map((e, i) => ({ ...e, at: `f@${i}` }));
 const column = (events, id = 's1') => buildColumn(createInspector(), id, stored(events));
 const calls = c => c.cells.filter(x => x.kind === 'call');
+// The same events, logged by Claude Code.
+const claude = events => events.map(e => ({ ...e, resource: { 'service.name': 'claude-code' } }));
 
 // One request with its response: `n` names it. `cell`: what the server read in the bodies.
 function call(n, t, { model = 'claude-opus-5-6', src = 'repl_main_thread', input = [], results = [], text = '', thinking = '', stop = 'end_turn', tools = [], ...a } = {}) {
@@ -590,6 +592,53 @@ test('a call whose end nobody saw is neither completed nor cut off', () => {
     const evs = relayed(1, 1, { input: ['go'] }).filter(e => e.name !== 'api_response_body').map(e => e.name === 'api_request' ? { ...e, attrs: { ...e.attrs, 'inspector.ending': 'unknown', ...old } } : e);
     assert.equal(calls(column(evs))[0].outcome, 'end_unknown');
   }
+});
+
+test('a column says which record it came from, and where the two disagree', () => {
+  const first = { input: ['Fix it'], text: 'Looking' };
+  const of = evs => { reset(); return column(evs()); };
+  const otel = () => [prompt(1, 'Fix it'), ...call(1, 1, first)], prox = (a = {}) => relayed(1, 1, { ...first, ...a });
+  assert.deepEqual([of(otel), of(prox), of(() => [...otel(), ...prox()])].map(c => c.source), ['telemetry', 'proxy', 'both']);
+  assert.deepEqual(calls(of(() => [...otel(), ...prox()]))[0].differs, []);
+  const cut = of(() => [...otel(), ...prox().map(e => (e.name === 'api_request' ? { ...e, attrs: { ...e.attrs, output_tokens: 3 } } : e))]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls(cut)[0].differs)), [{ what: 'output tokens', telemetry: 5, proxy: 3 }]);
+});
+
+test('calls the proxy could not save are noted where they are missing, for a known agent too', () => {
+  reset();
+  const gap = t => log('proxy_gap', { 'inspector.source': 'proxy', unsaved_records: 2, error: 'disk full' }, { ts: T(t) });
+  const c = column(claude([prompt(1, 'go'), ...call(1, 1), gap(2), ...call(2, 3), gap(9)]));
+  assert.equal(c.agent.cls, 'claude');
+  assert.equal(c.gaps, 2);
+  const [a, b] = calls(c);
+  assert.deepEqual(a.notes, []);
+  assert.match(b.notes.join(), /the proxy could not save 2 records of model calls.*disk full/);
+  assert.match(c.cells.at(-1).notes.join(), /could not save/);
+  // A question about that cell is told of the gap.
+  assert.equal(b.at.length, 4);
+});
+
+test('what Claude Code asks beside its work is no prompt of yours in a session the proxy alone recorded', () => {
+  const ask = (n, t, n_tools, last_user_text, o = {}) => relayed(n, t, { input: [last_user_text], ...o }).map(e => (e.name === 'api_request_body' ? { ...e, summary: { ...e.summary, n_tools, last_user_text } } : e));
+  const evs = () => [
+    ...ask(1, 1, 0, 'quota'),
+    ...ask(2, 3, 0, '<tools-used-before-summary>x</tools-used-before-summary>\n<session>\nFix it\n</session>', { text: '{"title": "Fix the bug"}' }),
+    ...ask(3, 5, 9, 'Fix it', { text: 'Fixed.' }),
+    ...ask(4, 7, 9, '[SUGGESTION MODE: Suggest what comes next]', { text: 'run the tests' }),
+    ...ask(5, 9, 9, '<system-reminder>\nA background task ended'),
+    ...ask(6, 11, 9, 'Now test it')];
+  reset();
+  const c = column(claude(evs()));
+  assert.equal(c.totals.prompts, 2);
+  assert.deepEqual(calls(c).map(x => x.prompts), [[], [], ['Fix it'], [], [], ['Now test it']]);
+  assert.deepEqual(calls(c).map(x => [x.side, x.purpose]), [[false, ''], [true, 'generate_session_title'], [false, ''], [true, 'prompt_suggestion'], [false, ''], [false, '']]);
+  assert.deepEqual([c.title, c.prompt, c.promptKey], ['Fix the bug', 'Fix it', 'h3']);
+  // By prompt, each prompt starts a row of its own.
+  assert.deepEqual(calls(c).map(x => x.turn), [1, 1, 1, 1, 1, 2]);
+  // Beside telemetry that logged only the later prompt, the quota check is none either.
+  reset();
+  const both = column(claude([...evs().slice(0, 3), prompt(5, 'Fix it'), ...call(9, 5, { input: ['Fix it'] }).map(e => (e.name === 'api_request_body' ? { ...e, summary: { n_tools: 9 } } : e))]));
+  assert.deepEqual(calls(both).map(x => x.prompts), [[], ['Fix it']]);
 });
 
 test('a relayed Codex call that may be one telemetry logged takes no row and counts in no total', () => {

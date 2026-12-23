@@ -105,7 +105,7 @@ Each session with recorded calls has a **Capture** line above its rows. Open it 
 
 - **proxy only** / **telemetry only**: just one of the two has this call.
 - **reported by the agent**, on a tool call: the model asked for it, and the agent sent back a result. No telemetry says whether you approved it, how long it ran, or whether it ran as asked.
-- **read from the request**, on a prompt: taken from what the agent sent, as no prompt was logged.
+- **read from the request**, on a prompt: taken from what the agent sent, as no prompt was logged. What Claude Code asks beside its work (a session title, a prompt suggestion) is no prompt of yours: it is told by what it asks (seen in Claude Code 2.1.356) and labelled as its telemetry labels it.
 - **≠ sources disagree**: open the row to see both values. Totals use telemetry's. How a call ended is the proxy's word, when it saw the end.
 - **possibly the same call**: see [below](#with-telemetry).
 

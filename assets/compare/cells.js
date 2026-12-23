@@ -132,9 +132,11 @@ export function buildColumn(app, id, events) {
   // A prompt no event tells of (its log lost, or its agent logs none) is known from the request that
   // carried it: one of the main agent, before any prompt was logged, that adds text and no tool result.
   // Later in a session that logs its prompts, such a text is the agent's own (a hook's feedback, say).
+  // Nor is one the proxy alone saw, without tools where the agent has some: no request for your work.
   let promptLogged = false, lastAsked = null;
+  const armed = s.rows.some(r => r.type === 'api' && !r.who && r.events.some(e => e.summary?.n_tools > 0));
   const unlogged = (r, req, w, given) => {
-    if (promptLogged || !given.length || r.who || r.view.qsrc === 'compact' || w.compacted || given.some(t => Graph.taskNotice(t) || Graph.agentMessage(t))) return null;
+    if (promptLogged || (r.src === 'proxy' && armed && !req.summary?.n_tools) || !given.length || r.who || r.view.qsrc === 'compact' || w.compacted || given.some(t => Graph.taskNotice(t) || Graph.agentMessage(t))) return null;
     const key = req.cell?.input_key ?? null, place = [Graph.convPos(req.summary), key ?? given.join('\n')].join(' ');
     // The same request sent again asks nothing new.
     if (place === lastAsked) return null;
@@ -144,7 +146,7 @@ export function buildColumn(app, id, events) {
 
   const cells = [], waiting = new Map();   // agent -> what its next request answers to
   const pending = who => { if (!waiting.has(who)) waiting.set(who, { prompts: [], notes: [], strays: [], at: [] }); return waiting.get(who); };
-  let ended = null, title = null;
+  let ended = null, title = null, gaps = 0;
   for (const r of s.rows) {
     const e = r.events[0];
     if (r.type === 'prompt') {
@@ -187,7 +189,7 @@ export function buildColumn(app, id, events) {
       // task, say).
       cells.push({ kind: 'call', key: keyOf(r), tag: r.link.tag, ts: r.ts, side, purpose: side || v.qsrc === 'compact' ? v.qsrc : '', who: r.who, sub,
         model: v.model.replace(/^↪ /, ''), prompts, promptKey: w.prompts[0] ? w.prompts[0].key ?? req?.cell?.input_key ?? null : null, notes: w.notes, input: prompts.length && (read || !lost.length) ? '' : given.join('\n'),
-        fed, thinking: clean(resp?.cell?.thinking), text: clean(text), outcome, why: callWhy(r, outcome), stop: v.stop ?? '', tools: tools.get(r) ?? [], strays: w.strays,
+        fed, thinking: clean(resp?.cell?.thinking), text: clean(text), outcome, why: callWhy(r, outcome), stop: v.stop ?? '', tools: tools.get(r) ?? [], strays: w.strays, differs: r.diff,
         tin, tout: tok.out ?? null, cost: v.cost, dur: v.dur, at: [...w.prompts.flatMap(p => p.at), ...w.at, ...at(r.events)] });
     } else if (strayOf.has(r)) {
       // A tool call whose own request was not captured is no request: a cell of its own would shift every
@@ -197,6 +199,11 @@ export function buildColumn(app, id, events) {
       pending(r.who).at.push(...at(r.events));
       pending(r.who).compacted = true;
       pending(r.who).notes.push(`conversation compacted (${num(e.attrs.pre_tokens) ?? '?'} → ${num(e.attrs.post_tokens) ?? '?'} tokens)`);
+    } else if (e.name === 'proxy_gap') {
+      // Calls are missing here, from the totals too.
+      gaps++;
+      pending('').at.push(...at(r.events));
+      pending('').notes.push(r.view.l1);
     } else if (r.type === 'event' && !known && e.name !== 'subagent_completed') {
       // An agent of your own may log events the inspector doesn't know: they say what they say.
       pending('').at.push(...at(r.events));
@@ -214,7 +221,7 @@ export function buildColumn(app, id, events) {
   const first = cells.find(c => c.kind === 'call' && c.prompts.length);
   const calls = cells.filter(c => c.kind === 'call'), all = cells.flatMap(c => [...c.tools, ...c.strays]), count = (list, k) => list.filter(x => x.outcome === k).length;
   return {
-    id: s.id, asked: id, apart: s.rows.filter(r => r.maybe).flatMap(r => at(r.events)), agent, service: s.meta.service ?? '', version: s.meta.version ?? '', title, prompt: first?.prompts[0] ?? clean(s.title), promptKey: first ? first.promptKey : unanswered[0]?.key ?? null,
+    id: s.id, asked: id, apart: s.rows.filter(r => r.maybe).flatMap(r => at(r.events)), agent, service: s.meta.service ?? '', source: s.source, gaps, version: s.meta.version ?? '', title, prompt: first?.prompts[0] ?? clean(s.title), promptKey: first ? first.promptKey : unanswered[0]?.key ?? null,
     models: s.models, subagents: subs, started: s.first, last: s.last, exited: s.exited != null, cells,
     totals: { calls: calls.length, tools: all.length, prompts: cells.reduce((n, c) => n + c.prompts.length, 0), input: s.tin + s.tcr + s.tcw, cached: s.tcr, output: s.tout, cost: s.noCost ? null : s.cost,
       refused: count(calls, 'refused'), errors: count(calls, 'error'), rejected: count(all, 'rejected') + count(all, 'blocked'), failed: count(all, 'failed') },

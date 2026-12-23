@@ -45,6 +45,8 @@ pub struct Card {
     pub last: i64,
     pub models: BTreeSet<String>,
     pub calls: usize,
+    /// Which record it came from, as `Relay.sourceOf` in assets/proxy.js names it.
+    pub source: &'static str,
     /// The Codex thread that started this one, which shows it as its subagent.
     pub parent: Option<String>,
 }
@@ -144,15 +146,35 @@ fn title(s: &str) -> Option<String> {
     (!one.is_empty()).then(|| one.chars().take(TITLE_CHARS).collect())
 }
 
+/// Which record events came from: the agent's telemetry, the proxy or both.
+pub fn source<'a>(events: impl Iterator<Item = &'a Event>) -> &'static str {
+    let (mut telemetry, mut relayed) = (false, false);
+    for e in events {
+        *(if proxy::is_proxy(e) {
+            &mut relayed
+        } else {
+            &mut telemetry
+        }) = true;
+    }
+    match (telemetry, relayed) {
+        (true, true) => "both",
+        (false, true) => "proxy",
+        _ => "telemetry",
+    }
+}
+
 /// The text a request of the main agent adds, when it answers no tool result: a prompt of yours
 /// that was logged hidden or not at all. From the summary stored with the event, cut short.
+/// Not what Claude Code asks beside its work, which the proxy records without its name.
 fn asked(e: &Event) -> Option<String> {
     let of = |k: &str| e.summary.as_ref()?.get(k);
     let side = ["generate_session_title", "prompt_suggestion", "compact"];
     let own = text(&e.attrs, "agent_id").is_none()
         && text(&e.attrs, "query_source").is_none_or(|q| !side.contains(&q))
         && of("last_user_tool_results").and_then(Value::as_i64) == Some(0);
-    own.then(|| title(&without_reminders(of("last_user_text")?.as_str()?)))
+    let t = own.then(|| of("last_user_text")?.as_str()).flatten()?;
+    (!t.trim_start().starts_with("[SUGGESTION MODE:"))
+        .then(|| title(&without_reminders(t)))
         .flatten()
 }
 
@@ -166,7 +188,9 @@ fn card(id: &str, events: &[&Event]) -> Card {
     // Each by the record it comes from, [telemetry, proxy]: a call both hold counts once. The two
     // are joined for good when the session is read (assets/proxy.js); here the larger count stands.
     let (mut ends, mut requests) = ([0; 2], [0; 2]);
-    let mut first_asked = None;
+    // Where the agent has tools, a request the proxy saw without them (a title, say) is none of
+    // yours (readPrompts in assets/proxy.js).
+    let (mut armed, mut first_asked, mut toolless) = (false, None, None);
     for e in events {
         let from = usize::from(proxy::is_proxy(e));
         c.first = c.first.min(e.ts_ms);
@@ -191,13 +215,27 @@ fn card(id: &str, events: &[&Event]) -> Card {
             }
             "api_request_body" => {
                 requests[from] += 1;
-                first_asked = first_asked.or_else(|| asked(e));
+                let tools = e.summary.as_ref().and_then(|s| s.get("n_tools"));
+                let bare = tools.and_then(Value::as_i64) == Some(0);
+                armed |= tools.is_some() && !bare;
+                let first = if from == 1 && bare {
+                    &mut toolless
+                } else {
+                    &mut first_asked
+                };
+                if first.is_none() {
+                    *first = asked(e);
+                }
             }
             _ => {}
         }
     }
     c.calls = ends.into_iter().chain(requests).max().unwrap_or(0);
-    c.title = c.title.or(first_asked);
+    c.source = source(events.iter().copied());
+    c.title = c
+        .title
+        .or(first_asked)
+        .or_else(|| toolless.filter(|_| !armed));
     c
 }
 
@@ -258,6 +296,18 @@ fn without_reminders(s: &str) -> String {
     out
 }
 
+/// Whether the first of these blocks is Claude Code's note of a command it ran itself (/clear): its
+/// caveat, its name or what it printed, each a text of its own before your prompt (seen in Claude
+/// Code 2.1.356). A command that asks the model something has a name too, but printed nothing.
+fn ran_locally(blocks: &[Value]) -> bool {
+    let starts = |i: usize, tag: &str| {
+        let t = blocks.get(i).and_then(|b| text_of(b, "text"));
+        t.is_some_and(|t| t.trim_start().starts_with(tag))
+    };
+    let printed = |i| starts(i, "<local-command-std");
+    starts(0, "<local-command-caveat>") || printed(0) || (starts(0, "<command-name>") && printed(1))
+}
+
 /// What tells whether two sessions were given the same prompt: a hash of the whole text, without
 /// Claude Code's reminders. Its spacing counts, as code indented otherwise is another program: only
 /// blank lines before it, blanks after it and the kind of line ends don't. None of an empty one.
@@ -305,21 +355,25 @@ impl Digest {
         let given = msgs[from..]
             .iter()
             .filter(|m| text_of(m, "role") != Some("system"));
-        for b in given.flat_map(|m| blocks(m.get("content"))) {
-            match text_of(&b, "type") {
-                Some("text") => {
-                    let t = without_reminders(text_of(&b, "text").unwrap_or(""));
-                    if !t.trim().is_empty() {
-                        d.input.push(kept(&t));
-                        whole.push(t);
+        for m in given {
+            let given = blocks(m.get("content"));
+            for (i, b) in given.iter().enumerate() {
+                match text_of(b, "type") {
+                    Some("text") if ran_locally(&given[i..]) => {}
+                    Some("text") => {
+                        let t = without_reminders(text_of(b, "text").unwrap_or(""));
+                        if !t.trim().is_empty() {
+                            d.input.push(kept(&t));
+                            whole.push(t);
+                        }
                     }
+                    Some("tool_result") => d.results.push((
+                        text_of(b, "tool_use_id").unwrap_or("").to_string(),
+                        kept(&result_text(b.get("content"))),
+                        b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                    )),
+                    _ => {}
                 }
-                Some("tool_result") => d.results.push((
-                    text_of(&b, "tool_use_id").unwrap_or("").to_string(),
-                    kept(&result_text(b.get("content"))),
-                    b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
-                )),
-                _ => {}
             }
         }
         d.input_key = prompt_key(&whole.join("\n"));
@@ -746,6 +800,75 @@ mod tests {
             calls.contains(&("both", 2)) && calls.contains(&("proxy", 2)),
             "{calls:?}"
         );
+    }
+
+    #[test]
+    fn the_list_says_which_record_each_session_came_from() {
+        let s = Scratch::new();
+        s.write("otel", &[event("otel", "api_request", 1, json!({}))]);
+        s.write("proxy", &[relayed("proxy", "api_request", 2, json!({}))]);
+        s.write(
+            "both",
+            &[
+                event("both", "user_prompt", 3, json!({"prompt": "go"})),
+                relayed("both", "api_request", 4, json!({})),
+            ],
+        );
+        let list = s.capture.sessions().unwrap();
+        let got: Vec<_> = list.iter().map(|c| (c.id.as_str(), c.source)).collect();
+        assert_eq!(
+            got,
+            [("both", "both"), ("proxy", "proxy"), ("otel", "telemetry")]
+        );
+    }
+
+    #[test]
+    fn a_relayed_session_is_named_by_your_prompt_not_by_a_title_or_a_suggestion() {
+        let s = Scratch::new();
+        let ask = |id: &str, seq: i64, tools: i64, text: &str| {
+            let mut e = relayed(id, "api_request_body", seq, json!({}));
+            e["summary"] =
+                json!({"n_tools": tools, "last_user_text": text, "last_user_tool_results": 0});
+            e
+        };
+        let suggest = "[SUGGESTION MODE: Suggest what comes next]";
+        s.write(
+            "a",
+            &[
+                ask("a", 1, 0, "<session>\nFix it\n</session>"),
+                ask("a", 2, 3, suggest),
+                ask("a", 3, 3, "Fix it"),
+            ],
+        );
+        // An agent that has no tools at all asks without them.
+        s.write("b", &[ask("b", 4, 0, "Hello")]);
+        s.write("c", &[ask("c", 5, 3, suggest)]);
+        let list = s.capture.sessions().unwrap();
+        let got: Vec<_> = list.iter().map(|c| c.title.as_deref()).collect();
+        assert_eq!(got, [None, Some("Hello"), Some("Fix it")]);
+    }
+
+    #[test]
+    fn what_a_local_command_printed_is_no_part_of_your_prompt() {
+        let of = |texts: &[&str]| {
+            let c: Vec<_> = texts
+                .iter()
+                .map(|t| json!({"type": "text", "text": t}))
+                .collect();
+            Digest::of_request(&json!({"messages": [{"role": "user", "content": c}]}))
+        };
+        let plain = of(&["Fix it"]);
+        let cleared = of(&[
+            "<local-command-caveat>Not sent to you</local-command-caveat>",
+            "<command-name>/clear</command-name>\n<command-args></command-args>",
+            "<local-command-stdout></local-command-stdout>",
+            "Fix it",
+        ]);
+        assert_eq!(cleared.input, ["Fix it"]);
+        assert_eq!(cleared.input_key, plain.input_key);
+        // A command that asks the model is what you typed.
+        let review = of(&["<command-name>/review</command-name>", "Review this"]);
+        assert_eq!(review.input.len(), 2);
     }
 
     #[test]

@@ -1,12 +1,12 @@
 :root {
   --bg: #0f1115; --panel: #161a21; --panel2: #1c212a; --border: #2a313c; --text: #e3e7ee; --muted: #8b95a5;
-  --accent: #d97757; --blue: #5b9cf5; --green: #4cc38a; --red: #ef5b5b; --yellow: #e5b454; --purple: #a98bf0;
+  --accent: #d97757; --blue: #5b9cf5; --green: #4cc38a; --red: #ef5b5b; --yellow: #e5b454; --purple: #a98bf0; --src-otlp: #4fc1d1; --src-proxy: #a98bf0;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --gutter: 34px; --column: 300px; --gap: 8px; --cell: 240px; --font: 12.5px; --line: 18px;
 }
 @media (prefers-color-scheme: light) {
   :root { --bg: #f5f6f8; --panel: #fff; --panel2: #f0f2f5; --border: #dde1e7; --text: #1d232c; --muted: #5d6675;
-    --accent: #b04d2b; --blue: #2b6bcb; --green: #1c7d4f; --red: #c93636; --yellow: #8a6100; --purple: #7450c9; }
+    --accent: #b04d2b; --blue: #2b6bcb; --green: #1c7d4f; --red: #c93636; --yellow: #8a6100; --purple: #7450c9; --src-otlp: #0f6f7d; --src-proxy: #6a45c4; }
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -75,6 +75,10 @@ input[type=checkbox] { accent-color: var(--blue); margin: 0; }
 .agent { flex: none; display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 6px; font: 600 11px/1 var(--mono); color: var(--ag); border: 1px solid var(--ag); }
 .agent.a-claude { --ag: var(--accent); font-size: 14px; } .agent.a-codex { --ag: var(--text); font-size: 9px; letter-spacing: -1px; } .agent.a-gemini { --ag: var(--blue); }
 .agent.a-other { --ag: var(--purple); } .agent.a-unknown { --ag: var(--muted); border-style: dashed; }
+/* Where a session was recorded, coloured as in the inspector's list. */
+.src { flex: none; display: inline-block; padding: 0 4px; font: 700 8.5px/13px var(--mono); border-radius: 3px; color: var(--sc); background: color-mix(in srgb, var(--sc) 18%, var(--panel)); }
+.src.src-telemetry { --sc: var(--src-otlp); } .src.src-proxy { --sc: var(--src-proxy); }
+.src.src-both { color: var(--text); background: linear-gradient(90deg, color-mix(in srgb, var(--src-otlp) 45%, var(--panel)) 50%, color-mix(in srgb, var(--src-proxy) 45%, var(--panel)) 50%); }
 .msg { padding: 40px 20px; max-width: 620px; margin: 0 auto; color: var(--muted); line-height: 1.6; } .msg h2 { color: var(--text); font-size: 17px; }
 
 #panel { flex: 0 0 clamp(340px, 32vw, 620px); min-width: 0; overflow: auto; background: var(--panel); border-left: 1px solid var(--border); padding: 0 14px 30px; }

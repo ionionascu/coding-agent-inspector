@@ -672,8 +672,9 @@ fn unique(keys: impl Iterator<Item = String>) -> Vec<String> {
 /// sorted by serde_json, so equal values give equal text. FNV-1a keeps the value stable across
 /// builds, because summaries are saved to disk.
 ///
-/// The second value leaves out the text of thinking blocks, which Claude Code redacts in the bodies
-/// it logs (`<REDACTED>`, seen in Claude Code 2.1.356) but not in those it sends.
+/// The second value leaves out what Claude Code changes in the bodies it logs but not in those it
+/// sends (both seen in Claude Code 2.1.356): the text of thinking blocks (`<REDACTED>`), and lists
+/// and objects nested deep in a message, such as the schema of a tool it adds (`NOT_LOGGED`).
 fn request_fingerprints(p: &Value) -> (String, String) {
     let mut key = json!([
         p.get("model"),
@@ -699,12 +700,32 @@ fn request_fingerprints(p: &Value) -> (String, String) {
             redacted |= o.remove(text).is_some();
         }
     }
+    redacted |= cut_as_logged(&mut key[3], 1);
     let wording = if redacted {
         fnv64(key.to_string().as_bytes())
     } else {
         whole.clone()
     };
     (whole, wording)
+}
+
+/// What Claude Code logs in place of a list or object `LOGGED_DEPTH` levels into a body's messages.
+const NOT_LOGGED: &str = "[account memory text not recorded]";
+const LOGGED_DEPTH: usize = 10;
+
+/// Cuts a value `depth` levels into a request body as Claude Code does in its log; whether it did.
+fn cut_as_logged(v: &mut Value, depth: usize) -> bool {
+    if depth == LOGGED_DEPTH && (v.is_array() || v.is_object()) {
+        *v = NOT_LOGGED.into();
+        return true;
+    }
+    // Every child is visited: no short circuit.
+    let cut = |any: bool, x: &mut Value| cut_as_logged(x, depth + 1) | any;
+    match v {
+        Value::Array(a) => a.iter_mut().fold(false, cut),
+        Value::Object(o) => o.values_mut().fold(false, cut),
+        _ => false,
+    }
 }
 
 fn response_summary(p: &Value) -> Value {
@@ -1728,6 +1749,34 @@ mod tests {
             *other.pointer_mut(at).unwrap() = v;
             assert_ne!(wording(&sent), wording(&other), "{at}");
         }
+    }
+
+    #[test]
+    fn wording_is_the_same_where_the_log_cut_a_deeply_nested_schema() {
+        // A tool Claude Code adds in a system message, whose schema it logs only in part.
+        let wording = |b: &Value| summarize("api_request_body", b.clone())["wording"].clone();
+        let of = |container: Value| {
+            request(json!([
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": [{"type": "tool_addition", "tool": {"type": "tool_definition", "definition": {
+                    "name": "update", "input_schema": {"type": "object", "properties": {"container": container}}}}}]},
+            ]))
+        };
+        let sent = of(
+            json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
+        );
+        let logged =
+            of(json!({"type": "object", "properties": NOT_LOGGED, "required": NOT_LOGGED}));
+        assert_ne!(fp(&sent), fp(&logged));
+        assert_eq!(wording(&sent), wording(&logged));
+        // What the log holds whole still tells two requests apart.
+        let other = of(
+            json!({"type": "array", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
+        );
+        assert_ne!(wording(&sent), wording(&other));
+        // Nothing cut: the whole request, as before.
+        let flat = request(json!([{"role": "user", "content": "hi"}]));
+        assert_eq!(wording(&flat), json!(fp(&flat)));
     }
 
     // ---------- response summaries ----------

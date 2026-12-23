@@ -4,7 +4,7 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -429,6 +429,11 @@ fn provider(answer: impl Fn(&str, &[u8]) -> Vec<Do> + Send + Sync + 'static) -> 
                         }
                     }
                 }
+                // Closing with bytes unread resets the connection, which can discard what was just
+                // sent (on Windows): end the answer, then read until the other side closes too.
+                let _ = s.shutdown(Shutdown::Write);
+                let _ = s.set_read_timeout(Some(WAIT));
+                while matches!(s.read(&mut b), Ok(1..)) {}
             });
         }
     });
@@ -1905,6 +1910,24 @@ fn frame(text: &str) -> Vec<u8> {
     b
 }
 const OPEN: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+
+/// Of the stand-in itself: a reset would discard, on Windows, what it sent last before the relay
+/// read it.
+#[test]
+fn the_provider_closes_without_a_reset_when_it_left_something_unread() {
+    let p = provider(|_, _| {
+        vec![
+            Do::Send(OPEN.to_vec()),
+            Do::Hold,
+            Do::Send(b"still here".to_vec()),
+        ]
+    });
+    let mut w = raw_websocket(p.port);
+    w.s.write_all(&frame("never read")).unwrap();
+    p.go.send(()).unwrap();
+    w.s.read_to_end(&mut w.raw).expect("an end, not a reset");
+    assert!(w.raw.ends_with(b"still here"));
+}
 
 #[test]
 fn a_websocket_that_can_t_be_read_passes_on_and_its_calls_are_said_missing() {

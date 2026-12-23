@@ -847,6 +847,79 @@ async fn a_call_that_may_be_a_repeat_gives_a_question_no_tool_result() {
 }
 
 #[tokio::test]
+async fn the_evidence_says_what_recorded_a_session_and_names_its_agent_as_telemetry_does() {
+    let dir = Dir::new();
+    let relayed = |id: &str, name: &str, seq: i64, resource: Value| {
+        let mut e = event(
+            id,
+            name,
+            seq,
+            json!({"inspector.source": "proxy", "model": "m", "unsaved_records": 2, "error": "/Users/me/data: disk full"}),
+        );
+        e["resource"] = resource;
+        e
+    };
+    let named = || json!({"service.name": "codex-tui", "service.version": "9"});
+    let own = |id: &str, seq: i64| event(id, "api_request", seq, json!({"model": "m"}));
+    // The proxy's events come first, and one of them names no agent.
+    dir.session(
+        "both",
+        &[
+            relayed("both", "api_request", 1, json!({})),
+            relayed("both", "api_request", 2, named()),
+            own("both", 3),
+            relayed("both", "proxy_gap", 4, named()),
+        ],
+    );
+    dir.session(
+        "proxy",
+        &[
+            relayed("proxy", "api_request", 1, json!({})),
+            relayed("proxy", "api_request", 2, named()),
+        ],
+    );
+    dir.session("otel", &[own("otel", 1)]);
+    let srv = Server::start(&dir, &[], &[]);
+    let cell = async |id: &str, after: Value| {
+        let ask = json!({"cells": [{"column": 0, "session": id, "whole": true, "calls": [], "after": after}]});
+        let (status, v) = srv.post("/api/details", &ask).await;
+        assert_eq!(status, 200, "{v}");
+        v["cells"][0].clone()
+    };
+    // Asked often: the answer must not depend on the order of a hash map.
+    for _ in 0..12 {
+        for (id, agent, version, by) in [
+            ("both", "my-agent", "1.2.3", "telemetry and the proxy"),
+            ("proxy", "codex-tui", "9", "the proxy alone"),
+            ("otel", "my-agent", "1.2.3", "telemetry alone"),
+        ] {
+            let c = cell(id, json!([])).await;
+            assert_eq!(
+                (&c["agent"], &c["agent_version"], &c["recorded_by"]),
+                (&json!(agent), &json!(version), &json!(by)),
+                "{id}"
+            );
+        }
+    }
+    // A gap in the recording is told, without the error, which can name a folder.
+    let s = srv.json("/api/sessions/both").await;
+    let c = cell("both", json!([s["events"][3]["at"]])).await;
+    assert_eq!(
+        c["after_last_request"],
+        json!([{"event": "recording_gap", "facts": {"unsaved_records": 2}}])
+    );
+    let list = srv.json("/api/sessions").await;
+    let mut sources: Vec<_> = list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["source"].as_str().unwrap())
+        .collect();
+    sources.sort();
+    assert_eq!(sources, ["both", "proxy", "telemetry"]);
+}
+
+#[tokio::test]
 async fn a_hidden_prompt_is_read_from_the_request_that_carried_it() {
     let dir = Dir::new();
     dir.body(

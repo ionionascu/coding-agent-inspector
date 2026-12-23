@@ -283,16 +283,29 @@ const Relay = (() => {
     return { ...e, name: call ? 'tool_decision' : 'tool_result', ts_ms: call ? e.ts_ms : e.ts_ms - 1, attrs, src: 'proxy', reported: true, relayed: e,
       ...(maybe && { maybe }), remake: (_, p) => reportedTool(p, ids, maybe) };
   }
+  // What Claude Code asks beside its work, by the name its telemetry gives it: the proxy sees the
+  // request, not the name. A suggestion says what it is. A title is asked for without tools, from the
+  // text of the session, and answered as {"title": "…"} (both seen in Claude Code 2.1.356).
+  // Any other request keeps no name: null.
+  function purposeOf(p) {
+    const s = p.req?.summary, a = p.req?.attrs;
+    if (!s || a.agent_id || a.query_source != null || !/^claude[-_ ]?code/i.test(p.req.resource?.['service.name'] ?? '')) return null;
+    const asked = String(s.last_user_text ?? '').trimStart();
+    if (asked.startsWith('[SUGGESTION MODE:')) return 'prompt_suggestion';
+    if (!s.n_tools && (/^(<tools-used-before-summary>[^<]*<\/tools-used-before-summary>\s*)?<session>/.test(asked) || /^\s*\{\s*"title"\s*:/.test(p.resp?.summary?.text ?? ''))) return 'generate_session_title';
+    return null;
+  }
   // The prompts the requests of the main agent add, when no telemetry logs any: a request that
-  // ends in a text of yours and gives no tool result. Claude Code asks for a title and the like
-  // without tools: where the agent has tools, a request without them is none of yours.
-  function readPrompts(calls) {
-    const own = calls.filter(p => p.req && !p.req.attrs.agent_id && p.req.attrs.query_source == null);
+  // ends in a text of yours and gives no tool result. One that adds only a reminder (a background
+  // task's end, say) has none. Claude Code asks for a title and the like, or whether there is quota
+  // left, without tools: where the agent has tools, a request without them is none of yours.
+  function readPrompts(calls, purposes) {
+    const own = calls.filter(p => p.req && !p.req.attrs.agent_id && p.req.attrs.query_source == null && !purposes.has(p.id));
     const armed = own.some(p => p.req.summary?.n_tools > 0), out = [];
     let last = null;
     for (const { req } of own.sort((x, y) => x.req.ts_ms - y.req.ts_ms || x.req.id - y.req.id)) {
       const s = req.summary;
-      if (!s?.last_user_text || s.last_user_tool_results || (armed && !s.n_tools)) continue;
+      if (!s?.last_user_text || s.last_user_tool_results || (armed && !s.n_tools) || /^\s*<system-reminder>/.test(s.last_user_text)) continue;
       const k = JSON.stringify([s.n_messages, s.previous_message_id, s.anchor]);
       if (k === last) continue;   // sent again
       last = k;
@@ -335,6 +348,8 @@ const Relay = (() => {
       for (const s of o.spans) to.set(s, { ...s, attrs: { ...s.attrs, ...ids } });
     }
     const maybeOf = new Map([...maybe].map(([p, o]) => [p.id, o.rq]));
+    // Those telemetry names no purpose of, as it logged nothing of the call.
+    const purposes = new Map(rest.filter(p => !pairs.has(p)).map(p => [p.id, purposeOf(p)]).filter(([, q]) => q));
 
     const ran = new Set();
     for (const e of events) {
@@ -353,9 +368,12 @@ const Relay = (() => {
         continue;
       }
       if (of) apart.push({ ...e, src: 'proxy', maybe: of, relayed: e, remake: (_, p) => ({ ...p, src: 'proxy', maybe: of, relayed: p }) });
-      else out.push({ ...e, src: 'proxy', relayed: e, remake: (_, p) => ({ ...p, src: 'proxy', relayed: p }) });
+      else {
+        const q = purposes.get(e.attrs.request_body_id), alone = p => ({ ...p, ...(q && { attrs: { ...p.attrs, query_source: q } }), src: 'proxy', relayed: p });
+        out.push({ ...alone(e), remake: (_, p) => alone(p) });
+      }
     }
-    if (!events.some(e => !isRelayed(e) && e.name === 'user_prompt')) out.push(...readPrompts(calls.filter(p => !maybe.has(p))));
+    if (!events.some(e => !isRelayed(e) && e.name === 'user_prompt')) out.push(...readPrompts(calls.filter(p => !maybe.has(p)), purposes));
     out.sort((x, y) => x.ts_ms - y.ts_ms || (x.seq ?? 0) - (y.seq ?? 0) || x.id - y.id);
     return { events: out, maybe: apart, report: reportOf(events, calls, pairs, maybe, diffs, logged, theirs) };
   }
