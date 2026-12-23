@@ -34,7 +34,7 @@ Give Claude a prompt and its session appears in the page. For Codex, run `~/codi
     <td valign="top"><a href="docs/images/session-flow.png"><img src="docs/images/session-flow.png" width="400" alt="Session flow, top to bottom: three general-purpose subagents in their own lanes beside Claude Code, joining at one result block."></a><br><sub><b>Flow:</b> what happened when, with parallel subagents in lanes side by side.</sub></td>
   </tr>
   <tr>
-    <td valign="top"><a href="docs/images/session-list.png"><img src="docs/images/session-list.png" width="400" alt="Session list with a Claude Code and a Codex session, both expanded: every row is tagged with the model call it belongs to, and the Codex session shows its model calls and the subagent it spawned."></a><br><sub><b>Session list:</b> every prompt, model call and tool call, with tokens, cost, duration and the call each belongs to.</sub></td>
+    <td valign="top"><a href="docs/images/session-list.png"><img src="docs/images/session-list.png" width="400" alt="Session list with Claude Code and Codex sessions: every row is tagged with the model call it belongs to, and a label under each agent's mark says where the session was recorded, OTLP, PROXY or BOTH."></a><br><sub><b>Session list:</b> every prompt, model call and tool call, with tokens, cost, duration and the call each belongs to, recorded from telemetry, the proxy or both.</sub></td>
     <td valign="top"><a href="docs/images/session-graph-codex.png"><img src="docs/images/session-graph-codex.png" width="400" alt="Session graph of a Codex session: Codex, its GPT model, its tools and a boundary_review subagent."></a><br><sub><b>Codex:</b> the same views for Codex, here with a reviewer subagent.</sub></td>
   </tr>
   <tr>

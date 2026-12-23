@@ -101,6 +101,10 @@ Otherwise the call starts a session of its own. Give two runs that open with the
 
 ## What you see
 
+![Details of a Codex model call that telemetry and the proxy both recorded. The Overview opens with a box, Joined from telemetry and the proxy: the bodies and how the call ended (complete) come from the proxy, the tokens from telemetry, and the cost was not logged. It was sent over a WebSocket. Below are the call's tokens, the spawn_agent call it asked for, its response text and your prompt, and beside Overview are the Request, Response and Raw JSON tabs.](images/session-proxy.png)
+
+*A **Codex** call seen by both. The box at the top says which source each fact comes from. The **Request** and **Response** tabs are there only because of the proxy: Codex logs no bodies.*
+
 Each session with recorded calls has a **Capture** line above its rows. Open it for how many calls each source saw, how they ended, how the session was found, which upstream and API were used, gaps, and where the two sources disagree.
 
 - **proxy only** / **telemetry only**: just one of the two has this call.
