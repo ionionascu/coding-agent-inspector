@@ -452,8 +452,9 @@ fn whole(status: &str, headers: &str, body: &[u8]) -> Vec<Do> {
 fn chunk(b: &[u8]) -> Vec<u8> {
     [format!("{:x}\r\n", b.len()).as_bytes(), b, b"\r\n"].concat()
 }
+/// Says that the connection closes, as it does: the relay would else send its next call down it.
 fn stream_head(extra: &str) -> Vec<u8> {
-    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n{extra}\r\n").into_bytes()
+    format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n{extra}\r\n").into_bytes()
 }
 fn sse(events: &[Value]) -> Vec<u8> {
     events
