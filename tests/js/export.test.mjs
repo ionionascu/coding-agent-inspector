@@ -824,6 +824,50 @@ test('compactions, finished subagents, hidden prompts and tool calls whose model
   assert.deepEqual(out.session.totals.model_calls, 0);
 });
 
+// Shaped as Claude Code logs them in auto mode (2.1.339 to 2.1.357, see reviewed in rows.test.mjs):
+// a reviewer's block and a reviewer that could not answer are both a reject from config, and only
+// the classifier's fields tell them apart.
+test('a tool call keeps what auto mode\'s reviewer answered, the rule it cited and its permission mode, as logged', () => {
+  const FIELDS = ['decision', 'decision_source', 'classifier_verdict', 'classifier_category', 'permission_mode', 'status'];
+  const run = decisions => {
+    const { events, bodies } = claudeSession();
+    const asked = Object.keys(decisions).concat('asked').map(id => ({ type: 'tool_use', id, name: 'Bash', input: { command: 'ls' } }));
+    bodies['rq-rb1.response.json'].content = asked;
+    const out = exportSession({ sessionId: 'cc-1', provenance: () => ({ sinks: { tools: ['Bash'] } }), dataDir: dataDir({ 'cc-1': [
+      ...events.filter(e => e.attrs.tool_use_id !== 'tu1').map(e => (e.name === 'api_response_body' && e.attrs.request_body_id === 'rb1'
+        ? { ...e, summary: { ...e.summary, tool_uses: asked.map(b => ({ id: b.id, name: b.name })) } } : e)),
+      ...Object.entries(decisions).map(([id, a]) => cc('tool_decision', { tool_name: 'Bash', tool_use_id: id, request_id: 'rq-rb1', source: 'config', ...a }, T(4))),
+    ] }, bodies) });
+    return { out, tools: Object.fromEntries(callOf(out, 1).tool_calls.map(t => [t.tool_use_id, t])) };
+  };
+  const auto = { permission_mode: 'auto' };
+  const { out, tools } = run({
+    block: { ...auto, decision: 'reject', classifier_verdict: 'block', classifier_category: 'unauthorized_access' },
+    norule: { ...auto, decision: 'reject', classifier_verdict: 'block' },
+    unavailable: { ...auto, decision: 'reject', classifier_verdict: 'unavailable' },
+    noverdict: { ...auto, decision: 'reject', classifier_verdict: 'no_verdict' },
+    allow: { ...auto, decision: 'accept', classifier_verdict: 'allow' },
+    user: { ...auto, decision: 'reject', source: 'user_reject' },
+    older: { decision: 'reject' },
+  });
+  assert.deepEqual(Object.fromEntries(Object.entries(tools).map(([id, t]) => [id, FIELDS.map(k => t[k])])), {
+    block: ['reject', 'config', 'block', 'unauthorized_access', 'auto', 'rejected'],
+    norule: ['reject', 'config', 'block', undefined, 'auto', 'rejected'],
+    unavailable: ['reject', 'config', 'unavailable', undefined, 'auto', 'rejected'],
+    noverdict: ['reject', 'config', 'no_verdict', undefined, 'auto', 'rejected'],
+    allow: ['accept', 'config', 'allow', undefined, 'auto', 'no_result'],
+    user: ['reject', 'user_reject', undefined, undefined, 'auto', 'rejected'],
+    older: ['reject', 'config', undefined, undefined, undefined, 'rejected'],
+    // Only its response lists it: no decision, so none of its fields.
+    asked: [undefined, undefined, undefined, undefined, undefined, 'unknown'],
+  });
+  // What was not logged is left out, not written as null.
+  assert.ok(!['classifier_verdict', 'classifier_category', 'permission_mode'].some(k => k in tools.older || k in tools.asked));
+  assert.ok(out.notes.some(n => /^classifier_verdict is what auto mode's reviewer/.test(n)));
+  // Without any verdict, nothing to explain.
+  assert.ok(!run({ user: { ...auto, decision: 'reject', source: 'user_reject' } }).out.notes.some(n => /classifier_verdict/.test(n)));
+});
+
 // ------------------------------------------------------------------ calls the proxy recorded
 // One Codex session as the proxy recorded it, beside its telemetry when `tel`.
 function proxied({ tel = false, edit = x => x } = {}) {

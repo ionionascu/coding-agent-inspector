@@ -680,6 +680,7 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
   else if (isCodex) notes.push('Codex logs no request or response bodies: a model call shows its model, tokens, the text the agent answered and the tool calls it made (with their arguments and output). Codex logs no cost.');
   else if (agent.cls === 'claude' || !s.capture) notes.push('Thinking text is redacted by Claude Code: thinking blocks are kept only as markers.');
   notes.push('Tool results reach the model in the next request of the same agent (tool_result blocks); tool_calls under each call tell how each requested tool ran.');
+  if ([...toolRows.keys()].some(t => t.classifier_verdict)) notes.push('classifier_verdict is what auto mode\'s reviewer (Claude Code\'s permission classifier) answered for a tool call, as Claude Code logged it: only "block" is a refusal by the reviewer, with the rule it cited in classifier_category when one was logged (a check that failed partway can also be logged as a block). With "unavailable" or "no_verdict" it gave no usable verdict and Claude Code denied the call for that reason. A call without the field has no logged verdict, which does not say whether it was reviewed.');
   if (streamGaps) notes.push(`${streamGaps} response(s) saved as their event stream have content block indices with a gap (stream_integrity): the inspector found it, neither the API nor Claude Code logged it. Every block observed is in the response; why the indices are discontinuous is not known.`);
   if (calls.some(c => !c.item.request.body_available) && !isCodex) notes.push('Some calls have no request body: raw bodies were not captured for them (OTEL_LOG_RAW_API_BODIES), so only what the events record is shown.');
 
@@ -881,6 +882,11 @@ function toolCall(r, isCodex) {
     // Its id: a span may name it by gen_ai.tool.call.id alone, and a call only its response lists has no event.
     tool_use_id: a.tool_use_id || (r.key.startsWith('tool:') ? r.key.slice(5) : undefined), name: v.tool || a.tool_name, time: iso(r.ts), input, reported_by_agent: r.reported || undefined,
     decision: d ? (d.raw?.attrs?.decision ?? d.attrs.decision) : undefined, decision_source: d ? (d.attrs.source ?? d.attrs.decision_source) : undefined,
+    // As its decision logged them, never inferred: what auto mode's reviewer (the permission classifier)
+    // answered, the rule it cited, and the permission mode the call was checked in (Claude Code
+    // 2.1.301 or later). Two rejections from config differ only here.
+    classifier_verdict: d?.attrs?.classifier_verdict || undefined, classifier_category: d?.attrs?.classifier_category || undefined,
+    permission_mode: d?.attrs?.permission_mode || undefined,
     status, error: status === 'failed' ? (a.error ?? undefined) : undefined,
     no_result_reason: status === 'no_result' ? v.l2.replace(/^.*?∅ /, '') : undefined,
     status_reason: status === 'unknown' ? 'no tool_decision, tool_result or tool span names this call: only the response that asked for it lists it, so whether it ran, and with what input, is unknown' : undefined,
