@@ -5,14 +5,15 @@
 //! rules judged each call as a fixed word. The only text it sends is the question you typed and the
 //! questions and answers before it. Everything the model reads of a session comes from the capture.
 
-use crate::capture::{Capture, Stored, built_in_command, hidden_prompt, your_prompt};
+use crate::capture::{Capture, Stored, built_in_command, hidden_prompt, source, your_prompt};
 use coding_agent_inspector::codex;
 use coding_agent_inspector::explain::{Inputs, clip};
 use coding_agent_inspector::model::Event;
 use coding_agent_inspector::provenance::executed_input;
+use coding_agent_inspector::proxy;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Limits on a request of the page.
@@ -29,8 +30,8 @@ const TEXT_CAPS: [usize; 7] = [20_000, 8_000, 3_000, 1_200, 500, 200, 80];
 const MAX_TOKENS: u64 = 16_000;
 
 const SYSTEM_PROMPT: &str = "\
-You help a developer or researcher compare sessions of AI coding agents, captured from their \
-telemetry and shown side by side in a local viewer. Each session is a column (A, B, C, D). A \
+You help a developer or researcher compare sessions of AI coding agents, captured on their \
+computer and shown side by side in a local viewer. Each session is a column (A, B, C, D). A \
 request is one model call of a session: what it was given, what the model answered, the tools it \
 asked for and what they returned. Requests are named by column and number, such as \"A #3\".
 
@@ -47,7 +48,16 @@ the model asked for proposed_input, executed_input ran, and the outcome and resu
 executed_input. Its values named in executed_input_not_whole are known in part or not at all. \
 tool_calls_of_missing_requests ran, or were refused, but the request that asked for each was not \
 captured: the request they are listed with did not ask for them, it is only the next one captured \
-of the same agent. Sessions may differ in \
+of the same agent.
+
+recorded_by says how a session was captured: by the agent's own telemetry, by a proxy that saw only \
+its model calls, or by both. The proxy sees no approvals or rejections, no cost, no run time of a \
+tool and nothing an agent ran inside one tool call, and knows a tool call failed only when the \
+agent told its model so. When sessions were recorded differently, a fact missing from one, or fewer \
+tool calls or failures in it, can come from the recording alone: do not call it a difference in what \
+the agents did. A recording_gap means that the proxy could not save some calls at that point.
+
+Sessions may differ in \
 model, agent, prompt or all three: do not credit a difference to one of them when another could \
 explain it as well. Texts marked as cut were shortened to fit, and \"calls_left_out\" counts \
 requests not included: when the answer may depend on what is missing, say so. Say when the \
@@ -74,6 +84,7 @@ pub enum Outcome {
     Superseded,
     Exited,
     Waiting,
+    EndUnknown,
     Ok,
     Failed,
     Rejected,
@@ -136,6 +147,9 @@ impl Outcome {
             Outcome::Superseded => "no response logged: a later call has already ended",
             Outcome::Exited => "no end logged before the session exited",
             Outcome::Waiting => "no response logged yet",
+            Outcome::EndUnknown => {
+                "how it ended is not known: the inspector stopped, or lost the connection, before it did"
+            }
             Outcome::Ok => "succeeded",
             Outcome::Failed => "failed",
             Outcome::Rejected => "rejected: it never ran",
@@ -187,6 +201,10 @@ pub struct Cell {
     /// And the tool calls there whose own request was not captured.
     #[serde(default)]
     pub strays: Vec<Tool>,
+    /// The events of its session's calls that are possibly ones telemetry logged too, by where they
+    /// are stored: no evidence, so no tool's result is read from them.
+    #[serde(default)]
+    pub apart: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -231,8 +249,16 @@ fn number(e: &Event, k: &str) -> Option<Value> {
 /// An event the inspector gives no meaning to (an agent of your own may log its verdict in one) or
 /// a compaction, by its name and facts: not who you are, or where in the telemetry it stands.
 fn other_event(e: &Event) -> Option<Value> {
+    if e.name == proxy::GAP {
+        // Not its error, which can name a folder of yours.
+        return Some(
+            json!({"event": "recording_gap", "facts": {"unsaved_records": number(e, "unsaved_records")}}),
+        );
+    }
     if e.kind != "log"
         || e.name.starts_with("codex.")
+        // The tool calls the inspector's proxy notes: its own record, not the agent's.
+        || proxy::is_proxy(e)
         || e.is_body_event()
         || KNOWN_EVENTS.contains(&e.name.as_str())
     {
@@ -274,10 +300,28 @@ struct Session {
     names: HashMap<String, String>,
     by_at: HashMap<String, Stored>,
     results: HashMap<String, String>,
+    /// What recorded it, and what its agent calls itself: name and version.
+    recorded_by: &'static str,
+    agent: (Option<Value>, Option<Value>),
+}
+
+/// The name and version of the agent whose events these are, from one event that names it. The
+/// proxy can know an agent under another name than its telemetry gives, or not at all, so
+/// telemetry's word goes first.
+fn agent(events: &[Stored]) -> (Option<Value>, Option<Value>) {
+    let named = |relayed: bool| {
+        events
+            .iter()
+            .map(|s| &*s.event)
+            .find(|e| proxy::is_proxy(e) == relayed && e.resource.contains_key("service.name"))
+    };
+    let of = named(false).or_else(|| named(true)).map(|e| &e.resource);
+    let get = |k: &str| of.and_then(|r| r.get(k)).cloned();
+    (get("service.name"), get("service.version"))
 }
 
 impl Session {
-    fn open(capture: &Capture, id: &str) -> Result<Session, String> {
+    fn open(capture: &Capture, id: &str, apart: &HashSet<&str>) -> Result<Session, String> {
         let events = capture
             .events(id)
             .map_err(|e| format!("could not read session {id}: {e}"))?;
@@ -287,7 +331,13 @@ impl Session {
         Ok(Session {
             id: id.to_string(),
             names: codex::agent_names(events.iter().map(|s| &*s.event)),
-            results: capture.results(&events),
+            results: capture.results(&events, apart),
+            recorded_by: match source(events.iter().map(|s| &*s.event)) {
+                "both" => "telemetry and the proxy",
+                "proxy" => "the proxy alone",
+                _ => "telemetry alone",
+            },
+            agent: agent(&events),
             by_at: events.into_iter().map(|s| (s.at.clone(), s)).collect(),
         })
     }
@@ -365,7 +415,10 @@ impl Session {
             }
             if let Some(err) = attr(e, "error").or_else(|| attr(e, "error.message")) {
                 let status = number(e, "status_code").map(|s| format!("{s} "));
-                errors.push(format!("{}{err}", status.unwrap_or_default()));
+                // The proxy's record of an error telemetry logged too says it again.
+                if errors.is_empty() || !proxy::is_proxy(e) {
+                    errors.push(format!("{}{err}", status.unwrap_or_default()));
+                }
             }
             let Some(d) = capture.digest(s) else {
                 put("answer", attr(e, "response").map(Into::into));
@@ -515,7 +568,9 @@ pub fn cells(capture: &Capture, cells: &[Cell]) -> Result<Vec<Value>, String> {
     let mut out = vec![];
     for c in cells {
         if !sessions.contains_key(c.session.as_str()) {
-            sessions.insert(&c.session, Session::open(capture, &c.session)?);
+            let own = cells.iter().filter(|x| x.session == c.session);
+            let apart = own.flat_map(|x| &x.apart).map(String::as_str).collect();
+            sessions.insert(&c.session, Session::open(capture, &c.session, &apart)?);
         }
         let s = &sessions[c.session.as_str()];
         let calls = c
@@ -523,15 +578,14 @@ pub fn cells(capture: &Capture, cells: &[Cell]) -> Result<Vec<Value>, String> {
             .iter()
             .map(|x| s.call(capture, x))
             .collect::<Result<Vec<_>, _>>()?;
-        let resource = s.by_at.values().next().map(|x| &x.event.resource);
         let after = s.stored(&c.after)?;
         let unanswered: Vec<&str> = after.iter().filter_map(|x| your_prompt(&x.event)).collect();
         let after: Vec<Value> = after.iter().filter_map(|x| other_event(&x.event)).collect();
-        let of = |k: &str| resource.and_then(|r| r.get(k)).cloned();
         let mut cell = json!({
             "column": char::from(b'A' + c.column.min(25)).to_string(),
-            "agent": of("service.name"),
-            "agent_version": of("service.version"),
+            "agent": s.agent.0,
+            "agent_version": s.agent.1,
+            "recorded_by": s.recorded_by,
             "whole_session": c.whole,
             "requests": calls,
             "after_last_request": after,
@@ -674,6 +728,7 @@ mod tests {
             calls: vec![],
             after: vec![],
             strays: vec![],
+            apart: vec![],
         }
     }
     fn ask(cells: Vec<Cell>, question: &str, before: Vec<Turn>) -> Ask {
@@ -831,6 +886,7 @@ mod tests {
             "superseded",
             "exited",
             "waiting",
+            "end_unknown",
             "ok",
             "failed",
             "rejected",

@@ -792,6 +792,134 @@ async fn sessions_that_share_a_file_do_not_reach_each_others_questions() {
 }
 
 #[tokio::test]
+async fn a_call_that_may_be_a_repeat_gives_a_question_no_tool_result() {
+    let dir = Dir::new();
+    let result = |text: &str| json!({"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": text}]}]});
+    dir.body("apart.json", &result("told by the ambiguous call"));
+    dir.body("own.json", &result("told by its own call"));
+    let body = |seq: i64, id: &str| {
+        with_body(
+            event(
+                "s",
+                "api_request_body",
+                seq,
+                json!({"model": "m", "request_body_id": id}),
+            ),
+            &format!("{id}.json"),
+        )
+    };
+    let tool = json!({"tool_use_id": "t1", "tool_name": "Bash", "decision": "accept"});
+    dir.session(
+        "s",
+        &[
+            event("s", "tool_decision", 1, tool),
+            body(2, "apart"),
+            body(3, "own"),
+        ],
+    );
+    let reply = json!({"model": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}], "usage": {}});
+    let (base, seen) = fake_api(vec![(200, reply.clone()), (200, reply)]).await;
+    let env = [
+        ("INSPECTOR_ANTHROPIC_API_KEY", KEY),
+        ("INSPECTOR_ANTHROPIC_BASE_URL", base.as_str()),
+    ];
+    let srv = Server::start(&dir, &[], &env);
+    let s = srv.json("/api/sessions/s").await;
+    let at = |i: usize| s["events"][i]["at"].clone();
+    // Two cells of the session: what one of them names holds for both.
+    let ask = |apart: Value| {
+        let tools = json!([{"id": "t1", "at": [at(0)], "outcome": "ok"}]);
+        json!({"cells": [{"column": 0, "session": "s", "calls": [{"tag": 1, "at": [], "outcome": "completed", "tools": tools}]},
+            {"column": 0, "session": "s", "calls": [], "apart": apart}]})
+    };
+    for apart in [json!([]), json!([at(1)])] {
+        let (status, v) = srv.post("/api/ask", &ask(apart)).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let seen = seen.lock().unwrap();
+    let sent = |i: usize| seen[i].1.to_string();
+    assert!(sent(0).contains("told by the ambiguous call"));
+    assert!(
+        sent(1).contains("told by its own call") && !sent(1).contains("ambiguous"),
+        "{}",
+        sent(1)
+    );
+}
+
+#[tokio::test]
+async fn the_evidence_says_what_recorded_a_session_and_names_its_agent_as_telemetry_does() {
+    let dir = Dir::new();
+    let relayed = |id: &str, name: &str, seq: i64, resource: Value| {
+        let mut e = event(
+            id,
+            name,
+            seq,
+            json!({"inspector.source": "proxy", "model": "m", "unsaved_records": 2, "error": "/Users/me/data: disk full"}),
+        );
+        e["resource"] = resource;
+        e
+    };
+    let named = || json!({"service.name": "codex-tui", "service.version": "9"});
+    let own = |id: &str, seq: i64| event(id, "api_request", seq, json!({"model": "m"}));
+    // The proxy's events come first, and one of them names no agent.
+    dir.session(
+        "both",
+        &[
+            relayed("both", "api_request", 1, json!({})),
+            relayed("both", "api_request", 2, named()),
+            own("both", 3),
+            relayed("both", "proxy_gap", 4, named()),
+        ],
+    );
+    dir.session(
+        "proxy",
+        &[
+            relayed("proxy", "api_request", 1, json!({})),
+            relayed("proxy", "api_request", 2, named()),
+        ],
+    );
+    dir.session("otel", &[own("otel", 1)]);
+    let srv = Server::start(&dir, &[], &[]);
+    let cell = async |id: &str, after: Value| {
+        let ask = json!({"cells": [{"column": 0, "session": id, "whole": true, "calls": [], "after": after}]});
+        let (status, v) = srv.post("/api/details", &ask).await;
+        assert_eq!(status, 200, "{v}");
+        v["cells"][0].clone()
+    };
+    // Asked often: the answer must not depend on the order of a hash map.
+    for _ in 0..12 {
+        for (id, agent, version, by) in [
+            ("both", "my-agent", "1.2.3", "telemetry and the proxy"),
+            ("proxy", "codex-tui", "9", "the proxy alone"),
+            ("otel", "my-agent", "1.2.3", "telemetry alone"),
+        ] {
+            let c = cell(id, json!([])).await;
+            assert_eq!(
+                (&c["agent"], &c["agent_version"], &c["recorded_by"]),
+                (&json!(agent), &json!(version), &json!(by)),
+                "{id}"
+            );
+        }
+    }
+    // A gap in the recording is told, without the error, which can name a folder.
+    let s = srv.json("/api/sessions/both").await;
+    let c = cell("both", json!([s["events"][3]["at"]])).await;
+    assert_eq!(
+        c["after_last_request"],
+        json!([{"event": "recording_gap", "facts": {"unsaved_records": 2}}])
+    );
+    let list = srv.json("/api/sessions").await;
+    let mut sources: Vec<_> = list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["source"].as_str().unwrap())
+        .collect();
+    sources.sort();
+    assert_eq!(sources, ["both", "proxy", "telemetry"]);
+}
+
+#[tokio::test]
 async fn a_hidden_prompt_is_read_from_the_request_that_carried_it() {
     let dir = Dir::new();
     dir.body(

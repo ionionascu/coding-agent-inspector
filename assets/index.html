@@ -9,11 +9,12 @@
   --bg: #0f1115; --panel: #161a21; --panel2: #1c212a; --border: #2a313c; --text: #e3e7ee;
   --muted: #8b95a5; --accent: #d97757; --accent-text: #f0a080; --blue: #5b9cf5; --green: #4cc38a; --red: #ef5b5b;
   --yellow: #e5b454; --purple: #a98bf0; --cyan: #4fc1d1; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --src-otlp: var(--cyan); --src-proxy: var(--purple);   /* a session's source label */
   --you: var(--blue); --you-ink: #0f1115;   /* the You icon: the only filled one, and the glyph on it */
 }
 @media (prefers-color-scheme: light) {
   :root { --bg: #f5f6f8; --panel: #fff; --panel2: #f0f2f5; --border: #dde1e7; --text: #1d232c; --muted: #66707f; --accent-text: #a8482a;
-    --you: #2f74d8; --you-ink: #fff; }
+    --src-otlp: #0f6f7d; --src-proxy: #6a45c4; --you: #2f74d8; --you-ink: #fff; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -49,6 +50,11 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .agent.a-claude { --ag: var(--accent); font-size: 15px; } .agent.a-codex { --ag: var(--text); font-size: 10px; letter-spacing: -1px; }
 .agent.a-gemini { --ag: var(--blue); font-size: 13px; } .agent.a-other { --ag: var(--purple); }
 .agent.a-unknown { --ag: var(--muted); border-style: dashed; }
+/* Which record a session came from: one small label under the agent's mark, so it takes no width of its own. */
+.who { flex: none; display: grid; justify-items: center; gap: 3px; width: 30px; }
+.src { width: 100%; font: 700 8.5px/11px var(--mono); text-align: center; border-radius: 3px; color: var(--sc); background: color-mix(in srgb, var(--sc) 18%, var(--panel)); }
+.src.src-telemetry { --sc: var(--src-otlp); } .src.src-proxy { --sc: var(--src-proxy); }
+.src.src-both { color: var(--text); background: linear-gradient(90deg, color-mix(in srgb, var(--src-otlp) 45%, var(--panel)) 50%, color-mix(in srgb, var(--src-proxy) 45%, var(--panel)) 50%); }
 .s-title .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .s-title .m { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .live { color: var(--green); font-size: 11px; margin-left: 6px; }
@@ -114,6 +120,8 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .s-totals .cutoff b, .s-totals .cutoff { color: var(--red); }
 .callout.cutoff .ct { color: var(--red); } .callout.stopped { border-left-color: var(--muted); } .callout.stopped .ct { color: var(--muted); }
 .s-totals .refused b, .s-totals .refused { color: var(--red); } .s-totals .fellback b, .s-totals .fellback { color: var(--yellow); }
+.callout.sources { border-left-color: var(--muted); }
+.capture { padding: 5px 12px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--border); } .capture summary { cursor: pointer; }
 .callout { border: 1px solid var(--border); border-left: 4px solid var(--red); border-radius: 6px; padding: 8px 10px; margin: 4px 0 12px; background: var(--panel); }
 .callout.fallback { border-left-color: var(--yellow); }
 /* A response stream whose block indices leave a gap: the inspector's finding, not an error the agent logged. */
@@ -441,6 +449,7 @@ body.route-flow #gStage, body.route-flow .graph-only, body:not(.route-flow) #fSt
 </section>
 
 <script src="/codex.js"></script>
+<script src="/proxy.js"></script>
 <script src="/graph.js"></script>
 <script src="/flow.js"></script>
 <script>
@@ -604,7 +613,12 @@ const TOOL_EVENTS = new Set(['tool_decision', 'tool_result']);
 function buildSession(s) {
   s.events.sort(cmpEv);
   // The events in the page's terms: Codex's are mapped onto Claude Code's (codex.js).
-  const evs = s.cevents = Codex.canonical(s.events, s.id, S.threadParent);
+  // What the proxy recorded of the same calls is joined with them (proxy.js). `maybe`: calls that
+  // are possibly one telemetry logged too, which get rows but count nowhere.
+  const joined = Relay.join(Codex.canonical(s.events, s.id, S.threadParent));
+  const evs = s.cevents = joined.events;
+  s.capture = joined.report;
+  s.source = Relay.sourceOf(s.events);
   const rq2rb = new Map();
   const logged = new Set();   // request ids of model calls recorded by a log event
   for (const e of evs) {
@@ -614,7 +628,7 @@ function buildSession(s) {
   // A call that ended early without a response body joins its request body's row (Graph.earlyEndBodies).
   for (const [rq, rb] of Graph.earlyEndBodies(evs)) if (!rq2rb.has(rq)) rq2rb.set(rq, rb);
   const rows = [], byKey = new Map();
-  for (const e of evs) {
+  for (const e of joined.maybe.length ? [...evs, ...joined.maybe] : evs) {
     const a = e.attrs || {};
     let key = null, type = null;
     const isSpan = e.kind === 'span';
@@ -663,6 +677,14 @@ function buildSession(s) {
     }
   }
   rows.sort((x, y) => x.ts - y.ts);
+  // Which record a model call was read from: 'both', 'proxy' or 'telemetry' (null without a proxy).
+  for (const r of rows) {
+    r.maybe = (r.proposal ? [r.proposal.resp] : r.events).find(e => e.maybe)?.maybe ?? null;
+    r.src = !s.capture || (r.type !== 'api' && r.type !== 'tool') ? null
+      : r.events.find(e => e.src === 'both') ? 'both' : r.events.every(e => e.src === 'proxy') ? 'proxy' : 'telemetry';
+    r.diff = r.events.flatMap(e => e.diff || []);
+    r.reported = r.events.length > 0 && r.events.every(e => e.reported);
+  }
   // The permission child of a tool span (claude_code.tool.blocked_on_user) names no call: found by
   // its parent span, it tells a call with no logged decision rejected, as the graph reads it
   // (rowRejected).
@@ -703,28 +725,31 @@ function buildSession(s) {
   const calls = [];
   for (const r of rows) {
     const req = r.type === 'api' && r.events.find(e => e.name === 'api_request_body' && e.kind === 'log');
-    if (!req) continue;
+    if (!req || r.maybe) continue;
     // Any other event of the call ends it, except a refusal the API retried on another model.
     // A Codex request that a later request of its thread interrupted is over too.
     const logged = r.events.some(e => e.name !== 'api_request_body' && !(e.name === 'api_refusal' && truthy(e.attrs.server_fallback_hop)));
     calls.push({ id: r.key, ts: req.ts_ms, sent: evKey(req), who: whoOf(req.attrs), qsrc: req.attrs.query_source, pos: Graph.convPos(req.summary),
       ended: logged || Codex.interrupted(req), logged, main: !req.attrs.agent_id && !req.attrs['agent.name'] && !req.rawName, model: req.attrs.model || req.summary?.model,
-      fp: req.summary?.fingerprint });
+      fp: req.summary?.fingerprint, watched: !!req.relayed });
     // The request as linkRows pairs a call sent again with the call that resent it.
     r.req = { ts: req.ts_ms, sent: evKey(req), who: whoOf(req.attrs), qsrc: req.attrs.query_source || '', fp: req.summary?.fingerprint || null };
   }
-  const gone = Graph.supersededCalls(calls);
+  // The proxy sees how its calls end, so one of them without an end still runs: none of the rules
+  // that infer an end from other calls applies to it.
+  const judged = calls.filter(c => c.ended || !c.watched);
+  const gone = Graph.supersededCalls(judged);
   // A prompt suggestion with no end is dropped once the user sends a prompt (log or span).
   const promptTimes = evs.filter(e => e.name === 'user_prompt' || (e.kind === 'span' && e.name === 'claude_code.interaction')).map(e => e.ts_ms);
-  const dropped = Graph.dismissedSuggestions(calls, promptTimes);
+  const dropped = Graph.dismissedSuggestions(judged, promptTimes);
   // A main-session call with no end is one you cancelled once you sent a new prompt and Claude
   // Code its next request (Claude Code 2.1.340 logs nothing for a cancelled request).
   const yours = Graph.userPromptTimes(evs);
-  const cancelled = Graph.cancelledCalls(calls, yours);
+  const cancelled = Graph.cancelledCalls(judged, yours);
   // A call with no end whose agent sent the identical request again: Claude Code retried it by
   // itself after a failed stream, logging nothing for the attempt (Claude Code 2.1.340). This
   // wording goes before "likely cancelled" and "a later call has already ended".
-  const retried = Graph.retriedCalls(calls, yours);
+  const retried = Graph.retriedCalls(judged, yours);
   // A tool call with no result whose agent has since sent its next model request is over too.
   const sends = sent.map(({ ts, a }) => ({ ts, who: whoOf(a), qsrc: a.query_source })), tools = [];
   for (const r of rows) {
@@ -773,6 +798,7 @@ function buildSession(s) {
       }
     }
     r.view = rowView(r);
+    if (r.maybe) continue;
     if (r.view.refusal?.kind === 'refused') refused++;
     else if (r.view.refusal?.kind === 'fallback') fellBack++;
     if (r.discardedBy) nDiscarded++;
@@ -810,6 +836,7 @@ function buildSession(s) {
       if (!title && p && p !== '<REDACTED>') title = p;
     }
     if (!meta.version && e.resource?.['service.version']) meta.version = e.resource['service.version'];
+    if (!meta.client && e.resource?.['user_agent.original']) meta.client = e.resource['user_agent.original'];
     if (!meta.service && e.resource?.['service.name']) meta.service = e.resource['service.name'];
     if (!meta.terminal && a['terminal.type']) meta.terminal = a['terminal.type'];
     if (!meta.entry && (a['app.entrypoint'] || a.originator)) meta.entry = a['app.entrypoint'] || a.originator;
@@ -818,7 +845,10 @@ function buildSession(s) {
   // Codex logs no cost: a Codex session with none reported says so, not $0, also while no call has
   // ended yet. Whether a cost was reported is kept apart from the sum, which is 0 either way. A
   // session is Codex's by its events (codex.*) or by its service.name (its debug logs alone).
-  const noCost = (codex || agentOf(meta.service).cls === 'codex') && !priced;
+  // Nor does the proxy: a price is never worked out from the tokens. Without telemetry the cost is
+  // unknown from the first request on, also when none ended or all failed. With it, a session no call
+  // of which ended reads as telemetry alone tells it.
+  const noCost = (codex || agentOf(meta.service).cls === 'codex' || (!!s.capture && (!!apis || evs.every(e => e.src === 'proxy')))) && !priced;
   Object.assign(s, { rows, cost, noCost, tin, tout, tcr, tcw, prompts, apis, title, last, first, exited, models: [...models], meta, refused, fellBack, discarded: nDiscarded, cutOff: nCutOff, stopped: nStopped, failed: nFailed, linked: false, dirty: false });
 }
 
@@ -848,7 +878,7 @@ function linkRows(s) {
   for (const r of rows) { byKey.set(r.key, r); r.link = {}; }
   const tagKeys = new Map(), apis = rows.filter(r => r.type === 'api');
   let n = 0;
-  for (const r of apis) if (!r.events.every(e => e.minor)) { r.link.tag = ++n; tagKeys.set(n, r.key); }
+  for (const r of apis) if (!r.maybe && !r.events.every(e => e.minor)) { r.link.tag = ++n; tagKeys.set(n, r.key); }
   // result key -> the calls that sent it back.
   const fedBy = new Map();
   for (const r of apis) for (const e of r.events) {
@@ -914,6 +944,8 @@ function linkRows(s) {
       else if (head) turnOf.set(r, head);
     }
   }
+  // The call a possibly repeated one may be.
+  for (const r of apis) if (r.maybe) r.link.same = apis.find(c => !c.maybe && c.events.some(e => e.attrs?.request_id === r.maybe))?.link.tag;
   const callsOf = new Map();
   for (const [r, h] of turnOf) {
     if (r.link.tag) { if (!callsOf.has(h)) callsOf.set(h, []); callsOf.get(h).push(r.link.tag); }
@@ -948,7 +980,14 @@ const ENDED_EARLY = {
   failed: { badge: 'cut off', cls: 'cutoff', line: '✂ response cut off: the stream broke before the response ended (Claude Code then retries, resumes or shows an API error)' },
   cancelled: { badge: 'stopped', cls: 'stopped', line: '■ stopped: Claude Code stopped reading the response (you pressed Esc, for example)' },
 };
+// The same as the proxy saw them, whatever the agent.
+const ENDED_EARLY_RELAYED = {
+  failed: { badge: 'cut off', cls: 'cutoff', line: '✂ response cut off: the connection to the provider broke before the response ended' },
+  cancelled: { badge: 'stopped', cls: 'stopped', line: '■ stopped: the agent closed the connection before the response ended' },
+};
+const UNSEEN_END = 'how it ended is not known: the inspector stopped, or lost the connection, before it did';
 const DISCARDED_LINE = '⚠ response discarded: the next request went on without it (likely a stream cut off mid-response: Claude Code then shows an API error or retries)';
+
 const baseModel = m => String(m || '').replace(/\[[^\]]*\]$/, '');   // claude-opus-5-5[1m] -> claude-opus-5-5
 
 // Whether a model call was refused, or refused and then answered by another model.
@@ -966,7 +1005,10 @@ function refusalInfo(row, rs, qs, sa) {
   const fb = Array.isArray(rs.fallbacks) ? rs.fallbacks : [];
   const asked = qs.model || fb[0]?.from || hops[0]?.attrs?.model;
   const served = fb.length ? fb[fb.length - 1].to || rs.model : rs.model;
-  const switched = !!(asked && served && baseModel(asked) !== baseModel(served));
+  // Only Claude's API answers with another model because one refused: another provider's name for
+  // what it served (an alias, a router's choice) says nothing of a refusal.
+  const claudes = !row.events.some(e => e.attrs?.['inspector.api'] && e.attrs['inspector.api'] !== 'messages');
+  const switched = !!(claudes && asked && served && !Relay.sameModel(asked, served));
   if (!refused && !(hops.length || fb.length || rs.fallback_served || switched)) return null;
   const sd = rs.stop_details || {}, fa = finals[0]?.attrs || {};
   const info = {
@@ -1079,7 +1121,11 @@ function rowView(row) {
     else if (span && !ar && String(sa.success) === 'false') { v.cls = 'b-error'; v.badge = 'api error'; l1.push(`${sa.status_code ?? ''} ${sa.error ?? ''}`.trim()); }
     // A refusal or an error already says the call went wrong; otherwise how it ended early, or the
     // discard, is the news.
-    const early = ENDED_EARLY[row.endedEarly];
+    const ending = a['inspector.ending'];
+    const early = Graph.endUnknown(a) ? { badge: 'end unknown', cls: 'cutoff', line: '? ' + UNSEEN_END }
+      : !ending || !row.endedEarly ? ENDED_EARLY[row.endedEarly]
+      : ending === 'cut_off' || ending === 'cancelled' ? ENDED_EARLY_RELAYED[row.endedEarly]
+      : { ...ENDED_EARLY_RELAYED.failed, line: `✂ response cut off: ${ENDING[ending] ?? ending}` };
     v.endedEarly = early ? early.cls : null;
     if (early && v.badge === 'api') { v.cls = 'b-' + early.cls; v.badge = early.badge; l1.push(early.line); }
     v.discarded = !!row.discardedBy;
@@ -1116,7 +1162,8 @@ function rowView(row) {
     v.dur = num(a.duration_ms) ?? num(sa.duration_ms);
     const l2 = [];
     // Codex's own word for the decision (approved, denied …); the page reads accept or reject.
-    if (d) l2.push(`${d.raw?.attrs?.decision ?? d.attrs.decision ?? ''} (${d.attrs.source ?? d.attrs.decision_source ?? ''})`);
+    if (row.reported) l2.push('reported by the agent');
+    else if (d) l2.push(`${d.raw?.attrs?.decision ?? d.attrs.decision ?? ''} (${d.attrs.source ?? d.attrs.decision_source ?? ''})`);
     // The outcome: the logged result, else (unless rejected) the execution span, else what a later
     // request body told the model (row.bodyError, from the server's tool_errors).
     const rejected = rowRejected(row), be = row.bodyError;
@@ -1129,8 +1176,8 @@ function rowView(row) {
     // Refused by auto mode's reviewer rather than a rule or you: said beside the decision.
     v.blocked = reviewerBlock(d);
     if (v.blocked) l2.push('⊘ ' + v.blocked);
-    if (outcome || failed) l2.push(failed ? `✗ failed${why ? ': ' + oneLine(why, 160) : ''}` : '✓ success');
-    else if (d && !rejected) l2.push(row.superseded ? '∅ no result logged (its agent has already sent its next request)' : row.exited ? '∅ no result logged (the session exited)' : 'running…');
+    if (outcome || failed) l2.push(failed ? `✗ failed${why ? ': ' + oneLine(why, 160) : ''}` : outcome.reported ? '✓ returned a result' : '✓ success');
+    else if (d && !rejected) l2.push(row.superseded ? '∅ no result logged (its agent has already sent its next request)' : row.exited ? '∅ no result logged (the session exited)' : row.reported ? 'no result sent back yet' : 'running…');
     // Listed only by the response that asked for it.
     else if (row.proposal) l2.push(PROPOSAL_ONLY);
     if (r?.attrs?.tool_result_size_bytes != null) l2.push(`${fmtTok(num(r.attrs.tool_result_size_bytes))}B result`);
@@ -1157,8 +1204,14 @@ function rowView(row) {
   } else {
     const e = row.events[0];
     v.badge = e.name.replace(/^codex\./, '');
-    if (/error|refusal|exhausted/.test(e.name)) v.cls = 'b-error';
-    v.l1 = eventSummary(e);
+    if (e.name === 'proxy_gap') {
+      const n = num(e.attrs.unsaved_records);
+      v.badge = 'gap'; v.cls = 'b-error';
+      v.l1 = `⚠ the proxy could not save ${n ? `${n} record${n === 1 ? '' : 's'} of model calls` : 'some model calls'}${e.end_ts_ms ? ` until ${fmtTime(e.end_ts_ms)}` : ''}: ${oneLine(e.attrs.error, 200)}`;
+    } else {
+      if (/error|refusal|exhausted/.test(e.name)) v.cls = 'b-error';
+      v.l1 = eventSummary(e);
+    }
     // A subagent served by more than one model (for example after a refusal fallback).
     if (e.name === 'subagent_completed' && truthy(e.attrs?.model_swapped)) {
       v.cls = 'b-fallback'; v.refusal = { kind: 'fallback' };
@@ -1168,6 +1221,13 @@ function rowView(row) {
     v.model = e.attrs?.model || '';
     v.cost = num(e.attrs?.cost_usd);
   }
+  // Where a model call was read from, and what the two records disagree on.
+  if (row.maybe) v.maybe = true;
+  else if (row.src === 'proxy' && row.type === 'api') v.src = 'proxy only';
+  else if (row.src === 'telemetry' && row.type === 'api') v.src = 'telemetry only';
+  if (row.diff?.length) v.diff = row.diff.map(d => `${d.what}: ${d.telemetry} (telemetry), ${d.proxy} (proxy)`);
+  if (row.type === 'prompt' && row.reported) v.l2 = 'read from the request';
+  if (v.maybe || v.src || v.diff) v.search = `${v.search || ''} ${v.maybe ? 'possibly the same call' : v.src || ''}${v.diff ? ' disagree' : ''}`;
   v.search = (v.badge + ' ' + v.l1 + ' ' + v.l2 + ' ' + v.model + ' ' + (v.search || '')).toLowerCase();
   return v;
 }
@@ -1352,12 +1412,23 @@ function agentBadge(meta) {
   return el('span', { class: 'agent a-' + a.cls, title: tip, 'aria-label': tip, role: 'img', 'data-agent': a.cls, text: a.glyph });
 }
 
+// Where a session was recorded: the agent's telemetry (OTLP), the proxy, or both.
+const SOURCES = {
+  telemetry: { text: 'OTLP', tip: 'Recorded from the agent\'s telemetry (OTLP) only' },
+  proxy: { text: 'PROXY', tip: 'Recorded by the proxy only: no telemetry (OTLP) arrived' },
+  both: { text: 'BOTH', tip: 'Recorded from the agent\'s telemetry (OTLP) and by the proxy' },
+};
+function sourceLabel(source) {
+  const { text, tip } = SOURCES[source];
+  return el('span', { class: 'src src-' + source, title: tip, 'aria-label': tip, role: 'img', 'data-source': source, text });
+}
+
 function renderSessionHead(s, head) {
   const recent = s.exited == null && Date.now() - s.last < 120000;
-  const metaBits = [s.id, fmtDate(s.first) + ' → ' + fmtTime(s.last), s.meta.service, s.meta.version && 'v' + s.meta.version, s.meta.entry, s.meta.terminal, s.models.join(', ')].filter(Boolean);
+  const metaBits = [s.id, fmtDate(s.first) + ' → ' + fmtTime(s.last), s.meta.service ?? s.meta.client, s.meta.version && 'v' + s.meta.version, s.meta.entry, s.meta.terminal, s.models.join(', ')].filter(Boolean);
   head.replaceChildren(
     el('span', { class: 'caret', text: '▶' }),
-    agentBadge(s.meta),
+    el('div', { class: 'who' }, agentBadge(s.meta), s.source ? sourceLabel(s.source) : null),
     el('div', { class: 's-title' },
       el('div', { class: 't' }, s.title ? oneLine(s.title, 160) : (s.id === 'unknown' ? '(no session id)' : 'Session ' + s.id.slice(0, 8)),
         recent ? el('span', { class: 'live', text: '● active' }) : null),
@@ -1367,7 +1438,7 @@ function renderSessionHead(s, head) {
       el('span', null, el('b', { text: s.apis }), ' calls'),
       el('span', { title: `input ${s.tin} · output ${s.tout} · cache read ${s.tcr} · cache write ${s.tcw}` },
         el('b', { text: fmtTok(s.tin + s.tcr + s.tcw) }), ' in / ', el('b', { text: fmtTok(s.tout) }), ' out'),
-      s.noCost ? el('span', { class: 'muted', title: `${agentOf(s.meta.service).name} logs no cost for its model calls` }, 'no cost')
+      s.noCost ? el('span', { class: 'muted', title: s.capture ? 'No telemetry logged a cost. The proxy sees tokens, not prices.' : `${agentOf(s.meta.service).name} logs no cost for its model calls` }, 'no cost')
         : el('span', null, el('b', { text: fmtCost(s.cost) || '$0' })),
       s.refused ? el('span', { class: 'refused', title: 'Model calls that ended in a refusal (stop_reason "refusal"). Type "refused" in the filter to list them.' }, el('b', { text: s.refused }), ' refused') : null,
       s.discarded ? el('span', { class: 'discarded', title: 'Model calls whose response Claude Code discarded: the next request of the same agent went on without it (likely a stream cut off mid-response, for example by sleep). Type "discarded" in the filter to list them.' }, el('b', { text: s.discarded }), ' discarded') : null,
@@ -1416,6 +1487,8 @@ function renderRows(s, body, rows) {
   wantProv(s);
   if (!body.firstChild) body.append(el('div', { class: 'grid r-headrow' }, ...['time', 'call', 'type', 'summary', 'model', 'tokens in/out (cache)'].map(t => el('span', { text: t, title: HEAD_TITLES[t] || null })), el('span', { class: 'num', text: 'cost' }), el('span', { class: 'num', text: 'time' })));
   const wanted = [];
+  const cap = captureLine(s);
+  if (cap) wanted.push(cap);
   for (const r of rows) {
     const id = s.id + '|' + r.key;
     const open = [...r.aliases].some(k => S.openRows.has(s.id + '|' + k));
@@ -1439,6 +1512,39 @@ function renderRows(s, body, rows) {
   while (cur) { const n = cur.nextElementSibling; cur.remove(); cur = n; }
 }
 
+// What the proxy and telemetry captured of a session, in a line that opens (none without a proxy).
+// Kept while it says the same, so an open one stays open.
+const capEls = new WeakMap();   // session -> { el, sig }
+function captureFacts(c) {
+  const list = o => Object.entries(o).map(([k, n]) => `${k} (${n})`).join(', ');
+  return {
+    'seen by both': c.both, 'proxy only': c.proxy, 'telemetry only': c.telemetry,
+    'possibly the same call': c.maybe ? `${c.maybe}, left out of the totals` : null,
+    'request bodies saved': `${c.bodies} of ${c.calls}`,
+    'bodies not saved': c.unsaved || null,
+    'how calls ended': list(c.endings),
+    'session found by': list(Object.fromEntries(Object.entries(c.sessionSource).map(([k, n]) => [Relay.SESSION_SOURCE[k] ?? k, n]))),
+    upstream: list(c.upstreams), API: list(c.apis), transport: list(c.transports),
+    'fine-grained tool streaming': list(c.streaming) || null,
+    'beta features asked for': c.betas.join(', ') || null,
+    gaps: c.gaps.length ? c.gaps.map(g => `${fmtTime(g.at)}${g.until ? '–' + fmtTime(g.until) : ''}: ${g.records ? g.records + ' records, ' : ''}${g.error ?? ''}`).join('; ') : 'none known',
+    disagreements: c.diffs.length ? c.diffs.map(d => d.diff.map(x => `${x.what} ${x.telemetry} (telemetry), ${x.proxy} (proxy)`).join(', ')).join('; ') : 'none',
+  };
+}
+function captureLine(s) {
+  const c = s.capture;
+  if (!c) return null;
+  const sig = JSON.stringify(c), had = capEls.get(s);
+  if (had?.sig === sig) return had.el;
+  const bits = [`${c.both} calls seen by both`, `${c.proxy} by the proxy only`, `${c.telemetry} by telemetry only`];
+  if (c.maybe) bits.push(`${c.maybe} possibly the same`);
+  if (c.sessionSource.history) bits.push('session inferred');
+  const bad = [c.gaps.length && `${c.gaps.length} gap${c.gaps.length > 1 ? 's' : ''}`, c.unsaved && `${c.unsaved} without bodies`, c.diffs.length && `${c.diffs.length} disagree`].filter(Boolean);
+  const d = el('details', { class: 'capture', open: had?.el.open }, el('summary', null, el('b', { text: 'Capture' }), ' · ' + bits.join(' · '), bad.length ? el('span', { class: 'warn', text: ' · ⚠ ' + bad.join(', ') }) : null), kvGrid(captureFacts(c)));
+  capEls.set(s, { el: d, sig });
+  return d;
+}
+
 // The tag colour of model call #n: hues a golden angle apart, so calls next to each other differ.
 const lkHue = n => Math.round((n * 137.508 + 25) % 360);
 
@@ -1452,6 +1558,7 @@ function linkCell(s, r) {
   const range = ([a, b, k]) => k > 1 ? `${k} model calls, #${a} to #${b}` : `model call #${a}`;
   const host = L.host && s.rowIndex?.get(L.host);
   if (L.tag) kids.push(tag(L.tag, true, (L.sub ? '⤷' : '') + '#' + L.tag, `Model call #${L.tag}${L.sub ? ', made by a subagent' : ''}`));
+  if (L.same) kids.push(tag(L.same, false, '≟#' + L.same, `Possibly the same call as #${L.same}`));
   if (L.again) kids.push(tag(L.again, false, '↻#' + L.again, `Sent again as model call #${L.again}`));
   if (L.from) kids.push(tag(L.from, false, '#' + L.from, host?.type === 'api' ? `Part of model call #${L.from}`
     : host ? `Part of a tool call that model call #${L.from} asked for` : `Asked for by model call #${L.from}`));
@@ -1501,6 +1608,9 @@ function buildRowEl(s, r, open) {
     + (v.provPartial ? ' The check was partial: part of what it compares could not be read, so other copies may be missing.' : '') }));
   else if (v.provAsked) l1.append(el('span', { class: 'pill prov', text: '⧉ copied, rewritten', title: `The input its model asked for holds ${v.provAsked === 1 ? 'a fragment that also appears' : v.provAsked + ' fragments that also appear'} in untrusted content it had, but a hook or a permission decision rewrote that input before it ran, `
     + (v.provRanUnknown ? `and whether what ran holds them is unknown: it was not checked (${v.provRanUnknown})` : 'and what ran holds none of them') + ': open the row for where. Evidence of copying, not of cause.' }));
+  if (v.maybe) l1.append(el('span', { class: 'pill warn', text: 'possibly the same call', title: 'The proxy recorded this call, and telemetry logged one that may be the same: nothing tells for sure. It counts in no total and is left out of the diagrams.' }));
+  if (v.src) l1.append(el('span', { class: 'pill', text: v.src, title: v.src === 'proxy only' ? 'Recorded by the proxy; no telemetry logged this call.' : 'Logged by the agent\'s telemetry; the proxy did not see this call.' }));
+  if (v.diff) l1.append(el('span', { class: 'pill warn', text: '≠ sources disagree', title: v.diff.join('\n') }));
   if (v.tool) l1.append(el('span', { class: 'toolname' + (v.failed ? ' bad' : ''), text: v.tool }), ' ');
   l1.append(v.l1 || '');
   sumKids.push(l1);
@@ -1670,7 +1780,8 @@ function toolProvenance(r, callOf, used) {
   const call = callOf(r), asked = callOf.asked(call, tid);
   const resp = asked?.resp || call?.events.find(e => e.name === 'api_response_body' && e.kind === 'log') || null;
   if (!isSinkTool(provToolName(r, asked?.name))) return null;
-  if (r.events.some(e => e.rawName)) return { status: 'not_checked', reason: 'codex' };
+  // Codex logs no bodies; the proxy may have the call's.
+  if (!resp && r.events.some(e => e.rawName)) return { status: 'not_checked', reason: 'codex' };
   // A call its events name by no tool_use_id can't be found among those its response asked for.
   if (!tid) return { status: 'not_checked', reason: 'no_tool_id' };
   if (!resp) return { status: 'not_checked', reason: 'no_body' };
@@ -1890,6 +2001,8 @@ function provPart(s, r, p, which) {
 
 // ------------------------------------------------------------------ details
 function fetchFull(e) {
+  // One joined from two records, or read from the proxy's: each is fetched, and joined again.
+  if (e.remake) return Promise.all([e.logged, e.relayed].map(x => x && fetchFull(x))).then(([o, p]) => Relay.whole(e, o, p));
   if (!e.has_payload && !e.truncated) return Promise.resolve(e);
   let p = S.full.get(e.id);
   if (!p) {
@@ -1907,7 +2020,7 @@ async function buildDetail(r, det, s) {
   const tabsDef = [['overview', 'Overview', () => overviewTab(r, evs, s)]];
   const req = evs.find(e => e.name === 'api_request_body'), resp = evs.find(e => e.name === 'api_response_body');
   // A Codex request start carries no body: no Request tab for it.
-  if (req && !req.rawName) tabsDef.push(['request', 'Request', () => requestTab(req)]);
+  if (req && (!req.rawName || req.payload != null)) tabsDef.push(['request', 'Request', () => requestTab(req)]);
   if (resp) tabsDef.push(['response', 'Response', () => responseTab(resp)]);
   const spanOut = evs.filter(e => e.kind === 'span' && e.span?.events?.length);
   if (spanOut.length) tabsDef.push(['span', 'Span events', () => spanTab(spanOut)]);
@@ -1948,7 +2061,8 @@ function overviewTab(r, evs, s) {
   const rf = r.view.refusal;
   if (rf?.hops) box.append(refusalCallout(rf, evs));
   if (r.discardedBy) box.append(discardCallout(r));
-  if (r.endedEarly) box.append(endedEarlyCallout(r.endedEarly));
+  if (r.src) box.append(sourcesCallout(r, evs));
+  if (r.endedEarly && !evs.some(e => e.attrs?.['inspector.ending'])) box.append(endedEarlyCallout(r.endedEarly));
   if (r.cancelled && r.view.l1 === noResponse('cancelled')) box.append(cancelCallout());
   const gap = r.type === 'api' && evs.find(e => e.name === 'api_response_body')?.summary?.stream_integrity;
   if (gap) box.append(streamGapCallout(gap));
@@ -1976,13 +2090,13 @@ function overviewTab(r, evs, s) {
     if (qs.last_user_text) box.append(el('h4', { text: 'Last user message (preview)' }), el('pre', { class: 'code', text: qs.last_user_text }));
     const asr = evs.find(e => e.name === 'assistant_response'), codex = evs.some(e => e.rawName);
     if (codex && asr?.attrs?.response) box.append(el('h4', { text: 'Agent response' }), el('pre', { class: 'code', text: asr.attrs.response }));
-    if (codex) box.append(el('p', { class: 'muted', text: 'Codex logs no request or response bodies. The call shows the tokens, timing and model of its codex.sse_event, the tools called after it, and the final answer (codex.agent_response, with otel.log_agent_responses = true).' }));
-    else if (!req && !resp) box.append(el('p', { class: 'muted', text: 'No raw API bodies for this call. Set OTEL_LOG_RAW_API_BODIES (see Setup) to capture full requests and responses.' }));
+    if (codex && !resp && !req?.relayed) box.append(el('p', { class: 'muted', text: 'Codex logs no request or response bodies. The call shows the tokens, timing and model of its codex.sse_event, the tools called after it, and the final answer (codex.agent_response, with otel.log_agent_responses = true).' }));
+    else if (!codex && !req && !resp) box.append(el('p', { class: 'muted', text: 'No raw API bodies for this call. Set OTEL_LOG_RAW_API_BODIES (see Setup) to capture full requests and responses.' }));
   }
-  for (const e of evs) {
+  for (const [from, e] of evs.flatMap(e => e.also ? e.also.map(x => [x.from, x.e]) : [[null, e]])) {
     // A Codex event under the name and attributes Codex logged it with.
     box.append(el('div', { class: 'evhead' }, el('span', { class: 'badge ' + (e.kind === 'span' ? 'b-span' : 'b-event'), text: e.rawName ?? e.name }), ' ',
-      el('span', { class: 'muted', text: new Date(e.ts_ms).toLocaleTimeString() + (e.end_ts_ms ? ` → ${fmtDur(e.end_ts_ms - e.ts_ms)}` : '') })));
+      el('span', { class: 'muted', text: (from ? `from ${from === 'proxy' ? 'the proxy' : 'telemetry'} · ` : '') + new Date(e.ts_ms).toLocaleTimeString() + (e.end_ts_ms ? ` → ${fmtDur(e.end_ts_ms - e.ts_ms)}` : '') })));
     const attrs = { ...(e.raw?.attrs ?? e.attrs) };
     box.append(kvGrid(attrs, k => !isStd(k)));
     if (e.body != null) box.append(el('pre', { class: 'code', text: pretty(e.body) }));
@@ -2011,6 +2125,46 @@ function refusalCallout(rf, evs) {
   return el('div', { class: 'callout ' + rf.kind },
     el('div', { class: 'ct', text: refused ? '🚫 The model refused this request' : '↪ A model refused; the API answered with another model' }),
     kvGrid(facts));
+}
+
+// Which record each fact of a call was read from, and where the two disagree.
+const ENDING = {
+  complete: 'complete', cut_off: 'cut off: the provider\'s side broke', cancelled: 'cancelled: the agent closed the connection',
+  http_error: 'an HTTP error', error: 'an error in the response', unreachable: 'the provider could not be reached', unknown: UNSEEN_END,
+};
+function sourcesCallout(r, evs) {
+  const a = evs.find(e => e.name === 'api_request' || e.name === 'api_error')?.attrs || {}, q = evs.find(e => e.name === 'api_request_body');
+  const at = q?.attrs?.['inspector.session_source'] ?? a['inspector.session_source'];
+  const facts = {};
+  const T = 'telemetry', P = 'proxy', both = r.src === 'both';
+  if (r.maybe) facts['possibly the same call'] = `Telemetry logged a call of the same thread and model at about the same time, and nothing tells for sure whether it is ${r.type === 'tool' ? 'the one that asked for this tool' : 'this one'}. This row counts in no total and is left out of the diagrams.`;
+  if (r.type === 'tool') {
+    if (!r.reported) return el('span');
+    facts['reported by the agent'] = 'The call is what its model asked for, and the result is what the agent sent back in its next request. No telemetry logged the call: whether you approved it, how long it ran and whether it ran as asked are not known.';
+  } else {
+    // A call can have each body from another record, and one that neither kept.
+    const bodyFrom = e => {
+      const from = Relay.bodySource(e), why = e?.attrs?.['inspector.body_error'];
+      return from ?? (e?.relayed || r.src === 'proxy' ? `${P}, not kept${why ? ': ' + why : ''}` : 'not logged');
+    };
+    const p = evs.find(e => e.name === 'api_response_body'), asked = bodyFrom(q), answered = p ? bodyFrom(p) : asked;
+    if (asked === answered) facts.bodies = asked;
+    else Object.assign(facts, { 'request body': asked, 'response body': answered });
+    const end = a['inspector.ending'], ended = evs.find(e => e.name === 'api_request' || e.name === 'api_error');
+    if (end) facts['how it ended'] = `${ENDING[end] ?? end}${a['inspector.ending_detail'] ? ` (${a['inspector.ending_detail']})` : ''} · ${P}`;
+    else if (ended?.logged && ended.relayed) facts['how it ended'] = `${Relay.said(ended.logged)} · ${T} (the proxy did not see it)`;
+    facts.tokens = Relay.tokenSources(evs).join(' and ');
+    facts.cost = a.cost_usd != null ? T : 'not logged (never worked out from the tokens)';
+    if (a.first_byte_ms != null) facts['first byte after'] = `${fmtDur(num(a.first_byte_ms))} · ${P}`;
+    if (both || r.src === 'proxy') {
+      facts.sent = [q?.attrs?.['inspector.transport'], q?.attrs?.url].filter(Boolean).join(' · ');
+      facts['session found by'] = Relay.SESSION_SOURCE[at] ?? at;
+    }
+    for (const d of r.diff || []) facts[`≠ ${d.what}`] = `${d.telemetry} (${T}) · ${d.proxy} (${P})`;
+  }
+  const title = r.reported ? 'Reported by the agent' : r.maybe ? 'Recorded by the proxy, possibly logged by telemetry too'
+    : both ? 'Joined from telemetry and the proxy' : r.src === 'proxy' ? 'Recorded by the proxy only' : 'Logged by telemetry only: the proxy did not see it';
+  return el('div', { class: 'callout sources' }, el('div', { class: 'ct', text: title }), kvGrid(facts));
 }
 
 // Why the row says the response was discarded: the request that went on without it.
@@ -2129,6 +2283,7 @@ function requestTab(e) {
       el('div', { class: 'msg-body' }, p.tools.map(t => el('details', { class: 'blk' }, el('summary', { text: `${t.name} — ${oneLine(t.description || t.type || '', 140)}` }), el('div', { class: 'msg-body' }, el('pre', { text: pretty(t) })))))));
   }
   // messages
+  if (e.earlier) box.append(earlierBox(e.earlier));
   const msgs = Array.isArray(p.messages) ? p.messages : [];
   box.append(el('h4', { text: `Messages (${msgs.length}), newest at the bottom` }));
   const openFrom = Math.max(0, msgs.length - 2);
@@ -2148,6 +2303,20 @@ function requestTab(e) {
     box.append(d);
   });
   return box;
+}
+
+// The conversation a request goes on from without sending it, rebuilt from the calls captured before.
+function earlierBox(h) {
+  const n = h.messages.length, lost = h.missing ? el('p', { class: 'warn', text: `Unknown before this: the response it goes on from (${h.missing}) was not captured.` }) : null;
+  if (!n) return el('div', null, lost);
+  const d = el('details', { class: 'msg' }, el('summary', null, el('b', { text: `earlier conversation · ${n} messages` }), ' · not in this request: rebuilt from the calls captured before it'));
+  let drawn = false;
+  d.addEventListener('toggle', () => {
+    if (drawn || !d.open) return;
+    drawn = true;
+    d.append(el('div', { class: 'msg-body' }, lost, h.messages.map(m => el('details', { class: 'blk' }, el('summary', { text: `${m.role} · ${msgPreview(m)}` }), el('div', { class: 'msg-body' }, renderBlocks(m.content))))));
+  });
+  return d;
 }
 
 function responseTab(e) {
@@ -2175,8 +2344,8 @@ function spanTab(spans) {
 
 function rawTab(evs) {
   const box = el('div');
-  for (const e of evs) {
-    const txt = JSON.stringify(e.raw ?? e, null, 2);   // as stored: a Codex event unmapped
+  for (const e of evs.flatMap(e => e.also ? e.also.map(x => x.e) : [e])) {
+    const txt = JSON.stringify(e.raw ?? e, null, 2);   // as stored: a Codex event unmapped, a relayed body as it was sent
     const btn = el('button', { text: 'Copy' });
     btn.addEventListener('click', ev => { ev.stopPropagation(); copy(txt, btn); });
     box.append(el('details', { class: 'blk' }, el('summary', { text: `${e.kind}: ${e.name} (#${e.id}) · ${txt.length.toLocaleString()} chars` }),
@@ -2211,9 +2380,23 @@ async function toggleSetup(force, auto = false) {
       el('h2', { text: 'Connect Codex' }),
       el('p', { text: 'Command line (or use codex-with-inspector.sh / .cmd, which passes these):' }), el('div', { class: 'toolbar' }, b3), el('pre', { class: 'code', text: codexArgs }),
       el('p', { text: 'Or in ~/.codex/config.toml (user config; Codex ignores [otel] in a project\'s .codex/config.toml):' }), el('div', { class: 'toolbar' }, b4), el('pre', { class: 'code', text: info.codex_toml || '' }),
-      el('p', { text: 'Codex logs no request or response bodies and no cost. Leave its trace exporter off: its spans trace Codex\'s internals, mostly without a conversation id.' }));
+      el('p', { text: 'Codex logs no request or response bodies and no cost. Leave its trace exporter off: its spans trace Codex\'s internals, mostly without a conversation id.' }),
+      ...setupProxy(info.proxy));
     box.dataset.loaded = '1';
   } catch (e) { box.textContent = 'Could not load setup info: ' + e; }
+}
+
+// The proxy: its addresses when it runs, else how to start it.
+function setupProxy(p) {
+  if (!p) return [el('h2', { text: 'Record model calls through the proxy (optional)' }),
+    el('p', null, 'Off. Start the inspector with ', el('code', { text: '--proxy' }), ' to record requests and responses as they are sent, also of agents without telemetry (see docs/proxy.md).')];
+  const claude = `export ANTHROPIC_BASE_URL=${p.url}/anthropic`, codex = `codex -c 'openai_base_url="${p.url}/codex"'`;
+  return [el('h2', { text: 'Record model calls through the proxy' }),
+    el('p', null, 'It runs at ', el('code', { text: p.url }), ` and only observes. It passes calls to: ${p.upstreams.map(u => `${u.name} (${u.url})`).join(', ')}. `
+      + (p.bodies ? 'Bodies are saved in the data folder: they can hold secrets.' : 'No bodies are kept (--proxy-no-bodies).')),
+    p.last_error ? el('p', { class: 'warn', text: `Saving failed for ${p.unsaved} record(s) since it started. Last error: ${p.last_error}` }) : null,
+    el('p', { text: 'Claude Code, Codex, and any other agent by its base URL (add /s/<name>/ before the upstream to name the session):' }),
+    el('pre', { class: 'code', text: `${claude}\n${codex}\n${p.url}/s/<name>/openai/v1` })].filter(Boolean);
 }
 
 // ------------------------------------------------------------------ websocket

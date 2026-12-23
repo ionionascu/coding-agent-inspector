@@ -5,9 +5,10 @@
 //! the folder again; a file that did not change since is not read again for the list of sessions,
 //! and a body file (which is never rewritten) is read once.
 
-use coding_agent_inspector::bodies::load_body;
+use coding_agent_inspector::bodies::{Dirs, load_body};
 use coding_agent_inspector::explain::clip;
 use coding_agent_inspector::model::{Event, UNKNOWN_SESSION, fnv64, is_codex, rebuild_sse};
+use coding_agent_inspector::proxy;
 use coding_agent_inspector::store::{dedupe_key, par_map};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -44,6 +45,8 @@ pub struct Card {
     pub last: i64,
     pub models: BTreeSet<String>,
     pub calls: usize,
+    /// Which record it came from, as `Relay.sourceOf` in assets/proxy.js names it.
+    pub source: &'static str,
     /// The Codex thread that started this one, which shows it as its subagent.
     pub parent: Option<String>,
 }
@@ -78,7 +81,7 @@ pub struct Digest {
 
 pub struct Capture {
     events: PathBuf,
-    raw: PathBuf,
+    dirs: Dirs,
     known: Mutex<HashMap<String, Arc<Known>>>,
     bodies: Mutex<HashMap<String, Arc<Digest>>>,
 }
@@ -112,7 +115,7 @@ fn read_file(path: &Path) -> std::io::Result<Vec<(usize, Event)>> {
 
 /// The threads a Codex event links, as `Codex.threadLink` in assets/codex.js reads them.
 fn thread_link(e: &Event) -> Option<(String, String)> {
-    if !e.name.starts_with("codex.") {
+    if !e.name.starts_with("codex.") && !proxy::session::is_codex_call(e) {
         return None;
     }
     let a = &e.attrs;
@@ -143,15 +146,35 @@ fn title(s: &str) -> Option<String> {
     (!one.is_empty()).then(|| one.chars().take(TITLE_CHARS).collect())
 }
 
+/// Which record events came from: the agent's telemetry, the proxy or both.
+pub fn source<'a>(events: impl Iterator<Item = &'a Event>) -> &'static str {
+    let (mut telemetry, mut relayed) = (false, false);
+    for e in events {
+        *(if proxy::is_proxy(e) {
+            &mut relayed
+        } else {
+            &mut telemetry
+        }) = true;
+    }
+    match (telemetry, relayed) {
+        (true, true) => "both",
+        (false, true) => "proxy",
+        _ => "telemetry",
+    }
+}
+
 /// The text a request of the main agent adds, when it answers no tool result: a prompt of yours
 /// that was logged hidden or not at all. From the summary stored with the event, cut short.
+/// Not what Claude Code asks beside its work, which the proxy records without its name.
 fn asked(e: &Event) -> Option<String> {
     let of = |k: &str| e.summary.as_ref()?.get(k);
     let side = ["generate_session_title", "prompt_suggestion", "compact"];
     let own = text(&e.attrs, "agent_id").is_none()
         && text(&e.attrs, "query_source").is_none_or(|q| !side.contains(&q))
         && of("last_user_tool_results").and_then(Value::as_i64) == Some(0);
-    own.then(|| title(&without_reminders(of("last_user_text")?.as_str()?)))
+    let t = own.then(|| of("last_user_text")?.as_str()).flatten()?;
+    (!t.trim_start().starts_with("[SUGGESTION MODE:"))
+        .then(|| title(&without_reminders(t)))
         .flatten()
 }
 
@@ -162,9 +185,14 @@ fn card(id: &str, events: &[&Event]) -> Card {
         last: i64::MIN,
         ..Card::default()
     };
-    let mut requests = 0;
-    let mut first_asked = None;
+    // Each by the record it comes from, [telemetry, proxy]: a call both hold counts once. The two
+    // are joined for good when the session is read (assets/proxy.js); here the larger count stands.
+    let (mut ends, mut requests) = ([0; 2], [0; 2]);
+    // Where the agent has tools, a request the proxy saw without them (a title, say) is none of
+    // yours (readPrompts in assets/proxy.js).
+    let (mut armed, mut first_asked, mut toolless) = (false, None, None);
     for e in events {
+        let from = usize::from(proxy::is_proxy(e));
         c.first = c.first.min(e.ts_ms);
         c.last = c.last.max(e.end_ts_ms.unwrap_or(e.ts_ms)).max(e.ts_ms);
         c.service = c
@@ -181,19 +209,33 @@ fn card(id: &str, events: &[&Event]) -> Card {
                 if e.name == "api_request"
                     || text(&e.attrs, "event.kind") == Some("response.completed")
                 {
-                    c.calls += 1;
+                    ends[from] += 1;
                 }
                 c.models.extend(text(&e.attrs, "model").map(str::to_string));
             }
             "api_request_body" => {
-                requests += 1;
-                first_asked = first_asked.or_else(|| asked(e));
+                requests[from] += 1;
+                let tools = e.summary.as_ref().and_then(|s| s.get("n_tools"));
+                let bare = tools.and_then(Value::as_i64) == Some(0);
+                armed |= tools.is_some() && !bare;
+                let first = if from == 1 && bare {
+                    &mut toolless
+                } else {
+                    &mut first_asked
+                };
+                if first.is_none() {
+                    *first = asked(e);
+                }
             }
             _ => {}
         }
     }
-    c.calls = c.calls.max(requests);
-    c.title = c.title.or(first_asked);
+    c.calls = ends.into_iter().chain(requests).max().unwrap_or(0);
+    c.source = source(events.iter().copied());
+    c.title = c
+        .title
+        .or(first_asked)
+        .or_else(|| toolless.filter(|_| !armed));
     c
 }
 
@@ -254,6 +296,18 @@ fn without_reminders(s: &str) -> String {
     out
 }
 
+/// Whether the first of these blocks is Claude Code's note of a command it ran itself (/clear): its
+/// caveat, its name or what it printed, each a text of its own before your prompt (seen in Claude
+/// Code 2.1.356). A command that asks the model something has a name too, but printed nothing.
+fn ran_locally(blocks: &[Value]) -> bool {
+    let starts = |i: usize, tag: &str| {
+        let t = blocks.get(i).and_then(|b| text_of(b, "text"));
+        t.is_some_and(|t| t.trim_start().starts_with(tag))
+    };
+    let printed = |i| starts(i, "<local-command-std");
+    starts(0, "<local-command-caveat>") || printed(0) || (starts(0, "<command-name>") && printed(1))
+}
+
 /// What tells whether two sessions were given the same prompt: a hash of the whole text, without
 /// Claude Code's reminders. Its spacing counts, as code indented otherwise is another program: only
 /// blank lines before it, blanks after it and the kind of line ends don't. None of an empty one.
@@ -301,21 +355,25 @@ impl Digest {
         let given = msgs[from..]
             .iter()
             .filter(|m| text_of(m, "role") != Some("system"));
-        for b in given.flat_map(|m| blocks(m.get("content"))) {
-            match text_of(&b, "type") {
-                Some("text") => {
-                    let t = without_reminders(text_of(&b, "text").unwrap_or(""));
-                    if !t.trim().is_empty() {
-                        d.input.push(kept(&t));
-                        whole.push(t);
+        for m in given {
+            let given = blocks(m.get("content"));
+            for (i, b) in given.iter().enumerate() {
+                match text_of(b, "type") {
+                    Some("text") if ran_locally(&given[i..]) => {}
+                    Some("text") => {
+                        let t = without_reminders(text_of(b, "text").unwrap_or(""));
+                        if !t.trim().is_empty() {
+                            d.input.push(kept(&t));
+                            whole.push(t);
+                        }
                     }
+                    Some("tool_result") => d.results.push((
+                        text_of(b, "tool_use_id").unwrap_or("").to_string(),
+                        kept(&result_text(b.get("content"))),
+                        b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                    )),
+                    _ => {}
                 }
-                Some("tool_result") => d.results.push((
-                    text_of(&b, "tool_use_id").unwrap_or("").to_string(),
-                    kept(&result_text(b.get("content"))),
-                    b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
-                )),
-                _ => {}
             }
         }
         d.input_key = prompt_key(&whole.join("\n"));
@@ -376,9 +434,12 @@ impl Digest {
 impl Capture {
     /// `raw` must be canonical, or its files count as outside it.
     pub fn new(events: PathBuf, raw: PathBuf) -> Capture {
+        // The proxy's bodies lie beside the events; canonical too.
+        let data = events.parent().unwrap_or(&events);
+        let dirs = Dirs::new(raw, data);
         Capture {
             events,
-            raw,
+            dirs,
             known: Mutex::default(),
             bodies: Mutex::default(),
         }
@@ -525,7 +586,7 @@ impl Capture {
         if let Some(d) = self.lock(&self.bodies).get(key) {
             return Some(d.clone());
         }
-        let body = load_body(&s.event, &self.raw, MAX_BODY_BYTES).ok()?;
+        let body = load_body(&s.event, self.dirs.of(&s.event), MAX_BODY_BYTES).ok()?;
         let d = Arc::new(if s.event.name == "api_request_body" {
             Digest::of_request(&body)
         } else {
@@ -559,10 +620,11 @@ impl Capture {
     }
 
     /// Each tool call's result in a session: what a later request told the model, else what its
-    /// tool span or Codex's own event logged.
-    pub fn results(&self, events: &[Stored]) -> HashMap<String, String> {
+    /// tool span or Codex's own event logged. `apart`: where the events are stored that are not to be
+    /// read, as they may tell of another call.
+    pub fn results(&self, events: &[Stored], apart: &HashSet<&str>) -> HashMap<String, String> {
         let digests = par_map(events, |s| {
-            (s.event.name == "api_request_body")
+            (s.event.name == "api_request_body" && !apart.contains(s.at.as_str()))
                 .then(|| self.digest(s))
                 .flatten()
         });
@@ -704,6 +766,146 @@ mod tests {
         assert!(s.capture.sessions().unwrap().is_empty());
     }
 
+    fn relayed(session: &str, name: &str, seq: i64, attrs: Value) -> Value {
+        let mut e = event(session, name, seq, attrs);
+        e["attrs"]["inspector.source"] = "proxy".into();
+        e["attrs"]["inspector.api"] = "responses".into();
+        e
+    }
+
+    #[test]
+    fn a_call_that_telemetry_and_the_proxy_both_hold_is_listed_as_one() {
+        let s = Scratch::new();
+        let one = |id: &str| {
+            vec![
+                event(id, "api_request_body", 1, json!({})),
+                event(id, "api_request", 2, json!({"model": "m"})),
+            ]
+        };
+        let two = |id: &str| {
+            (0..2)
+                .flat_map(|i| {
+                    [
+                        relayed(id, "api_request_body", 3 + i * 2, json!({})),
+                        relayed(id, "api_error", 4 + i * 2, json!({"model": "m"})),
+                    ]
+                })
+                .collect::<Vec<_>>()
+        };
+        s.write("both", &[one("both"), two("both")].concat());
+        s.write("proxy", &two("proxy"));
+        let list = s.capture.sessions().unwrap();
+        let calls: Vec<_> = list.iter().map(|c| (c.id.as_str(), c.calls)).collect();
+        assert!(
+            calls.contains(&("both", 2)) && calls.contains(&("proxy", 2)),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn the_list_says_which_record_each_session_came_from() {
+        let s = Scratch::new();
+        s.write("otel", &[event("otel", "api_request", 1, json!({}))]);
+        s.write("proxy", &[relayed("proxy", "api_request", 2, json!({}))]);
+        s.write(
+            "both",
+            &[
+                event("both", "user_prompt", 3, json!({"prompt": "go"})),
+                relayed("both", "api_request", 4, json!({})),
+            ],
+        );
+        let list = s.capture.sessions().unwrap();
+        let got: Vec<_> = list.iter().map(|c| (c.id.as_str(), c.source)).collect();
+        assert_eq!(
+            got,
+            [("both", "both"), ("proxy", "proxy"), ("otel", "telemetry")]
+        );
+    }
+
+    #[test]
+    fn a_relayed_session_is_named_by_your_prompt_not_by_a_title_or_a_suggestion() {
+        let s = Scratch::new();
+        let ask = |id: &str, seq: i64, tools: i64, text: &str| {
+            let mut e = relayed(id, "api_request_body", seq, json!({}));
+            e["summary"] =
+                json!({"n_tools": tools, "last_user_text": text, "last_user_tool_results": 0});
+            e
+        };
+        let suggest = "[SUGGESTION MODE: Suggest what comes next]";
+        s.write(
+            "a",
+            &[
+                ask("a", 1, 0, "<session>\nFix it\n</session>"),
+                ask("a", 2, 3, suggest),
+                ask("a", 3, 3, "Fix it"),
+            ],
+        );
+        // An agent that has no tools at all asks without them.
+        s.write("b", &[ask("b", 4, 0, "Hello")]);
+        s.write("c", &[ask("c", 5, 3, suggest)]);
+        let list = s.capture.sessions().unwrap();
+        let got: Vec<_> = list.iter().map(|c| c.title.as_deref()).collect();
+        assert_eq!(got, [None, Some("Hello"), Some("Fix it")]);
+    }
+
+    #[test]
+    fn what_a_local_command_printed_is_no_part_of_your_prompt() {
+        let of = |texts: &[&str]| {
+            let c: Vec<_> = texts
+                .iter()
+                .map(|t| json!({"type": "text", "text": t}))
+                .collect();
+            Digest::of_request(&json!({"messages": [{"role": "user", "content": c}]}))
+        };
+        let plain = of(&["Fix it"]);
+        let cleared = of(&[
+            "<local-command-caveat>Not sent to you</local-command-caveat>",
+            "<command-name>/clear</command-name>\n<command-args></command-args>",
+            "<local-command-stdout></local-command-stdout>",
+            "Fix it",
+        ]);
+        assert_eq!(cleared.input, ["Fix it"]);
+        assert_eq!(cleared.input_key, plain.input_key);
+        // A command that asks the model is what you typed.
+        let review = of(&["<command-name>/review</command-name>", "Review this"]);
+        assert_eq!(review.input.len(), 2);
+    }
+
+    #[test]
+    fn a_relayed_body_is_read_from_the_proxys_folder_in_the_inspectors_format() {
+        let s = Scratch::new();
+        fs::create_dir_all(s.dir.join("proxy-bodies")).unwrap();
+        let mut q = relayed("s", "api_request_body", 1, json!({}));
+        q["payload_ref"] = "q.json".into();
+        let mut a = relayed("s", "api_response_body", 2, json!({}));
+        a["payload_ref"] = "a.json".into();
+        let write = |dir: &str, name: &str, v: Value| {
+            fs::write(s.dir.join(dir).join(name), v.to_string()).unwrap()
+        };
+        write(
+            "proxy-bodies",
+            "q.json",
+            json!({"input": [
+            {"type": "function_call_output", "call_id": "c1", "output": "the result"}, {"role": "user", "content": "and now?"}]}),
+        );
+        write(
+            "proxy-bodies",
+            "a.json",
+            json!({"output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]}]}),
+        );
+        // One of the same name among the raw bodies is another agent's.
+        write("raw", "q.json", json!({"input": "wrong"}));
+        s.write("s", &[q, a]);
+        let events = s.capture.events("s").unwrap();
+        let page = s.capture.page_events(&events);
+        assert_eq!(page[0]["cell"]["input"], json!(["and now?"]));
+        assert_eq!(page[1]["cell"]["text"], "Done");
+        assert_eq!(
+            s.capture.results(&events, &HashSet::new())["c1"],
+            "the result"
+        );
+    }
+
     #[test]
     fn a_session_is_found_by_its_id_or_the_start_of_only_one() {
         let s = Scratch::new();
@@ -756,7 +958,7 @@ mod tests {
             let events = s.capture.events(id).unwrap();
             assert_eq!(events.len(), 2);
             assert!(events.iter().all(|e| e.event.session_id == id));
-            assert_eq!(s.capture.results(&events)["t1"], output);
+            assert_eq!(s.capture.results(&events, &HashSet::new())["t1"], output);
         }
         assert_eq!(
             s.capture.find("team").unwrap(),
@@ -1040,7 +1242,7 @@ mod tests {
         }
         assert_eq!(page[5]["cell"], json!({"output": "printed"}));
         assert_eq!(page[0]["at"], "s@0");
-        assert_eq!(s.capture.results(&events)["t9"], "printed");
+        assert_eq!(s.capture.results(&events, &HashSet::new())["t9"], "printed");
     }
 
     #[test]
@@ -1060,7 +1262,9 @@ mod tests {
         );
         codex["resource"] = json!({"service.name": "codex_cli_rs"});
         s.write("s", &[span, codex, q]);
-        let r = s.capture.results(&s.capture.events("s").unwrap());
+        let r = s
+            .capture
+            .results(&s.capture.events("s").unwrap(), &HashSet::new());
         assert_eq!((r["t1"].as_str(), r["c1"].as_str()), ("told", "done"));
     }
 

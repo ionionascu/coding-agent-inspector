@@ -63,6 +63,21 @@ function codex(id, turns) {
     event('codex.sse_event', t + 3, { 'event.kind': 'response.completed', input_token_count: '10', output_token_count: '5', 'usage.estimated_usd': '0.01' })]);
   fs.appendFileSync(path.join(dir, 'events', id + '.jsonl'), lines.map(e => JSON.stringify(e) + '\n').join(''));
 }
+// A session of the proxy's record of one call, with what it could not save; `also`: beside telemetry, which counted
+// other output tokens.
+function relayed(id, at, also) {
+  const event = (name, t, attrs, summary, body) => {
+    const e = { kind: 'log', name, ts_ms: T0 + at + t, session_id: id, received_ms: 1, resource: { 'service.name': 'claude-code', 'service.version': '1.0.0' }, summary,
+      attrs: { 'inspector.source': 'proxy', 'inspector.api': 'messages', request_body_id: 'proxy:1', model: 'claude-opus-5-6', ...attrs } };
+    if (body) { e.payload_ref = `${id}-${name}.json`; fs.writeFileSync(path.join(dir, 'proxy-bodies', e.payload_ref), JSON.stringify(body)); }
+    return e;
+  };
+  const lines = [event('api_request_body', 2002, {}, { n_messages: 1, n_tools: 1, last_user_text: 'Say hello', last_user_tool_results: 0 }, { messages: [{ role: 'user', content: 'Say hello' }] }),
+    event('api_request', 3000, { request_id: 'r0', 'inspector.ending': 'complete', input_tokens: 1000, output_tokens: 7, duration_ms: 900 }),
+    event('proxy_gap', 9000, { request_body_id: undefined, unsaved_records: 2, error: 'disk full' })];
+  if (also) session(id, { prompt: 'Say hello', at, calls: [{ text: 'Hello.' }] });
+  fs.appendFileSync(path.join(dir, 'events', id + '.jsonl'), lines.map(e => JSON.stringify(e) + '\n').join(''));
+}
 const long = n => Array.from({ length: n }, (_, i) => `Sentence ${i} of a long answer that a cell can only show the start of.`).join(' ');
 
 // ------------------------------------------------------------------ DevTools protocol
@@ -113,7 +128,7 @@ before(async () => {
   assert.ok(fs.existsSync(BIN), `${BIN} not found: run \`cargo build\` first (or set COMPARE_BIN)`);
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cai-compare-e2e-'));
   chromeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cai-compare-e2e-chrome-'));
-  for (const d of ['events', 'raw-bodies']) fs.mkdirSync(path.join(dir, d));
+  for (const d of ['events', 'raw-bodies', 'proxy-bodies']) fs.mkdirSync(path.join(dir, d));
   session('aaaa-1', { prompt: 'List the files', calls: [{ text: long(40), tools: ['ls -la'], stop: 'tool_use' }, { agent: 'a1111111111111111', text: 'From the subagent' }, { text: 'Two files.' }] });
   session('bbbb-2', { prompt: 'List the files', model: 'claude-haiku-5-5', at: 1e5, calls: [{ text: '', tools: Array.from({ length: 20 }, (_, i) => `echo ${i}`), stop: 'tool_use' }, { text: 'Done.' }] });
   session('cccc-3', { prompt: 'Something else', service: 'my-agent', at: 2e5, calls: [{ text: 'No.', stop: 'refusal' }] });
@@ -124,6 +139,8 @@ before(async () => {
   session('odd|8', { prompt: 'An odd id', at: 6e5, calls: [{ text: 'Odd.' }] });
   session('gone-9', { prompt: 'Look twice', at: 7e5, calls: [{ text: 'First.', tools: ['ls'], stop: 'tool_use' }, { gone: true, tools: ['cat lost.txt'] }, { text: 'Second.' }, { gone: true, tools: ['echo last'] }] });
   codex('codex-6', [20]);
+  relayed('relay-10', 8e5, false);
+  relayed('mixed-11', 9e5, true);
   api = http.createServer((q, s) => {
     let body = '';
     q.on('data', d => { body += d; }).on('end', () => {
@@ -411,6 +428,26 @@ test('a tool call whose request was not captured shifts no request off its row, 
   // Selecting the row compares the same request of both.
   await page.evaluate(`document.querySelectorAll('.no button')[1].click()`);
   assert.match(await page.evaluate(`document.getElementById('scope').innerText`), /A #2[\s\S]*B #2/);
+});
+
+test('a session says where it was recorded, in its column, its first cell and the search', { skip }, async () => {
+  await open('?s=aaaa-1&s=relay-10&s=mixed-11', 3);
+  const names = `[...document.querySelectorAll('.name')]`;
+  assert.deepEqual(await page.evaluate(`${names}.map(n => n.querySelector('.src').textContent)`), ['OTLP', 'PROXY', 'BOTH']);
+  assert.equal(await page.evaluate(`new Set(${names}.map(n => Math.round(n.getBoundingClientRect().height))).size`), 1, 'no bar is taller for it');
+  const text = await page.evaluate(`[...document.querySelectorAll('.about')].map(a => a.innerText)`);
+  assert.match(text[0], /Recorded\s+from telemetry\n/);
+  assert.match(text[1], /by the proxy only\. Approvals, run times, cost and some tool calls and failures are not known\. ⚠ 1 gap: /);
+  assert.match(text[2], /from telemetry and by the proxy ⚠ 1 gap/);
+  // Where the two disagree, the details say both.
+  await page.evaluate(`${cell(2, 0)}.click()`);
+  await waitFor(`${panel}.innerText.includes('≠ output tokens: 50 (telemetry), 7 (proxy)')`);
+  await page.evaluate(`${cell(1, 0)}.click()`);
+  await waitFor(`!${panel}.innerText.includes('≠') && ${panel}.innerText.includes('Say hello')`);
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${port}/` });
+  await waitFor(`document.getElementById('grid')?.innerText.includes('Compare 2 to 4 sessions')`);
+  await type('#addId', 'proxy');
+  await waitFor(`document.querySelectorAll('.hit').length === 1 && document.querySelector('.hit .src')?.textContent === 'PROXY' && document.querySelector('.hit').innerText.includes('Say hello')`);
 });
 
 test('the page ran without an error', { skip }, () => assert.deepEqual(page.errors, []));

@@ -7,7 +7,7 @@ description = "An open-source observability and security research tool for codin
 repository = "https://github.com/ionionascu/coding-agent-inspector"
 license = "MIT"
 default-run = "coding-agent-inspector"
-include = ["src/*.rs", "src/compare/*.rs", "rules/*.toml", "assets/compare/*", "assets/index.html", "assets/graph.js", "assets/flow.js", "assets/codex.js", "claude-with-inspector.sh", "claude-with-inspector.cmd", "codex-with-inspector.sh", "codex-with-inspector.cmd", "Cargo.lock", "README.md", "LICENSE"]
+include = ["src/*.rs", "src/compare/*.rs", "src/proxy/*.rs", "rules/*.toml", "assets/compare/*", "assets/index.html", "assets/graph.js", "assets/flow.js", "assets/codex.js", "assets/proxy.js", "claude-with-inspector.sh", "claude-with-inspector.cmd", "codex-with-inspector.sh", "codex-with-inspector.cmd", "Cargo.lock", "README.md", "LICENSE"]
 
 [[bin]]
 name = "coding-agent-inspector"
@@ -21,17 +21,24 @@ path = "src/compare/main.rs"
 
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"] }
+# Decode the copy the proxy keeps of a relayed body (src/proxy/decode.rs). Both are plain Rust: the
+# usual bindings need a C toolchain per target.
+brotli-decompressor = "6.4.2"
 chrono = "0.4.45"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 flate2 = "1.1.11"
 futures-util = "0.3.34"
+# The proxy's WebSocket relay takes over both connections. Already in the tree through axum and reqwest.
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 hex = "0.4.3"
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "logs", "trace", "metrics"] }
 prost = "0.14.6"
 regex = "1"
 # TLS with ring, not reqwest's default aws-lc-rs: aws-lc needs a C toolchain per target and its build
 # links glibc 2.38 symbols, past the 2.34 the Linux downloads promise (see .github/release/package.py).
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "stream"] }
+ruzstd = "0.9.1"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"

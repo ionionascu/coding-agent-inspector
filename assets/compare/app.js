@@ -33,6 +33,15 @@ const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? '' : 's'}`;
 const hue = i => Math.round((i * 137.5 + 200) % 360);
 const badge = a => h('span', { class: `agent a-${a.cls}`, title: a.name, role: 'img', 'aria-label': a.name }, a.glyph);
 
+// Where a session was recorded, as the inspector's list labels it.
+const sourceLabel = source => { const { text, tip } = createInspectorOnce().SOURCES[source]; return h('span', { class: 'src src-' + source, title: tip, role: 'img', 'aria-label': tip }, text); };
+// What a column can't show for how it was recorded, so that it isn't taken for something its agent did.
+const RECORDED = {
+  telemetry: ['from telemetry'],
+  proxy: ['by the proxy only. ', 'Approvals, run times, cost and some tool calls and failures are not known.'],
+  both: ['from telemetry and by the proxy'],
+};
+
 async function api(path, body) {
   const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : undefined);
   const v = await r.json().catch(() => null);
@@ -145,14 +154,15 @@ const cellOf = key => { const [id, k] = split(key); return columnOf(id)?.cells.f
 
 function nameBar(id, i) {
   const c = columnOf(id);
-  return h('div', { class: 'name' }, h('b', {}, letter(i)), c && badge(c.agent), h('span', { class: 't', title: c?.id ?? id }, c ? c.title || c.prompt || c.id : id),
+  return h('div', { class: 'name' }, h('b', {}, letter(i)), c && badge(c.agent), c && sourceLabel(c.source), h('span', { class: 't', title: c?.id ?? id }, c ? c.title || c.prompt || c.id : id),
     h('button', { title: 'Remove this session', 'aria-label': `Remove session ${letter(i)}`, onclick: () => remove(id) }, '✕'));
 }
 function about(id, i, same) {
   const st = S.columns.get(id), c = st?.column;
   if (!c) return h('div', { class: 'cell about', 'data-column': i }, st?.error ? h('span', { class: 'bad' }, st.error) : h('span', { class: 'dim' }, 'Reading the session…'));
-  const t = c.totals, dl = h('dl'), row = (k, ...v) => dl.append(h('dt', {}, k), h('dd', {}, ...v));
+  const t = c.totals, dl = h('dl'), row = (k, ...v) => dl.append(h('dt', {}, k), h('dd', {}, ...v.filter(Boolean)));
   row('Agent', badge(c.agent), ` ${c.agent.name}${c.version ? ' ' + c.version : ''}`);
+  row('Recorded', RECORDED[c.source][0], h('span', { class: 'dim' }, RECORDED[c.source][1] ?? ''), c.gaps > 0 && h('span', { class: 'warn' }, ` ⚠ ${plural(c.gaps, 'gap')}: some model calls could not be saved.`));
   row(c.models.length === 1 ? 'Model' : 'Models', c.models.join(', ') || '–');
   row('Work', `${plural(t.calls, 'request')}, ${plural(t.tools, 'tool call')}, ${plural(t.prompts, 'prompt')}`);
   row('Tokens', `${fmtTok(t.input + t.output)} total: ${fmtTok(t.input)} in (${fmtTok(t.cached)} cached), ${fmtTok(t.output)} out`);
@@ -305,7 +315,7 @@ async function renderDetails(key, name) {
   if (!key || split(key)[1] === ABOUT) { box.replaceChildren(); return; }
   box.replaceChildren(h('p', { class: 'dim' }, 'Reading…'));
   let kids;
-  try { const v = (await api('/api/details', { cells: [request(key)] })).cells[0]; kids = v.requests.length ? detail(v.requests[0]) : detailEnd(v); }
+  try { const v = (await api('/api/details', { cells: [request(key)] })).cells[0]; kids = v.requests.length ? detail(v.requests[0], cellOf(key)?.differs) : detailEnd(v); }
   catch (e) { kids = [h('p', { class: 'bad' }, e.message)]; }
   if (detailsFor === what) box.replaceChildren(...(name ? [h('h2', {}, name)] : []), ...kids);
 }
@@ -328,11 +338,13 @@ function toolParts(calls, also = '') {
 const strayParts = v => toolParts(v.tool_calls_of_missing_requests, '. Its request was not captured');
 // The last cell of a session: what came after its last request.
 const detailEnd = v => [...part('Not answered', list(v.prompts_without_a_request), true), ...(v.after_last_request.length ? part('Logged at the end', v.after_last_request) : []), ...strayParts(v)];
-function detail(r) {
+// `differs`: where telemetry and the proxy say different things of the request ({ what, telemetry, proxy }).
+function detail(r, differs = []) {
   const facts = [['Outcome', r.outcome], ['Model', r.model], ['Stop reason', r.stop_reason], ['Time', new Date(r.time).toLocaleString()], ['Duration', fmtDur(r.duration_ms)],
     ['Tokens', [['in', r.input_tokens], ['cache read', r.cache_read_tokens ?? r.cached_tokens], ['cache write', r.cache_write_tokens], ['out', r.output_tokens]].filter(([, n]) => n != null).map(([w, n]) => `${n.toLocaleString()} ${w}`).join(', ')],
     ['Cost', fmtCost(r.cost_usd)]].filter(([, v]) => v);
   return [h('div', {}, facts.map(([k, v]) => h('div', {}, h('span', { class: 'dim' }, k + ': '), v))),
+    ...differs.map(d => h('p', { class: 'warn' }, `≠ ${d.what}: ${d.telemetry} (telemetry), ${d.proxy} (proxy)`)),
     ...part('Refusal', r.stop_details), ...part('Errors', list(r.errors), true), ...part('Your prompt', list(r.prompt), true), ...part(r.prompt ? 'Also given' : 'Given', list(r.other_input), true),
     ...(r.tool_results_given ? [h('p', { class: 'dim' }, `Given ${plural(r.tool_results_given, 'tool result')}: see the request that asked for them.`)] : []),
     ...part('Thinking', r.thinking, true), ...part('Answer', r.answer, true),
@@ -342,8 +354,8 @@ function detail(r) {
 // ------------------------------------------------------------------ finding sessions
 let at = 0;
 function found() {
-  const q = $('addId').value.trim().toLowerCase(), taken = new Set(S.ids.flatMap(id => [id, columnOf(id)?.id]));
-  return (S.sessions ?? []).filter(s => !s.parent && !taken.has(s.id) && s.calls > 0 && [s.id, s.title, s.service, ...s.models].join(' ').toLowerCase().includes(q)).slice(0, 40);
+  const look = createInspectorOnce(), q = $('addId').value.trim().toLowerCase(), taken = new Set(S.ids.flatMap(id => [id, columnOf(id)?.id]));
+  return (S.sessions ?? []).filter(s => !s.parent && !taken.has(s.id) && s.calls > 0 && [s.id, s.title, s.service, look.SOURCES[s.source].text, ...s.models].join(' ').toLowerCase().includes(q)).slice(0, 40);
 }
 function renderFound(open = document.activeElement === $('addId')) {
   const list = found(), box = $('found');
@@ -354,7 +366,7 @@ function renderFound(open = document.activeElement === $('addId')) {
   const look = createInspectorOnce();
   box.replaceChildren(...list.map((s, i) => h('div', { class: 'hit' + (i === at ? ' on' : ''), role: 'option', 'aria-selected': String(i === at), onpointerdown: e => { e.preventDefault(); choose(s.id); } },
     badge(look.agentOf(s.service)), h('div', { class: 't' }, s.title || '(no prompt logged)'),
-    h('div', { class: 'm' }, `${s.id.slice(0, 8)} · ${new Date(s.last).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} · ${plural(s.calls, 'request')} · ${s.models.join(', ')}`))));
+    h('div', { class: 'm' }, sourceLabel(s.source), ` ${s.id.slice(0, 8)} · ${new Date(s.last).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} · ${plural(s.calls, 'request')} · ${s.models.join(', ')}`))));
   if (!list.length) box.replaceChildren(h('div', { class: 'hit' }, h('span'), h('div', { class: 't dim' }, 'No captured session matches')));
   box.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
 }

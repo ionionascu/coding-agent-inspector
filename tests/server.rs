@@ -464,6 +464,7 @@ async fn serves_the_page_and_setup_info() {
         ("/graph.js", "const Graph"),
         ("/flow.js", "const Flow"),
         ("/codex.js", "const Codex"),
+        ("/proxy.js", "const Relay"),
     ] {
         let r = http(srv.ui, "GET", path, &[], b"");
         assert_eq!(r.status, 200);
@@ -498,8 +499,21 @@ async fn serves_the_page_and_setup_info() {
             .unwrap()
             .starts_with("[otel]\nexporter = { otlp-http = { endpoint = \"http://127.0.0.1:")
     );
-    // The startup banner says it too.
-    srv.wait_for_output("-c 'otel.log_user_prompt=true'");
+    // Pasting the banner into Bash must run one command, ending on the last flag.
+    srv.wait_for_output("Run Codex with");
+    let command = format!(
+        r#"  codex \
+    -c 'otel.exporter={}' \
+    -c 'otel.log_user_prompt=true' \
+    -c 'otel.log_agent_responses=true' \
+    -c 'otel.log_sse_deltas=false' \
+    -c 'otel.tool_result.max_bytes=65536'"#,
+        info["codex"]["otel.exporter"].as_str().unwrap()
+    );
+    assert_eq!(srv.wait_for_output(""), "");
+    for line in command.lines() {
+        assert_eq!(srv.wait_for_output(""), line);
+    }
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-// The inspector's own page logic (assets/codex.js, graph.js, flow.js and the script of index.html),
+// The inspector's own page logic (assets/codex.js, proxy.js, graph.js, flow.js and the script of index.html),
 // so this page says the same of a call as the inspector does: what belongs to it, whether it was
 // refused, discarded, sent again or cancelled, and how Codex's events read. The server puts that
 // code in the marked place below. It runs with browser globals that do nothing, as in
@@ -13,7 +13,7 @@ const none = () => 0;
 export function createInspector() {
   return (function (document, window, navigator, localStorage, location, WebSocket, fetch, requestAnimationFrame, setInterval, setTimeout, clearTimeout) {
     /* INSPECTOR LOGIC */
-    return { S, addEvents, buildSession, linkRows, rootThread, agentOf, toolCallers, toolParamsPreview, isStd, Graph, Codex, Flow };
+    return { S, addEvents, buildSession, linkRows, rootThread, agentOf, toolCallers, toolParamsPreview, isStd, SOURCES, Graph, Codex, Flow };
   })(nothing(), nothing(), nothing(), nothing(), { hash: '', protocol: 'http:', host: '' }, class { close() {} },
     () => new Promise(() => {}), none, none, none, none);
 }

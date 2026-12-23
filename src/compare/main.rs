@@ -110,7 +110,7 @@ struct App {
 
 type St = State<Arc<App>>;
 
-/// `assets/compare/logic.js` with the inspector's page logic in it: codex.js, graph.js, flow.js and
+/// `assets/compare/logic.js` with the inspector's page logic in it: codex.js, proxy.js, graph.js, flow.js and
 /// the script of index.html, as scripts/export-session.mjs runs them.
 fn logic_js(template: &str) -> String {
     let html = include_str!("../../assets/index.html");
@@ -120,6 +120,7 @@ fn logic_js(template: &str) -> String {
         .map_or("", |(script, _)| script);
     let logic = [
         include_str!("../../assets/codex.js"),
+        include_str!("../../assets/proxy.js"),
         include_str!("../../assets/graph.js"),
         include_str!("../../assets/flow.js"),
         script,
@@ -394,6 +395,7 @@ mod tests {
         assert!(!js.contains("/* INSPECTOR LOGIC */"));
         for part in [
             include_str!("../../assets/codex.js"),
+            include_str!("../../assets/proxy.js"),
             include_str!("../../assets/graph.js"),
             include_str!("../../assets/flow.js"),
             "function linkRows(",

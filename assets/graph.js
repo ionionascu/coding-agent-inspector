@@ -84,12 +84,13 @@ const Graph = (() => {
   // when their stream broke (`cuts`), stopped when it stopped reading them (`stops`).
   const modelTrouble = x => [x.errors ? plural(x.errors, 'error') : '', x.refusals ? `🚫 ${x.refusals} refused` : '',
     x.fallbacks ? `↪ ${x.fallbacks} to fallback` : '', x.cuts ? `✂ ${x.cuts} cut off` : '', x.stops ? `■ ${x.stops} stopped` : '',
-    x.discards ? `⚠ ${x.discards} discarded` : '',
+    x.unseen ? `? ${x.unseen} end unknown` : '', x.discards ? `⚠ ${x.discards} discarded` : '',
     x.lost ? `∅ ${x.lost} no response` : ''].filter(Boolean);
   const troubleLines = x => (x.errors ? `\n${plural(x.errors, 'error')}` : '') + (x.refusals ? `\n${x.refusals} refused (the call ended in a refusal)` : '')
     + (x.fallbacks ? `\n${x.fallbacks} refused, then answered by another model (server-side fallback)` : '')
     + (x.cuts ? `\n${x.cuts} cut off (the response stream broke before the response ended)` : '')
     + (x.stops ? `\n${x.stops} stopped (Claude Code stopped reading the response)` : '')
+    + (x.unseen ? `\n${x.unseen} of which how it ended is not known (the inspector stopped, or lost the connection, before it did)` : '')
     + (x.discards ? `\n${x.discards} discarded (Claude Code left the response out of the conversation)` : '')
     + (x.lost ? `\n${x.lost} sent, no response logged (cancelled, dropped, or not logged): tokens and cost unknown` : '');
   const fmtBytes = n => n < 1000 ? n + ' B' : fmtTok(n) + 'B';
@@ -282,15 +283,20 @@ const Graph = (() => {
   // The text of a terminal command. Long values reach the browser cut off (the websocket sends a
   // preview), so a command that was cut is read from its stored event, fetched once; until it
   // arrives the command is left out rather than read from the preview.
-  const fullEvs = new Map();   // event id -> { p: the fetch, attrs: its attributes, null while fetching, false if it failed }
+  const fullEvs = new Map();   // event id -> { from: the fetches it is read from, attrs: its attributes, null while fetching, false if it failed }
   let fullVer = 0;
+  // The fetches an event is read from: its own, or for one joined from two records (proxy.js),
+  // whose joining is made anew each time it is asked for, those of its records.
+  const fetchesOf = e => (e.remake ? [e.logged, e.relayed].filter(Boolean) : [e]).map(x => S.full.get(x.id));
   // The attributes of a cut-off event, fetched once; null until they arrive, false if the fetch failed.
   function fullAttrs(e) {
     let f = fullEvs.get(e.id);
-    // A new snapshot (S.full cleared) may reuse ids for other events: fetch again.
-    if (!f || (S.full.get(e.id) !== f.p && f.attrs !== null)) {
+    const from = fetchesOf(e);
+    // A new snapshot (S.full cleared) may reuse ids for other events, and a second record may have
+    // joined the first: fetch again.
+    if (!f || (f.attrs !== null && (f.from.length !== from.length || f.from.some((p, i) => p !== from[i])))) {
       const p = fetchFull(e);
-      f = { p, attrs: null };
+      f = { from: fetchesOf(e), attrs: null };
       fullEvs.set(e.id, f);
       p.then(full => {
         f.attrs = full.attrs?.['inspector.fetch_error'] ? false : (full.attrs || {});
@@ -631,7 +637,8 @@ const Graph = (() => {
     for (const e of events) {
       const a = e.attrs || {};
       if (a.request_id && a.agent_id && !rqAgent.has(a.request_id)) rqAgent.set(a.request_id, a.agent_id);
-      if (e.kind !== 'log') continue;
+      // Only the proxy saw it: it knows no query sources, without which nothing is judged.
+      if (e.kind !== 'log' || e.src === 'proxy') continue;
       if (e.name === 'compaction') { compactions.push({ ts: at(e), who: canonAgent(a.agent_id) || '' }); continue; }
       if (!a.request_body_id || (e.name !== 'api_request_body' && e.name !== 'api_response_body')) continue;
       let c = calls.get(a.request_body_id);
@@ -658,7 +665,10 @@ const Graph = (() => {
   // nothing for these calls, or a normal end: discardedCalls, retriedCalls and cancelledCalls
   // infer them there. Returns "failed", "cancelled" or null (absent, or a value not documented).
   const REQUEST_STATUSES = new Set(['failed', 'cancelled']);
-  const requestStatus = a => REQUEST_STATUSES.has(a?.request_status) ? a.request_status : null;
+  const requestStatus = a => REQUEST_STATUSES.has(a?.request_status) && !endUnknown(a) ? a.request_status : null;
+  // A call the proxy recorded whose end it did not see, and no telemetry tells: neither whole nor
+  // cut off.
+  const endUnknown = a => a?.['inspector.ending'] === 'unknown';
   // The request body of each such call that logged no response body: the response body is the
   // only event that names both a request_body_id and a request_id, so without it the api_request
   // stands apart from its request. It belongs to the latest request body that the same agent sent
@@ -677,7 +687,7 @@ const Graph = (() => {
     const modelOf = e => e.attrs?.model || e.summary?.model || '';
     const place = e => [canonAgent(e.attrs.agent_id) || '', e.attrs.query_source || '', modelOf(e)].join('|');
     const bodies = logs.filter(e => e.name === 'api_request_body' && e.attrs?.request_body_id && modelOf(e) && !withBody.has(e.attrs.request_body_id));
-    const ends = logs.filter(e => e.name === 'api_request' && requestStatus(e.attrs) && e.attrs.request_id && e.attrs.model && !answered.has(e.attrs.request_id))
+    const ends = logs.filter(e => e.name === 'api_request' && requestStatus(e.attrs) && !e.attrs.request_body_id && e.attrs.request_id && e.attrs.model && !answered.has(e.attrs.request_id))
       .sort((x, y) => logOrder(at(x), at(y)));
     const out = new Map(), taken = new Set();
     for (const e of ends) {
@@ -759,7 +769,7 @@ const Graph = (() => {
   // The query source of the call that asked for a tool (its decision event `d`), for
   // finishedTools; undefined when unknown. Codex has no query sources: each of its threads runs
   // one query, so a Codex tool's query is the thread's ('', as its requests carry none).
-  const toolQuery = (d, rqSrc) => rqSrc.get(d?.attrs?.request_id) ?? (d?.rawName ? '' : undefined);
+  const toolQuery = (d, rqSrc) => rqSrc.get(d?.attrs?.request_id) ?? (d?.rawName || d?.reported ? '' : undefined);
   // When a model request was sent: its body's time, or the end of its api_request / api_error
   // minus its duration. null when that can't be told.
   const sentAt = e => e.name === 'api_request_body' ? e.ts_ms
@@ -774,7 +784,7 @@ const Graph = (() => {
     noCost = !!s.noCost;
     // The main icon is the session's agent: the one its service.name names, as the badge in the
     // list does. Without one, the events tell: Codex's are codex.*, the rest are Claude Code's.
-    const agentName = s.meta?.service ? agentOf(s.meta.service).name : all.some(e => e.rawName) ? 'Codex' : 'Claude Code';
+    const agentName = s.meta?.service ? agentOf(s.meta.service).name : all.some(e => e.rawName) ? 'Codex' : s.capture && all.every(e => e.src === 'proxy') ? agentOf(null).name : 'Claude Code';
     // A session that exited runs nothing any more: no call is in flight, no task in the background.
     const exited = exitedAt(all) != null;
     const sessionActive = !exited && now - s.last < RUNNING_WINDOW;
@@ -801,14 +811,14 @@ const Graph = (() => {
     const g = { nodes: new Map(), edges: new Map() };
     const node = (key, init) => {
       let n = g.nodes.get(key);
-      if (!n) { n = { key, first: Infinity, calls: 0, cost: 0, fails: 0, refusals: 0, fallbacks: 0, cuts: 0, stops: 0, discards: 0, lost: 0, list: [], ...init() }; g.nodes.set(key, n); }
+      if (!n) { n = { key, first: Infinity, calls: 0, cost: 0, fails: 0, refusals: 0, fallbacks: 0, cuts: 0, stops: 0, unseen: 0, discards: 0, lost: 0, list: [], ...init() }; g.nodes.set(key, n); }
       return n;
     };
     const edge = (from, to, cls) => {
       const k = from + '>' + to;
       let x = g.edges.get(k);
       if (!x) {
-        x = { key: k, from, to, cls, n: 0, tin: 0, cr: 0, cw: 0, tout: 0, cost: 0, errors: 0, refusals: 0, fallbacks: 0, cuts: 0, stops: 0, discards: 0, lost: 0, bytes: 0, fails: 0, rejects: 0, inflight: 0, bg: 0, msgs: 0 };
+        x = { key: k, from, to, cls, n: 0, tin: 0, cr: 0, cw: 0, tout: 0, cost: 0, errors: 0, refusals: 0, fallbacks: 0, cuts: 0, stops: 0, unseen: 0, discards: 0, lost: 0, bytes: 0, fails: 0, rejects: 0, inflight: 0, bg: 0, msgs: 0 };
         g.edges.set(k, x);
       }
       return x;
@@ -897,6 +907,7 @@ const Graph = (() => {
           const early = requestStatus(a);
           if (early === 'failed') { up.cuts++; m.cuts++; }
           else if (early === 'cancelled') { up.stops++; m.stops++; }
+          else if (endUnknown(a)) { up.unseen++; m.unseen++; }
           else if (discarded.has(a.request_id)) { up.discards++; m.discards++; }
           const rf = refused.get(a.request_id);
           if (rf && !rf.logged) {
@@ -969,6 +980,8 @@ const Graph = (() => {
     for (const id of interrupted) closed.add(id);
     for (const { e, who } of ends) {
       if (e.name === 'api_request' && answered.has(e.attrs.request_id)) continue;
+      // One joined with the proxy's record names its request body.
+      if (e.attrs.request_body_id) { closed.add(e.attrs.request_body_id); continue; }
       const start = e.ts_ms - (num(e.attrs.duration_ms) || 0);
       let best = null;
       for (const b of bodies) {
@@ -986,7 +999,8 @@ const Graph = (() => {
     const items = bodies.map(b => ({
       id: b.id, ts: b.e.ts_ms, who: b.who, qsrc: b.e.attrs.query_source, pos: convPos(b.e.summary), ended: closed.has(b.id),
       sent: [b.e.ts_ms, b.e.seq ?? 0, b.e.id], main: !b.aid && !b.e.rawName, fp: b.e.summary?.fingerprint,
-    }));
+      watched: !!b.e.relayed,
+    })).filter(c => c.ended || !c.watched);   // the proxy sees how its calls end: one without an end runs (as in buildSession)
     // A retry sends the same request again: an earlier attempt is over once a later one exists.
     // Only an identical request (same model, system prompt, tools and messages: the fingerprint)
     // counts; parallel calls that merely share the last user message stay in flight separately.
@@ -1246,7 +1260,7 @@ const Graph = (() => {
         n.title = [`Subagent ${n.type}`, n.desc, `id: ${n.id}`, `status: ${n.status}`, `${plural(n.calls, 'model call')}, ${money(n.cost)}`, plural(toolCalls, 'tool call'), n.swap && `model switched: ${n.swap}`].filter(Boolean).join('\n');
       } else if (n.kind === 'model') {
         n.label = modelShort(n.model);
-        const trouble = { errors: n.fails, refusals: n.refusals, fallbacks: n.fallbacks, cuts: n.cuts, stops: n.stops, discards: n.discards, lost: n.lost };
+        const trouble = { errors: n.fails, refusals: n.refusals, fallbacks: n.fallbacks, cuts: n.cuts, stops: n.stops, unseen: n.unseen, discards: n.discards, lost: n.lost };
         // Only calls without a response logged: no cost is known, so none is shown.
         const unknown = !n.calls && n.lost && !n.fails && !n.refusals && !n.fallbacks;
         n.sub = unknown ? `${plural(n.lost, 'call')} · no response logged` : `${plural(n.calls, 'call')} · ${money(n.cost)}`;
@@ -1291,7 +1305,7 @@ const Graph = (() => {
             e.l1 = plural(e.lost, 'call'); e.l2 = 'no response logged';
             e.title = `${plural(e.lost, 'model request')} sent, no response logged (cancelled, dropped, or not logged): tokens and cost unknown`;
           }
-          e.w = sent; e.sig = `${e.n}:${sent}:${e.errors}:${e.refusals}:${e.fallbacks}:${e.cuts}:${e.stops}:${e.lost}:${e.discards}`;
+          e.w = sent; e.sig = `${e.n}:${sent}:${e.unseen}:${e.errors}:${e.refusals}:${e.fallbacks}:${e.cuts}:${e.stops}:${e.lost}:${e.discards}`;
           e.pend = e.inflight;
           e.pl1 = `⏳ ${e.inflight} in flight`;
           e.ptitle = `${plural(e.inflight, 'model request')} sent, response not received yet`;
@@ -2334,7 +2348,7 @@ const Graph = (() => {
     } else if (n.kind === 'model') {
       body.push(kvGrid({ model: n.model, calls: n.calls, errors: n.fails, refused: n.refusals || null,
         'refused, then answered by another model': n.fallbacks || null, 'cut off (stream broke)': n.cuts || null,
-        'stopped by Claude Code': n.stops || null, 'discarded by Claude Code': n.discards || null, cost: money(n.cost) }));
+        'stopped by Claude Code': n.stops || null, 'end not known': n.unseen || null, 'discarded by Claude Code': n.discards || null, cost: money(n.cost) }));
       body.push(el('h4', { text: 'Callers' }), table(['agent', 'calls', 'sent', 'received', 'cost'], tokRows(inEdges, 'model')));
       body.push(...modelCallList(n, G.session?.rows));
     } else if (n.kind === 'tool') {
@@ -2445,5 +2459,5 @@ const Graph = (() => {
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
   // toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices and agentMessage are shared with the
   // flow view (flow.js).
-  return { ARR, render, select, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, commandEffects, runText, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, yourPrompt, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, requestStatus, earlyEndBodies, refusedCalls, refusalText, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, select, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, commandEffects, runText, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, yourPrompt, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, requestStatus, endUnknown, earlyEndBodies, refusedCalls, refusalText, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
 })();

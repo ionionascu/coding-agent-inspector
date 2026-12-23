@@ -4,7 +4,7 @@ Anyone can open an issue or submit a pull request from a fork. Ion Ionascu revie
 
 For a bug report, include the inspector version (`coding-agent-inspector --version`), Claude Code version (`claude --version`) or Codex version (`codex --version`), OS, CPU architecture, browser, steps to reproduce, and expected and actual results. Use a synthetic session. Captures, terminal logs and screenshots may contain prompts, credentials, file paths or proprietary code. Report vulnerabilities through the [security policy](SECURITY.md).
 
-For a change, create a branch in your fork, add a test that exercises the affected behavior, and open a PR against `main`. Explain what changed and how you verified it. Keep earlier Claude Code and Codex releases working: read a changed event format beside the old one. If a change needs a newer release anyway, say so in the PR and list it under [Supported versions](docs/limitations.md#supported-versions). The project uses stable Rust, Node 22 or later, and Chrome for the browser test. Run these checks from the repository root.
+For a change, create a branch in your fork, add a test that exercises the affected behavior, update the docs it affects (the README, [`docs/`](docs), [SECURITY.md](SECURITY.md)), and open a PR against `main`. Keep it to one change. Explain what changed and how you verified it. Keep earlier Claude Code and Codex releases working: read a changed event format beside the old one. If a change needs a newer release anyway, say so in the PR and list it under [Supported versions](docs/limitations.md#supported-versions). The project uses stable Rust, Node 22 or later, and Chrome for the browser tests. Run these checks from the repository root, in this order: the export's tests run the binary that `cargo build` makes.
 
 ```sh
 cargo fmt --all --check
@@ -14,6 +14,12 @@ cargo build --locked
 node --test tests/js/*.test.mjs
 node --test tests/e2e/*.test.mjs
 ```
+
+CI runs three more, which matter only when a change touches what they cover:
+
+- **A launcher:** `shellcheck claude-with-inspector.sh codex-with-inspector.sh`. Keep an agent's `.sh` and `.cmd` launchers alike.
+- **A dependency:** CI builds the third-party notices with `cargo about`, which fails unless every dependency's license is one that [`about.toml`](about.toml) accepts. Add a dependency only when the standard library and the crates already used don't do it, and say in `Cargo.toml` why it is there. The pages and scripts take none: they are plain HTML, CSS and JavaScript, with no packages and no build step.
+- **Release packaging** ([`.github/release/`](.github/release), the workflows): `bash tests/release/macos.sh`, on macOS.
 
 ## Teach the inspector a command
 
@@ -41,4 +47,6 @@ write = ["out"]
 
 [`rules/provenance.toml`](rules/provenance.toml) sets what [Provenance](docs/ui-guide.md#provenance) compares: which tools' results are untrusted sources, which tool calls are checked, which of their fields and which fields a check needs, the kinds of fragment (URLs, domains, paths, long tokens) with their minimum lengths, the top-level domains that make a host name written alone a domain, the common values to ignore, and the input fields Claude Code logs as "<N chars; not recorded>" once a call ran. Every entry has examples too: a text and the fragments it yields, a tool call and the fragments read from it (or that it lacks what the check needs), a tool that is or isn't a source (or, for a command too long or complex to read or a call without one, may be), or a logged value and whether it stands for text not recorded. `cargo test provenance` checks them. The matching itself is in [`src/provenance.rs`](src/provenance.rs).
 
-The tests create temporary directories and start the inspector on separate free ports, so they leave a running inspector and its `data/` alone. The browser test is skipped without Chrome; set `CHROME` if it isn't found. Measure coverage with `cargo llvm-cov --summary-only` and `node --test --experimental-test-coverage tests/js/*.test.mjs`. CI also measures Rust line coverage and exercises each packaged executable and launcher. See [AGENTS.md](AGENTS.md) for the storage, telemetry, UI and test requirements.
+The tests create temporary directories and start the inspector on separate free ports, so they leave a running inspector and its `data/` alone. The browser tests are skipped without Chrome; set `CHROME` if it isn't found. Use synthetic data in tests, never a real capture. Measure coverage with `cargo llvm-cov --locked --summary-only --fail-under-lines 95` and `node --test --experimental-test-coverage tests/js/*.test.mjs`: CI requires Rust line coverage of at least 95%, and exercises each packaged executable and launcher.
+
+[AGENTS.md](AGENTS.md) holds the requirements a change must keep (storage, telemetry, the pages, provenance, the proxy, tests) and the project's coding practices. Coding agents read it by themselves. It holds for a change written by hand too.

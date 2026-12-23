@@ -121,13 +121,13 @@ def smoke_test(folder, project, version, windows):
         stub = project.parent / "claude.cmd"
         stub.write_text(
             "@echo off\necho %OTEL_EXPORTER_OTLP_ENDPOINT%\necho %OTEL_EXPORTER_OTLP_LOGS_ENDPOINT%\n"
-            "echo %OTEL_LOG_RAW_API_BODIES%\necho %~1\necho %~2\n"
+            "echo %OTEL_LOG_RAW_API_BODIES%\necho base=%ANTHROPIC_BASE_URL%\necho %~1\necho %~2\n"
         )
     else:
         stub = project.parent / "claude"
         stub.write_text(
             '#!/bin/sh\nprintf "%s\\n" "$OTEL_EXPORTER_OTLP_ENDPOINT" "$OTEL_EXPORTER_OTLP_LOGS_ENDPOINT" '
-            '"$OTEL_LOG_RAW_API_BODIES" "$@"\n'
+            '"$OTEL_LOG_RAW_API_BODIES" "base=$ANTHROPIC_BASE_URL" "$@"\n'
         )
         stub.chmod(0o755)
 
@@ -135,6 +135,8 @@ def smoke_test(folder, project, version, windows):
     env["PATH"] = str(stub.parent) + os.pathsep + env["PATH"]
     env.pop("INSPECTOR_OTLP", None)
     env.pop("INSPECTOR_DATA_DIR", None)
+    env.pop("INSPECTOR_PROXY", None)
+    env.pop("ANTHROPIC_BASE_URL", None)
     env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = "https://collector.example.invalid/v1/logs"
     args = [launcher, "--resume", "two words"]
     if windows:
@@ -145,7 +147,13 @@ def smoke_test(folder, project, version, windows):
             env["INSPECTOR_OTLP"] = base
         endpoint = base or "http://127.0.0.1:4318"
         values = subprocess.check_output(args, env=env, cwd=project, text=True).splitlines()
-        assert values == [endpoint, endpoint.rstrip("/") + "/v1/logs", f"file:{raw}", "--resume", "two words"], values
+        assert values == [endpoint, endpoint.rstrip("/") + "/v1/logs", f"file:{raw}", "base=", "--resume", "two words"], values
+    # The proxy is opt-in, and never takes the place of a gateway already in use.
+    for proxy, base in [("1", "http://127.0.0.1:4320/anthropic"), ("http://127.0.0.1:9/s/x/gw", "http://127.0.0.1:9/s/x/gw"), ("0", "")]:
+        out = subprocess.check_output(args, env={**env, "INSPECTOR_PROXY": proxy}, cwd=project, text=True)
+        assert out.splitlines()[3] == f"base={base}", out
+    taken = {**env, "INSPECTOR_PROXY": "1", "ANTHROPIC_BASE_URL": "https://gateway.example.invalid"}
+    assert subprocess.run(args, env=taken, cwd=project, capture_output=True).returncode == 1
     assert raw.is_dir()
     smoke_test_codex(codex_launcher, project, env, windows)
 
@@ -179,6 +187,9 @@ def smoke_test_codex(launcher, project, env, windows):
             "-c", "otel.log_user_prompt=true", "-c", "otel.log_agent_responses=true",
             "-c", "otel.log_sse_deltas=false", "-c", "otel.tool_result.max_bytes=65536",
             "resume", "two words"], out
+    out = subprocess.check_output(args, env={**env, "INSPECTOR_PROXY": "1"}, cwd=project, text=True)
+    url = "http://127.0.0.1:4320/codex"
+    assert (f'"openai_base_url=\\"{url}\\""' if windows else f'openai_base_url="{url}"') in out, out
 
 
 def main(target):

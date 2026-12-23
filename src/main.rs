@@ -15,12 +15,15 @@ use axum::{
 };
 use clap::Parser;
 use coding_agent_inspector::bodies::{
-    BodyErr, confine, full_payload, incoming_candidate, load_body, read_body_file, stored_candidate,
+    BodyErr, Dirs, confine, full_payload, incoming_candidate, load_body, read_body_file,
+    stored_candidate,
 };
 use coding_agent_inspector::model::Event;
+use coding_agent_inspector::proxy::record::Recorder;
+use coding_agent_inspector::proxy::relay::{self, Relay, Upstreams};
 use coding_agent_inspector::store::Store;
 use coding_agent_inspector::web::{self, check_host};
-use coding_agent_inspector::{codex, explain, model, otlp, provenance};
+use coding_agent_inspector::{codex, explain, model, otlp, provenance, proxy};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -38,6 +41,7 @@ const MAX_BODY: usize = 512 * 1024 * 1024;
 const GRAPH_JS: &str = include_str!("../assets/graph.js");
 const CODEX_JS: &str = include_str!("../assets/codex.js");
 const FLOW_JS: &str = include_str!("../assets/flow.js");
+const PROXY_JS: &str = include_str!("../assets/proxy.js");
 
 #[derive(Parser, Debug)]
 #[command(version, about)]
@@ -71,11 +75,33 @@ struct Args {
     /// tool calls to standard output, and exits. Used by scripts/export-session.mjs.
     #[arg(long, hide = true)]
     provenance_stdin: bool,
+    /// Reads stored events the proxy recorded (bodies inline) from standard input, writes the
+    /// bodies in the inspector's format to standard output, and exits. Used by
+    /// scripts/export-session.mjs.
+    #[arg(long, hide = true)]
+    convert_stdin: bool,
+    /// Also run a local proxy that records the model calls sent through it (see docs/proxy.md).
+    /// Only agents whose base URL names it use it.
+    #[arg(long)]
+    proxy: bool,
+    /// Port of the proxy. It listens on 127.0.0.1 only, whatever --host says.
+    #[arg(long, default_value_t = 4320)]
+    proxy_port: u16,
+    /// Another provider the proxy may pass calls to, as name=url (repeatable), e.g.
+    /// openrouter=https://openrouter.ai/api. A built-in name (anthropic, openai, chatgpt) gets
+    /// this address instead of its own.
+    #[arg(long = "proxy-upstream", value_name = "NAME=URL")]
+    proxy_upstream: Vec<String>,
+    /// Keep no request or response bodies, nor text from them: only models, sizes, tokens and
+    /// timing.
+    #[arg(long)]
+    proxy_no_bodies: bool,
 }
 
 struct AppState {
     store: Arc<Store>,
-    raw_dir: PathBuf,
+    /// Where bodies are read from: those Claude Code wrote, and those the proxy did.
+    dirs: Dirs,
     data_dir: PathBuf,
     otlp_endpoint: String,
     /// Origins allowed to open the websocket (the UI's own addresses).
@@ -88,6 +114,33 @@ struct AppState {
     provenance: provenance::Cache,
     /// Each session's bodies asked about by /api/provenance, kept and added to.
     prov_bodies: ProvBodies,
+    /// The proxy, when it runs.
+    proxy: Option<ProxyState>,
+}
+
+struct ProxyState {
+    url: String,
+    upstreams: Upstreams,
+    bodies: bool,
+    recorder: Arc<Recorder>,
+}
+
+impl ProxyState {
+    fn info(&self) -> Value {
+        let h = self
+            .recorder
+            .health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        json!({
+            "url": self.url,
+            "upstreams": self.upstreams.list().map(|(n, u)| json!({"name": n, "url": u})).collect::<Vec<_>>(),
+            "bodies": self.bodies,
+            "calls": h.calls,
+            "unsaved": h.unsaved,
+            "last_error": h.last_error,
+        })
+    }
 }
 
 type St = State<Arc<AppState>>;
@@ -101,6 +154,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", provenance::run_stdin(&input)?);
         return Ok(());
     }
+    if args.convert_stdin {
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)?;
+        println!("{}", proxy::convert_stdin(&input)?);
+        return Ok(());
+    }
+    let upstreams = Upstreams::new(&args.proxy_upstream, args.proxy_port)?;
     std::fs::create_dir_all(&args.data_dir)?;
     let data_dir = args.data_dir.canonicalize()?;
     let raw_dir = args
@@ -111,6 +171,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Canonical, so containment checks compare real paths.
     let raw_dir = raw_dir.canonicalize()?;
     let store = Store::open(data_dir.join("events"))?;
+    let dirs = Dirs::new(raw_dir.clone(), &data_dir);
+    let proxy = if args.proxy {
+        let bodies = !args.proxy_no_bodies;
+        Some(ProxyState {
+            url: format!("http://127.0.0.1:{}", args.proxy_port),
+            upstreams: upstreams.clone(),
+            bodies,
+            recorder: Recorder::start(store.clone(), bodies.then(|| dirs.proxy.clone()))?,
+        })
+    } else {
+        None
+    };
 
     let explainer = explain::Explainer::new(
         std::env::var(explain::KEY_VAR).ok(),
@@ -125,7 +197,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ui_origins = ui_hosts.iter().map(|h| format!("http://{h}")).collect();
     let state = Arc::new(AppState {
         store: store.clone(),
-        raw_dir: raw_dir.clone(),
+        dirs,
         data_dir: data_dir.clone(),
         otlp_endpoint: otlp_endpoint.clone(),
         ui_origins,
@@ -133,6 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         explainer: explainer.clone(),
         provenance: provenance::Cache::default(),
         prov_bodies: ProvBodies::default(),
+        proxy,
     });
 
     let ui = Router::new()
@@ -164,6 +237,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             }),
         )
+        .route(
+            "/proxy.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    PROXY_JS,
+                )
+            }),
+        )
         .route("/ws", get(ws_handler))
         .route("/api/events/{id}", get(get_event))
         .route("/api/info", get(info))
@@ -184,6 +266,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let otlp_addr: SocketAddr = format!("{}:{}", args.host, args.otlp_port).parse()?;
     let ui_listener = tokio::net::TcpListener::bind(ui_addr).await?;
     let otlp_listener = tokio::net::TcpListener::bind(otlp_addr).await?;
+    // Never on another address, whatever --host says: it passes on whatever key it is sent.
+    let relay = match &state.proxy {
+        Some(p) => {
+            let hosts = Arc::new(web::allowed_hosts("127.0.0.1", &[], args.proxy_port));
+            let app = Router::new()
+                .fallback(relay::handle)
+                .with_state(Relay::new(upstreams, p.recorder.clone())?)
+                .layer(middleware::from_fn_with_state(hosts, check_host));
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", args.proxy_port)).await?;
+            Some((l, app))
+        }
+        None => None,
+    };
 
     println!(
         "Coding Agent Inspector {} by Ion Ionascu",
@@ -204,6 +299,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             explain::KEY_VAR
         ),
     }
+    match &state.proxy {
+        Some(p) => println!(
+            "  proxy    : {}/<upstream>  ({}{})",
+            p.url,
+            p.upstreams
+                .list()
+                .map(|(n, _)| n)
+                .collect::<Vec<_>>()
+                .join(", "),
+            if p.bodies { "" } else { "; no bodies kept" }
+        ),
+        None => println!("  proxy    : off (start with --proxy to record model calls themselves)"),
+    }
     println!();
     println!(
         "Run Claude Code with these environment variables (e.g. in your shell or ~/.claude/settings.json \"env\"):"
@@ -214,17 +322,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!();
     println!(
-        "Run Codex with these settings (in the [otel] table of ~/.codex/config.toml, or each as -c key=value):"
+        "Run Codex with this Bash command (or set these keys without the otel. prefix under [otel] in ~/.codex/config.toml):"
     );
     println!();
+    print!("  codex");
     for (k, v) in codex_settings(&otlp_endpoint) {
-        println!("  -c '{k}={v}'");
+        print!(" \\\n    -c '{k}={v}'");
     }
-    println!();
+    println!("\n");
+    if let Some(p) = &state.proxy {
+        println!("To record their model calls through the proxy too, add:");
+        println!();
+        println!("  export ANTHROPIC_BASE_URL={}/anthropic", p.url);
+        println!("  -c 'openai_base_url=\"{}/codex\"'", p.url);
+        println!();
+    }
 
     // The OTLP server shuts down gracefully so in-flight requests (which wait for their disk
     // write) can finish. The UI server is just stopped: open websockets would keep it alive.
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let mut relay_stop = stop_rx.clone();
     let mut otlp_task = tokio::spawn(
         axum::serve(otlp_listener, otlp)
             .with_graceful_shutdown(async move {
@@ -232,18 +349,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .into_future(),
     );
+    // Calls that still run when the inspector stops get the same time to end.
+    let mut relay_task = tokio::spawn(async move {
+        let Some((listener, app)) = relay else {
+            return std::future::pending().await;
+        };
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = relay_stop.wait_for(|stop| *stop).await;
+            })
+            .await
+    });
     let mut ui_task = tokio::spawn(axum::serve(ui_listener, ui).into_future());
 
     let outcome: Result<(), Box<dyn std::error::Error>> = tokio::select! {
         r = &mut ui_task => Err(format!("web UI server stopped: {r:?}").into()),
         r = &mut otlp_task => Err(format!("OTLP server stopped: {r:?}").into()),
+        r = &mut relay_task => Err(format!("proxy stopped: {r:?}").into()),
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
 
     println!("shutting down: finishing in-flight OTLP requests and pending writes…");
     let _ = stop_tx.send(true);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    if let Some(p) = &state.proxy {
+        if !relay_task.is_finished()
+            && tokio::time::timeout_at(deadline, &mut relay_task)
+                .await
+                .is_err()
+        {
+            eprintln!(
+                "warning: model calls still running through the proxy after 10s; stopping anyway"
+            );
+        }
+        // What was relayed is saved while the store still takes it.
+        let recorder = p.recorder.clone();
+        tokio::task::spawn_blocking(move || recorder.shutdown()).await?;
+    }
+    relay_task.abort();
     if !otlp_task.is_finished()
-        && tokio::time::timeout(Duration::from_secs(10), &mut otlp_task)
+        && tokio::time::timeout_at(deadline, &mut otlp_task)
             .await
             .is_err()
     {
@@ -332,7 +477,7 @@ fn codex_toml(endpoint: &str) -> String {
 // ---------------- UI server ----------------
 
 async fn info(State(st): St) -> Json<Value> {
-    let env: serde_json::Map<String, Value> = env_vars(&st.otlp_endpoint, &st.raw_dir)
+    let env: serde_json::Map<String, Value> = env_vars(&st.otlp_endpoint, &st.dirs.raw)
         .into_iter()
         .map(|(k, v)| (k.to_string(), Value::String(v)))
         .collect();
@@ -343,7 +488,8 @@ async fn info(State(st): St) -> Json<Value> {
     Json(json!({
         "otlp_endpoint": st.otlp_endpoint,
         "data_dir": st.data_dir,
-        "raw_dir": st.raw_dir,
+        "raw_dir": st.dirs.raw,
+        "proxy": st.proxy.as_ref().map(ProxyState::info),
         "env": env,
         "codex": codex,
         "codex_toml": codex_toml(&st.otlp_endpoint),
@@ -405,7 +551,7 @@ fn provenance_of(st: &AppState, ids: &[u64]) -> Value {
     });
     let limits = provenance::Limits::default();
     let load = BodyFiles {
-        raw_dir: &st.raw_dir,
+        dirs: &st.dirs,
         max: limits.body_bytes,
     };
     // Each session's responses are checked together, so the links they share are read once.
@@ -474,16 +620,16 @@ impl ProvBodies {
 /// Body files read for provenance (`load_body`), each stamped by what identifies it on disk, so
 /// a link read from a file replaced or removed since is read again (see provenance.rs, `Stamp`).
 struct BodyFiles<'a> {
-    raw_dir: &'a Path,
+    dirs: &'a Dirs,
     max: u64,
 }
 
 impl provenance::Loader for BodyFiles<'_> {
     fn load(&self, e: &Event) -> Result<Value, provenance::Reason> {
-        load_body(e, self.raw_dir, self.max)
+        load_body(e, self.dirs.of(e), self.max)
     }
     fn stamp(&self, e: &Event) -> provenance::Stamp {
-        body_stamp(e, self.raw_dir)
+        body_stamp(e, self.dirs.of(e))
     }
 }
 
@@ -571,9 +717,12 @@ async fn explain_handler(State(st): St, headers: HeaderMap, body: Bytes) -> Resp
                 .into_response();
         }
     };
-    let raw_dir = st.raw_dir.clone();
+    let dirs = st.dirs.clone();
     let read = move |e: Arc<Event>| -> futures_util::future::BoxFuture<'static, Option<Value>> {
-        Box::pin(full_payload(e, raw_dir.clone()))
+        {
+            let dir = dirs.of(&e).to_path_buf();
+            Box::pin(full_payload(e, dir))
+        }
     };
     let qs = match explain::questions(&ask, &st.store, &read).await {
         Ok(qs) => qs,
@@ -593,8 +742,9 @@ async fn get_event(State(st): St, AxPath(id): AxPath<u64>) -> Response {
     if ev.payload.is_none()
         && let Some(r) = &ev.payload_ref
     {
-        let outcome = match stored_candidate(r, &st.raw_dir) {
-            Ok(candidate) => read_body_file(&candidate, &st.raw_dir, 1)
+        let dir = st.dirs.of(&ev);
+        let outcome = match stored_candidate(r, dir) {
+            Ok(candidate) => read_body_file(&candidate, dir, 1)
                 .await
                 .map_err(BodyErr::message),
             Err(e) => Err(e),
@@ -607,10 +757,27 @@ async fn get_event(State(st): St, AxPath(id): AxPath<u64>) -> Response {
             }
         }
     }
+    // A body the proxy relayed in another API's format: the page reads it in its own, and shows
+    // the original in Raw JSON.
+    let original = ev.payload.clone().and_then(|p| {
+        let c = proxy::canonical(&ev, p.clone());
+        (c != p).then(|| {
+            ev.payload = Some(c);
+            p
+        })
+    });
     // What a response stream's block indices say of it, read from the body itself: a summary
     // stored before the inspector looked for gaps says it too.
     ev.refresh_stream_integrity();
-    Json(ev).into_response()
+    let earlier = proxy::earlier_messages(&ev, &st.store, &st.dirs).await;
+    let mut v = serde_json::to_value(ev).unwrap_or_default();
+    if let Some(o) = original {
+        v["original"] = o;
+    }
+    if let Some(h) = earlier {
+        v["earlier"] = h;
+    }
+    Json(v).into_response()
 }
 
 async fn ws_handler(State(st): St, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
@@ -762,6 +929,11 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// The `inspector.` attributes are the proxy's marks: telemetry can't set them.
+fn strip_own_marks(e: &mut Event) {
+    e.attrs.retain(|k, _| !k.starts_with("inspector."));
+}
+
 async fn otlp_logs(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
     let json = match otlp_request_kind(&headers) {
         Ok(j) => j,
@@ -779,7 +951,8 @@ async fn otlp_logs(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
     let mut events: Vec<Event> = raws.into_iter().map(|r| model::from_log(r, now)).collect();
     st.messages.resolve_batch(&mut events);
     for e in &mut events {
-        attach_payload(e, &st.raw_dir).await;
+        strip_own_marks(e);
+        attach_payload(e, &st.dirs.raw).await;
     }
     log_batch("logs", &events);
     match st.store.add(events).await {
@@ -800,10 +973,11 @@ async fn otlp_traces(State(st): St, headers: HeaderMap, body: Bytes) -> Response
     match otlp::decode_traces(&data, json) {
         Ok(spans) => {
             let now = now_ms();
-            let events: Vec<Event> = spans
+            let mut events: Vec<Event> = spans
                 .into_iter()
                 .map(|s| model::from_span(s, now))
                 .collect();
+            events.iter_mut().for_each(strip_own_marks);
             log_batch("spans", &events);
             match st.store.add(events).await {
                 Ok(()) => otlp_ok(json),

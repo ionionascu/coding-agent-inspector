@@ -1,4 +1,4 @@
-// Loads the page's own scripts (assets/codex.js, assets/graph.js, assets/flow.js and the inline script of assets/index.html) into a
+// Loads the page's own scripts (assets/codex.js, assets/proxy.js, assets/graph.js, assets/flow.js and the inline script of assets/index.html) into a
 // Node vm context with stubbed browser globals, so their logic can be tested without a browser.
 // Rendering is never triggered: requestAnimationFrame does nothing.
 import vm from 'node:vm';
@@ -132,12 +132,12 @@ export function load({ now, fetch, hash = '', dom, setTimeout } = {}) {
     ...dom,
   });
   if (now != null) vm.runInContext(`Date.now = () => ${now};`, ctx);
-  for (const name of ['codex.js', 'graph.js', 'flow.js']) script(name, () => asset(name)).runInContext(ctx);
+  for (const name of ['codex.js', 'proxy.js', 'graph.js', 'flow.js']) script(name, () => asset(name)).runInContext(ctx);
   script('index.html', page).runInContext(ctx);
   // Top-level const/let/function declarations of both scripts.
   return vm.runInContext(`({ S, PAGE_SIZE, parseRoute, addEvents, buildSession, listPage, showMore, renderRows, rowView, rowVisible, refusalInfo, toolParamsPreview, eventSummary,
     fmtTok, fmtCost, fmtDur, oneLine, tryJson, stripReminders, baseModel, agentOf, renderSessionHead, fetchFull, overviewTab, responseTab, streamGapText, provMatchCounts, provMoreSources, rawTab, rootThread, renderStats, renderMore, visualView, visualHref, render,
-    linkRows, linkCell, jumpToRow, toolProvenance, wantProv, flushProv, forgetProv, staleProv, ranWith, rejectedNews, provSection, provAlso, rowSig, copy, Codex, Graph, Flow })`, ctx);
+    linkRows, linkCell, jumpToRow, toolProvenance, wantProv, flushProv, forgetProv, staleProv, ranWith, rejectedNews, provSection, provAlso, rowSig, copy, buildDetail, requestTab, captureLine, captureFacts, setupProxy, Codex, Relay, Graph, Flow })`, ctx);
 }
 
 // ------------------------------------------------------------------ event builders

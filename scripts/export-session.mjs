@@ -34,7 +34,7 @@ const RECENT_CALLS = 30;   // how many earlier calls of an agent a full request 
 const ASSETS = fileURLToPath(new URL('../assets/', import.meta.url));
 
 // ------------------------------------------------------------------ the page's logic
-// Runs assets/codex.js, assets/graph.js, assets/flow.js and the inline script of assets/index.html in a context
+// Runs assets/codex.js, assets/proxy.js, assets/graph.js, assets/flow.js and the inline script of assets/index.html in a context
 // whose browser globals do nothing, as tests/js/harness.mjs does, and returns what the export uses.
 function stub() {
   return new Proxy(function () {}, {
@@ -56,7 +56,7 @@ export function loadPage(assetsDir = ASSETS) {
     WebSocket: class { close() {} }, fetch: () => new Promise(() => {}),
     requestAnimationFrame: () => 0, setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {},
   });
-  for (const f of ['codex.js', 'graph.js', 'flow.js']) vm.runInContext(read(f), ctx, { filename: path.join(assetsDir, f) });
+  for (const f of ['codex.js', 'proxy.js', 'graph.js', 'flow.js']) vm.runInContext(read(f), ctx, { filename: path.join(assetsDir, f) });
   vm.runInContext(code, ctx, { filename: path.join(assetsDir, 'index.html') });
   return vm.runInContext('({ S, addEvents, buildSession, rootThread, agentOf, toolCallers, PROV_REASON, streamGapText, Graph, Codex })', ctx);
 }
@@ -108,9 +108,19 @@ export function readEvents(eventsDir) {
 // parsed when it is JSON, else its text), or in the file it names (=file:<dir>, `payload_ref`).
 // null when it logged none.
 const hasBody = e => e?.payload != null || !!e?.payload_ref;
-function bodyOf(e, rawDir, maxBytes) {
+// `from`: the raw-bodies folder, or { raw, proxy, converted }: the proxy's bodies are in a folder of
+// their own, and `converted` holds those in another API's format as the inspector reads them.
+const isRelayed = e => e?.attrs?.['inspector.source'] === 'proxy';
+function bodyOf(e, from, maxBytes) {
+  // One joined from both records (assets/proxy.js): the proxy's body, else the one telemetry has.
+  if (e?.logged || e?.relayed) {
+    const b = [e.relayed, e.logged].filter(hasBody).map(x => bodyOf(x.raw ?? x, from, maxBytes));
+    return b.find(x => x.body != null) ?? b[0] ?? null;
+  }
   if (!hasBody(e)) return null;
-  return e.payload != null ? { body: e.payload } : readBody(rawDir, e.payload_ref, maxBytes);
+  if (from?.converted?.has(e.id)) return { body: from.converted.get(e.id) };
+  const dir = typeof from === 'string' ? from : isRelayed(e) ? from.proxy : from.raw;
+  return e.payload != null ? { body: e.payload } : readBody(dir, e.payload_ref, maxBytes);
 }
 
 // A body file named by an event, read only from inside the raw-bodies folder (symlinks resolved),
@@ -239,12 +249,12 @@ export function inspectorBinary(named, env = process.env) {
   return built[0] ?? 'coding-agent-inspector';
 }
 // Runs `bin --provenance-stdin` on `input`; its answer, or an Error saying why there is none.
-export function runInspector(bin) {
+export function runInspector(bin, mode = '--provenance-stdin') {
   return input => {
-    const r = spawnSync(bin, ['--provenance-stdin'], { input: JSON.stringify(input), maxBuffer: 1 << 30, encoding: 'utf8' });
+    const r = spawnSync(bin, [mode], { input: JSON.stringify(input), maxBuffer: 1 << 30, encoding: 'utf8' });
     if (r.error) return new Error(r.error.code === 'ENOENT' ? `inspector binary not found: ${bin}` : `${bin}: ${r.error.message}`);
-    if (r.status !== 0) return new Error(`${bin} --provenance-stdin failed: ${String(r.stderr || '').trim().split('\n').pop() || 'exit code ' + r.status}`);
-    try { return JSON.parse(r.stdout); } catch { return new Error(`${bin} --provenance-stdin answered no JSON`); }
+    if (r.status !== 0) return new Error(`${bin} ${mode} failed: ${String(r.stderr || '').trim().split('\n').pop() || 'exit code ' + r.status}`);
+    try { return JSON.parse(r.stdout); } catch { return new Error(`${bin} ${mode} answered no JSON`); }
   };
 }
 // The body events of a session with their bodies inline, as the inspector reads them, and the
@@ -281,7 +291,7 @@ export function provenanceInput(events, rawDir, maxBytes = PROVENANCE_BODY_BYTES
     const b = bodyOf(e, rawDir, maxBytes);
     if (b?.tooLarge) tooLarge.push(e.id);
     out.push({ id: e.id, kind: 'log', name: e.name, ts_ms: e.ts_ms, session_id: e.session_id, received_ms: e.received_ms ?? 0,
-      attrs: { request_body_id: e.attrs?.request_body_id ?? null }, summary: e.summary ?? null, ...(b?.body != null ? { payload: b.body } : {}) });
+      attrs: { request_body_id: e.attrs?.request_body_id ?? null, ...(isRelayed(e) ? { 'inspector.source': 'proxy', 'inspector.api': e.attrs['inspector.api'] } : {}) }, summary: e.summary ?? null, ...(b?.body != null ? { payload: b.body } : {}) });
     if (e.name === 'api_response_body') check.push(e.id);
   }
   return { events: out, check, too_large: tooLarge };
@@ -478,8 +488,8 @@ const drop = o => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== u
 // sessionId: a session (or Codex thread) id, or a unique prefix of one.
 // `maxBodyBytes`: no body file larger is read, for provenance or for the timeline (the inspector's
 // limit, PROVENANCE_BODY_BYTES): a call whose body is larger says so.
-export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessages = false, toolNamesOnly = false, maxChars = 0, assetsDir, inspector, provenance, maxBodyBytes = PROVENANCE_BODY_BYTES } = {}) {
-  rawDir ??= path.join(dataDir, 'raw-bodies');
+export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessages = false, toolNamesOnly = false, maxChars = 0, assetsDir, inspector, provenance, convert, maxBodyBytes = PROVENANCE_BODY_BYTES } = {}) {
+  const from = { raw: rawDir ?? path.join(dataDir, 'raw-bodies'), proxy: path.join(dataDir, 'proxy-bodies'), converted: new Map() };
   const eventsDir = path.join(dataDir, 'events');
   if (!fs.existsSync(eventsDir)) throw new Error(`no events folder at ${eventsDir}`);
   const { events, bad } = readEvents(eventsDir);
@@ -492,11 +502,19 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
   // Provenance, by the inspector binary: the tools it checks, and each response body's answer.
   // (Codex logs no bodies: the page says so of its calls.)
   let provFailed = null;
-  const ans = (provenance ?? runInspector(inspectorBinary(inspector)))(provenanceInput(s.events, rawDir, maxBodyBytes));
+  const ans = (provenance ?? runInspector(inspectorBinary(inspector)))(provenanceInput(s.events, from, maxBodyBytes));
   if (ans instanceof Error || !ans?.sinks) provFailed = ans instanceof Error ? ans.message : 'the inspector gave no answer';
   else {
     app.S.provSinks = ans.sinks;
     for (const [id, v] of Object.entries(ans.results || {})) app.S.prov.set(Number(id), v);
+  }
+  // Bodies the proxy recorded in another API's format, as the inspector reads them.
+  const foreign = s.events.filter(e => isRelayed(e) && e.attrs['inspector.api'] !== 'messages' && /^api_re(quest|sponse)_body$/.test(e.name) && hasBody(e))
+    .flatMap(e => { const b = bodyOf(e, from, maxBodyBytes); return b?.body == null ? [] : [{ id: e.id, kind: e.kind, name: e.name, ts_ms: e.ts_ms, session_id: e.session_id, received_ms: e.received_ms ?? 0, attrs: e.attrs, payload: b.body }]; });
+  if (foreign.length) {
+    const got = (convert ?? runInspector(inspectorBinary(inspector), '--convert-stdin'))(foreign);
+    if (got instanceof Error) notes.push(`Bodies in OpenAI's formats are shown as they were sent: ${got.message}.`);
+    else for (const [id, b] of Object.entries(got)) from.converted.set(Number(id), b);
   }
   app.buildSession(s);
   if (bad) notes.push(`${bad} unreadable stored line(s) were skipped.`);
@@ -657,9 +675,12 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
   items.sort((a, b) => a.ts_ms - b.ts_ms || (a.seq ?? 0) - (b.seq ?? 0) || a.id - b.id);
   for (const it of items) { delete it.ts_ms; delete it.seq; delete it.id; }
 
-  if (isCodex) notes.push('Codex logs no request or response bodies: a model call shows its model, tokens, the text the agent answered and the tool calls it made (with their arguments and output). Codex logs no cost.');
-  else notes.push('Thinking text is redacted by Claude Code: thinking blocks are kept only as markers.');
+  if (s.capture) notes.push('A local proxy recorded some or all of these model calls (capture): bodies and endings come from it, prompts, decisions, tool runs and cost from telemetry. A call marked possibly_same_call may be one telemetry logged too, and is left out of the totals. A tool call reported_by_agent is known only from what the model asked for and the result the agent sent back.');
+  if (isCodex && s.capture) notes.push('Codex logs no cost.');
+  else if (isCodex) notes.push('Codex logs no request or response bodies: a model call shows its model, tokens, the text the agent answered and the tool calls it made (with their arguments and output). Codex logs no cost.');
+  else if (agent.cls === 'claude' || !s.capture) notes.push('Thinking text is redacted by Claude Code: thinking blocks are kept only as markers.');
   notes.push('Tool results reach the model in the next request of the same agent (tool_result blocks); tool_calls under each call tell how each requested tool ran.');
+  if ([...toolRows.keys()].some(t => t.classifier_verdict)) notes.push('classifier_verdict is what auto mode\'s reviewer (Claude Code\'s permission classifier) answered for a tool call, as Claude Code logged it: only "block" is a refusal by the reviewer, with the rule it cited in classifier_category when one was logged (a check that failed partway can also be logged as a block). With "unavailable" or "no_verdict" it gave no usable verdict and Claude Code denied the call for that reason. A call without the field has no logged verdict, which does not say whether it was reviewed.');
   if (streamGaps) notes.push(`${streamGaps} response(s) saved as their event stream have content block indices with a gap (stream_integrity): the inspector found it, neither the API nor Claude Code logged it. Every block observed is in the response; why the indices are discontinuous is not known.`);
   if (calls.some(c => !c.item.request.body_available) && !isCodex) notes.push('Some calls have no request body: raw bodies were not captured for them (OTEL_LOG_RAW_API_BODIES), so only what the events record is shown.');
 
@@ -669,11 +690,14 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
       id: sid, agent: agent.name, service_name: s.meta?.service, agent_version: s.meta?.version, title: s.title || undefined,
       started: iso(s.first), last_event: iso(s.last), exited: s.exited != null ? iso(s.exited) : undefined,
       models: [...new Set(calls.map(c => c.item.model.responded || c.item.model.requested).filter(Boolean))],
-      totals: drop({ model_calls: calls.length, user_prompts: items.filter(i => i.type === 'user_prompt').length,
+      totals: drop({ model_calls: calls.filter(c => !c.item.possibly_same_call).length, user_prompts: items.filter(i => i.type === 'user_prompt').length,
         cost_usd: s.noCost ? undefined : Math.round(s.cost * 1e6) / 1e6, cost_note: s.noCost ? 'no cost was logged' : undefined,
         input_tokens: s.tin, output_tokens: s.tout, cache_read_tokens: s.tcr, cache_write_tokens: s.tcw,
         refused: s.refused || undefined, fallback: s.fellBack || undefined, discarded: s.discarded || undefined }),
     }),
+    capture: s.capture ? drop({ seen_by_both: s.capture.both, proxy_only: s.capture.proxy, telemetry_only: s.capture.telemetry, possibly_same: s.capture.maybe || undefined,
+      calls_without_bodies: s.capture.calls - s.capture.bodies || undefined, endings: s.capture.endings, session_found_by: s.capture.sessionSource,
+      gaps: s.capture.gaps.map(g => drop({ from: iso(g.at), to: iso(g.until), records: g.records, error: g.error })), disagreements: s.capture.diffs.flatMap(d => d.diff) }) : undefined,
     agents,
     notes,
     shared: drop({ system_prompts: Object.keys(shared.system_prompts).length ? shared.system_prompts : undefined, tool_sets: Object.keys(shared.tool_sets).length ? shared.tool_sets : undefined }),
@@ -693,7 +717,7 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
 
     const request = { body_available: false };
     let msgs = null, fingerprint = qs.fingerprint ?? null;
-    const reqBody = bodyOf(req, rawDir, maxBodyBytes);
+    const reqBody = bodyOf(req, from, maxBodyBytes);
     if (reqBody?.body && typeof reqBody.body === 'object') {
       const b = reqBody.body;
       request.body_available = true;
@@ -736,7 +760,7 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
     }
     if (respEv || done || span || (asr && !hasBody(req))) {
       const resp = { kind: 'response', time: iso((done || respEv || asr || span).ts_ms) };
-      const body = bodyOf(respEv, rawDir, maxBodyBytes);
+      const body = bodyOf(respEv, from, maxBodyBytes);
       let msg = body?.body, integrity = null, unread = null;
       // A stream with no message that is an object: said, the rest kept from the summary.
       if (typeof msg === 'string') ({ msg = null, integrity = null, unread = null } = rebuildSse(msg) ?? { unread: 'the response stream holds no readable message' });
@@ -782,9 +806,13 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
     const v = r.view, rf = v.refusal;
     let outcome, reason;
     if (rf?.kind === 'refused') { outcome = 'refused'; reason = [rf.category && `category ${rf.category}`, rf.explanation, rf.recommended && `the API suggests retrying on ${rf.recommended}`].filter(Boolean).join('; ') || undefined; }
+    else if (v.badge === 'api error') { outcome = 'error'; reason = v.l1.trim() || undefined; }
+    // What arrived of a call that ended early is a response all the same, but no whole one.
+    else if (r.endedEarly) { outcome = r.endedEarly === 'failed' ? 'cut_off' : 'stopped'; reason = v.l1.split('  ')[0].replace(/^[✂■] /, ''); }
+    else if (v.badge === 'end unknown') { outcome = 'end_unknown'; reason = v.l1.split('  ')[0].replace(/^\? /, ''); }
     else if (r.discardedBy) { outcome = 'discarded'; reason = 'Claude Code discarded this response: the next request of the same agent went on without it (likely a stream cut off mid-response; Claude Code then shows an API error or retries).'; }
     else if (responses.some(x => x.kind === 'response')) outcome = rf?.kind === 'fallback' ? 'answered_by_fallback_model' : 'completed';
-    else if (v.badge === 'api error' || responses.length) { outcome = 'error'; reason = v.l1.trim() || undefined; }
+    else if (responses.length) { outcome = 'error'; reason = v.l1.trim() || undefined; }
     else {
       outcome = 'no_response';
       reason = r.dropped ? 'prompt suggestion dropped: the user sent the next prompt before it ended'
@@ -820,10 +848,12 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
       requested: req?.attrs?.model || qs.model || r.events.map(e => e.attrs.model).find(Boolean),
       responded: responses.filter(x => x.kind === 'response').map(x => x.model).find(Boolean) || (v.model ? String(v.model).replace(/^↪ /, '') : undefined),
     });
+    const end = done?.attrs?.['inspector.ending'] ?? ev('api_error')?.attrs?.['inspector.ending'];
     if (rf?.hops?.length) model.fallbacks = rf.hops.map(h => drop({ refused_by: h.from, answered_by: h.to }));
     const item = drop({
       type: 'model_call', call: n, time: iso(first.ts_ms), ts_ms: first.ts_ms, seq: first.seq, id: first.id,
-      agent: who, query_source: qsrc, model, request, outcome, no_response_reason: outcome === 'no_response' ? reason : undefined,
+      agent: who, query_source: qsrc, captured_by: r.src ?? undefined, possibly_same_call: r.maybe ? true : undefined, ending: end,
+      disagreements: r.diff, model, request, outcome, no_response_reason: outcome === 'no_response' ? reason : undefined,
       outcome_detail: outcome !== 'no_response' ? reason : undefined, responses: [], tool_calls: uniqTools,
     });
     item.responses = responses;   // kept when empty: the reason says why
@@ -845,12 +875,18 @@ function toolCall(r, isCodex) {
   // Rejected by its decision, else by its tool span's permission child (r.blocked), as the page's
   // rowRejected reads them.
   else if (d ? d.attrs?.decision === 'reject' : r.blocked) status = 'rejected';
+  else if (r.reported) status = !res ? 'no_result' : v.failed ? 'failed' : 'returned';
   else if (res || v.l2.includes('success') || v.l2.includes('failed')) status = v.failed ? 'failed' : 'succeeded';
   else status = 'no_result';
   const out = drop({
     // Its id: a span may name it by gen_ai.tool.call.id alone, and a call only its response lists has no event.
-    tool_use_id: a.tool_use_id || (r.key.startsWith('tool:') ? r.key.slice(5) : undefined), name: v.tool || a.tool_name, time: iso(r.ts), input,
+    tool_use_id: a.tool_use_id || (r.key.startsWith('tool:') ? r.key.slice(5) : undefined), name: v.tool || a.tool_name, time: iso(r.ts), input, reported_by_agent: r.reported || undefined,
     decision: d ? (d.raw?.attrs?.decision ?? d.attrs.decision) : undefined, decision_source: d ? (d.attrs.source ?? d.attrs.decision_source) : undefined,
+    // As its decision logged them, never inferred: what auto mode's reviewer (the permission classifier)
+    // answered, the rule it cited, and the permission mode the call was checked in (Claude Code
+    // 2.1.301 or later). Two rejections from config differ only here.
+    classifier_verdict: d?.attrs?.classifier_verdict || undefined, classifier_category: d?.attrs?.classifier_category || undefined,
+    permission_mode: d?.attrs?.permission_mode || undefined,
     status, error: status === 'failed' ? (a.error ?? undefined) : undefined,
     no_result_reason: status === 'no_result' ? v.l2.replace(/^.*?∅ /, '') : undefined,
     status_reason: status === 'unknown' ? 'no tool_decision, tool_result or tool span names this call: only the response that asked for it lists it, so whether it ran, and with what input, is unknown' : undefined,

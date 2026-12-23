@@ -41,6 +41,28 @@ pub fn allowed_hosts(host: &str, allow: &[String], port: u16) -> HashSet<String>
     set
 }
 
+/// Whether a URL leads to this computer only. An IPv6 host comes in brackets; the URL parser has
+/// already normalized IPv4 forms.
+pub fn is_loopback(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or("");
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Installs what TLS needs before an HTTP client is built. TLS uses rustls with the ring provider
+/// (see Cargo.toml), which reqwest needs installed as the process default. Installing it again is
+/// a harmless error. rustls 0.23.48 deprecates ring's provider for lacking post-quantum key
+/// exchange; the provider that has it, aws-lc-rs, breaks the musl build and the glibc 2.34 floor
+/// of the Linux downloads.
+#[allow(deprecated)]
+pub fn install_tls() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 pub async fn check_host(
     State(allowed): State<Arc<HashSet<String>>>,
     req: Request,

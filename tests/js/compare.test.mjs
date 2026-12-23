@@ -9,7 +9,7 @@ import { align, asked, buildColumn, notesOf, samePrompt, shown, OUTCOMES, TOOL_O
 import { DENSITY, plan, share, sizes } from '../../assets/compare/sizes.js';
 
 const asset = f => fs.readFileSync(new URL(`../../assets/${f}`, import.meta.url), 'utf8');
-const inspector = [asset('codex.js'), asset('graph.js'), asset('flow.js'), /<script>([\s\S]*?)<\/script>/.exec(asset('index.html'))[1]].join('\n');
+const inspector = [asset('codex.js'), asset('proxy.js'), asset('graph.js'), asset('flow.js'), /<script>([\s\S]*?)<\/script>/.exec(asset('index.html'))[1]].join('\n');
 const code = asset('compare/logic.js').replace('/* INSPECTOR LOGIC */', () => inspector);
 const { createInspector } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
 
@@ -18,6 +18,8 @@ const T0 = 1_800_000_000_000, T = s => T0 + s * 1000;
 const stored = events => events.map((e, i) => ({ ...e, at: `f@${i}` }));
 const column = (events, id = 's1') => buildColumn(createInspector(), id, stored(events));
 const calls = c => c.cells.filter(x => x.kind === 'call');
+// The same events, logged by Claude Code.
+const claude = events => events.map(e => ({ ...e, resource: { 'service.name': 'claude-code' } }));
 
 // One request with its response: `n` names it. `cell`: what the server read in the bodies.
 function call(n, t, { model = 'claude-opus-5-6', src = 'repl_main_thread', input = [], results = [], text = '', thinking = '', stop = 'end_turn', tools = [], ...a } = {}) {
@@ -528,4 +530,138 @@ test('a tool call whose output only its span tells returned, and a later request
   reset();
   const told = calls(column([prompt(1, 'go'), ...call(1, 1), ...tool('t1', 1, 1, { ok: null }), printed, ...call(2, 3, { results: [{ id: 't1', text: 'told', error: true }] })]))[0].tools[0];
   assert.deepEqual([told.outcome, told.result], ['failed', 'told'], 'what the model was told wins, as for the server');
+});
+
+// ------------------------------------------------------------------ calls the proxy recorded
+// The proxy's record of call(n, t): the same request, its ending and the tools its response asks for.
+function relayed(n, t, { input = [], results = [], text = '', tools = [], ...a } = {}) {
+  const own = { 'inspector.source': 'proxy', 'inspector.api': 'messages', request_body_id: 'proxy:' + n, model: 'claude-opus-5-6', ...a };
+  const summary = { n_messages: n, n_tools: 1, last_user_text: input.at(-1)?.slice(0, 5), last_user_tool_results: results.length, anchor: ['k' + n], fingerprint: 'f' + n };
+  return [
+    { ...log('api_request_body', own, { ts: T(t) + 2, summary }), cell: { input, results, input_key: 'h' + n } },
+    { ...log('api_response_body', { ...own, request_id: 'r' + n }, { ts: T(t) + 790, summary: { model: 'claude-opus-5-6', tool_uses: tools } }), cell: { text, thinking: '' } },
+    log('api_request', { ...own, request_id: 'r' + n, 'inspector.ending': 'complete', input_tokens: 10, cache_read_tokens: 90, output_tokens: 5, duration_ms: 790 }, { ts: T(t) + 790 }),
+    ...tools.map(x => log('proxy_tool_call', { ...own, request_id: 'r' + n, tool_use_id: x.id, tool_name: x.name, tool_input: '{"command":"ls"}' }, { ts: T(t) + 790 })),
+  ];
+}
+
+test('a session telemetry and the proxy both hold has the cells and totals of telemetry alone', () => {
+  const first = { input: ['Fix it'], text: 'Looking', tools: [{ id: 't1', name: 'Bash' }] }, second = { results: [{ id: 't1', text: 'a.txt', error: false }], text: 'Fixed.' };
+  const otel = () => [prompt(1, 'Fix it'), ...call(1, 1, first), ...tool('t1', 1, 1), ...call(2, 3, second)];
+  const prox = () => [...relayed(1, 1, first), ...relayed(2, 3, second)];
+  const what = c => ({ totals: c.totals, cells: c.cells.map(x => [x.prompts, x.input, x.fed, x.text, x.outcome, x.tin, x.tout, x.cost, x.tools.map(t => [t.id, t.outcome, t.result])]) });
+  reset();
+  const alone = column(otel());
+  for (const evs of [[...otel(), ...prox()], [...prox(), ...otel()]]) {
+    reset();
+    const both = column(evs);
+    assert.deepEqual(what(both), what(alone));
+    // Its cell names every event of both, so the details and a question read all of it.
+    assert.equal(calls(both)[1].at.length, 6);
+  }
+  reset();
+  const only = column(prox()), [a] = calls(only);
+  assert.deepEqual(a.prompts, ['Fix it']);
+  assert.equal(a.input, '');
+  assert.equal(a.promptKey, 'h1', 'the whole prompt is known from its request');
+  assert.deepEqual(a.tools.map(t => [t.id, t.outcome, t.result]), [['t1', 'returned', 'a.txt']], 'no log says that it succeeded');
+  assert.deepEqual([only.totals.calls, only.totals.cost, only.totals.output], [2, null, 10]);
+  // Where its request's text is not stored, what its summary kept is still the prompt.
+  reset();
+  const cut = column(prox().map(e => e.name === 'api_request_body' ? { ...e, cell: null } : e));
+  assert.deepEqual(calls(cut)[0].prompts, ['Fix i']);
+});
+
+test('a tool call known from bodies alone returned or failed, and never succeeded', () => {
+  const first = { input: ['Fix it'], tools: [{ id: 't1', name: 'Bash' }] };
+  const outcome = (error, edit = x => x) => {
+    reset();
+    return calls(column(edit([...relayed(1, 1, first), ...relayed(2, 3, { results: [{ id: 't1', text: 'x', error }] })])))[0].tools.map(t => t.outcome);
+  };
+  assert.deepEqual(outcome(false), ['returned']);
+  assert.deepEqual(outcome(true), ['failed']);
+  // The same when no event of its own was kept, only the response that lists it.
+  const listed = evs => evs.filter(e => e.name !== 'proxy_tool_call');
+  assert.deepEqual(outcome(false, listed), ['returned']);
+  assert.deepEqual(outcome(true, listed), ['failed']);
+});
+
+test('a call whose end nobody saw is neither completed nor cut off', () => {
+  for (const old of [{}, { request_status: 'failed' }]) {
+    reset();
+    const evs = relayed(1, 1, { input: ['go'] }).filter(e => e.name !== 'api_response_body').map(e => e.name === 'api_request' ? { ...e, attrs: { ...e.attrs, 'inspector.ending': 'unknown', ...old } } : e);
+    assert.equal(calls(column(evs))[0].outcome, 'end_unknown');
+  }
+});
+
+test('a column says which record it came from, and where the two disagree', () => {
+  const first = { input: ['Fix it'], text: 'Looking' };
+  const of = evs => { reset(); return column(evs()); };
+  const otel = () => [prompt(1, 'Fix it'), ...call(1, 1, first)], prox = (a = {}) => relayed(1, 1, { ...first, ...a });
+  assert.deepEqual([of(otel), of(prox), of(() => [...otel(), ...prox()])].map(c => c.source), ['telemetry', 'proxy', 'both']);
+  assert.deepEqual(calls(of(() => [...otel(), ...prox()]))[0].differs, []);
+  const cut = of(() => [...otel(), ...prox().map(e => (e.name === 'api_request' ? { ...e, attrs: { ...e.attrs, output_tokens: 3 } } : e))]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls(cut)[0].differs)), [{ what: 'output tokens', telemetry: 5, proxy: 3 }]);
+});
+
+test('calls the proxy could not save are noted where they are missing, for a known agent too', () => {
+  reset();
+  const gap = t => log('proxy_gap', { 'inspector.source': 'proxy', unsaved_records: 2, error: 'disk full' }, { ts: T(t) });
+  const c = column(claude([prompt(1, 'go'), ...call(1, 1), gap(2), ...call(2, 3), gap(9)]));
+  assert.equal(c.agent.cls, 'claude');
+  assert.equal(c.gaps, 2);
+  const [a, b] = calls(c);
+  assert.deepEqual(a.notes, []);
+  assert.match(b.notes.join(), /the proxy could not save 2 records of model calls.*disk full/);
+  assert.match(c.cells.at(-1).notes.join(), /could not save/);
+  // A question about that cell is told of the gap.
+  assert.equal(b.at.length, 4);
+});
+
+test('what Claude Code asks beside its work is no prompt of yours in a session the proxy alone recorded', () => {
+  const ask = (n, t, n_tools, last_user_text, o = {}) => relayed(n, t, { input: [last_user_text], ...o }).map(e => (e.name === 'api_request_body' ? { ...e, summary: { ...e.summary, n_tools, last_user_text } } : e));
+  const evs = () => [
+    ...ask(1, 1, 0, 'quota'),
+    ...ask(2, 3, 0, '<tools-used-before-summary>x</tools-used-before-summary>\n<session>\nFix it\n</session>', { text: '{"title": "Fix the bug"}' }),
+    ...ask(3, 5, 9, 'Fix it', { text: 'Fixed.' }),
+    ...ask(4, 7, 9, '[SUGGESTION MODE: Suggest what comes next]', { text: 'run the tests' }),
+    ...ask(5, 9, 9, '<system-reminder>\nA background task ended'),
+    ...ask(6, 11, 9, 'Now test it')];
+  reset();
+  const c = column(claude(evs()));
+  assert.equal(c.totals.prompts, 2);
+  assert.deepEqual(calls(c).map(x => x.prompts), [[], [], ['Fix it'], [], [], ['Now test it']]);
+  assert.deepEqual(calls(c).map(x => [x.side, x.purpose]), [[false, ''], [true, 'generate_session_title'], [false, ''], [true, 'prompt_suggestion'], [false, ''], [false, '']]);
+  assert.deepEqual([c.title, c.prompt, c.promptKey], ['Fix the bug', 'Fix it', 'h3']);
+  // By prompt, each prompt starts a row of its own.
+  assert.deepEqual(calls(c).map(x => x.turn), [1, 1, 1, 1, 1, 2]);
+  // Beside telemetry that logged only the later prompt, the quota check is none either.
+  reset();
+  const both = column(claude([...evs().slice(0, 3), prompt(5, 'Fix it'), ...call(9, 5, { input: ['Fix it'] }).map(e => (e.name === 'api_request_body' ? { ...e, summary: { n_tools: 9 } } : e))]));
+  assert.deepEqual(calls(both).map(x => x.prompts), [[], ['Fix it']]);
+});
+
+test('a relayed Codex call that may be one telemetry logged takes no row and counts in no total', () => {
+  reset();
+  const cx = (name, a, t) => ({ ...log(name, { 'conversation.id': 's1', model: 'gpt-t', originator: 'codex_exec', ...a }, { ts: T(t) }), resource: { 'service.name': 'codex_exec' } });
+  const ran = t => [cx('codex.websocket_request', { duration_ms: '0', success: 'true' }, t), cx('codex.sse_event', { 'event.kind': 'response.completed', input_token_count: '50', cached_token_count: 0, output_token_count: '7' }, t + 0.3)];
+  const own = { 'inspector.source': 'proxy', 'inspector.api': 'responses', 'conversation.id': 's1', model: 'gpt-t', request_body_id: 'proxy:1', request_id: 'proxy:1' };
+  const evs = [cx('codex.user_prompt', { prompt: 'go', prompt_length: '2' }, 0.5), ...ran(1), ...ran(1.6),
+    log('api_request_body', own, { ts: T(1.3), summary: { model: 'gpt-t', n_messages: 1 } }), log('api_request', { ...own, 'inspector.ending': 'complete', input_tokens: 50, cache_read_tokens: 0, output_tokens: 7 }, { ts: T(1.5) }),
+    log('proxy_tool_call', { ...own, tool_use_id: 'c1', tool_name: 'shell', tool_input: '{}' }, { ts: T(1.5) })];
+  const c = column(evs);
+  assert.equal(calls(c).length, 2);
+  assert.deepEqual([c.totals.tools, c.cells.flatMap(x => x.strays).length], [0, 0], 'nor does a tool it asked for');
+  assert.deepEqual([c.totals.calls, c.totals.output], [2, 14]);
+  assert.equal(c.cells.flatMap(x => x.notes).filter(n => /possibly one of these/.test(n)).length, 1);
+  // Its events are no evidence about another request: neither the cell its note is in, nor the whole session.
+  const relayedAt = new Set(stored(evs).filter(e => e.attrs['inspector.source'] === 'proxy').map(e => e.at));
+  assert.ok(relayedAt.size === 3 && !relayedAt.has(undefined));
+  assert.ok(c.cells.some(x => x.at.length));
+  for (const q of [...c.cells.map(x => asked(c, 0, [x])), asked(c, 0, [], true)]) {
+    const sent = [...q.after, ...[...q.calls, ...q.strays].flatMap(x => [...x.at, ...[...(x.tools ?? []), ...(x.strays ?? [])].flatMap(t => t.at)])];
+    assert.deepEqual(sent.filter(a => relayedAt.has(a)), []);
+    // The server reads tool results from a session's bodies itself: it is told which not to.
+    assert.deepEqual([...q.apart].sort(), [...relayedAt].sort());
+  }
 });

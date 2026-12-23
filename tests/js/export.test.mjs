@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { exportSession, readEvents, readBody, fromSse, rebuildSse, cleanBlock, parseArgs, main, loadPage, FORMAT } from '../../scripts/export-session.mjs';
+import { exportSession, readEvents, readBody, fromSse, rebuildSse, cleanBlock, parseArgs, main, loadPage, runInspector, FORMAT } from '../../scripts/export-session.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../../scripts/export-session.mjs', import.meta.url));
 const T = s => 1_800_000_000_000 + s * 1000;
@@ -307,6 +307,18 @@ test('a response discarded by Claude Code says so and names the call that left i
   assert.equal(c2.request.body_available, false);
   assert.equal(c2.request.body_unavailable, undefined);
   assert.ok(out.notes.some(n => /no request body/.test(n)));
+});
+
+test('a call Claude Code itself reports as cut off or stopped is not exported as completed', () => {
+  for (const [status, outcome] of [['failed', 'cut_off'], ['cancelled', 'stopped']]) {
+    seq = 0;
+    const end = ended('rb1', T(3));
+    const events = [prompt(T(1), 'do it'), reqBody('rb1', T(2), null, { ref: null, summary: { n_messages: 1 } }), respBody('rb1', T(3), { ref: null, summary: { id: 'msg_1', text: 'half' } }),
+      { ...end, attrs: { ...end.attrs, request_status: status } }];
+    const c = callOf(exportSession({ dataDir: dataDir({ 'cc-1': events }), sessionId: 'cc-1' }), 1);
+    assert.deepEqual([c.outcome, c.responses[0].text, c.responses[0].cost_usd], [outcome, 'half', 0.1]);
+    assert.match(c.outcome_detail, status === 'failed' ? /^response cut off/ : /^stopped/);
+  }
 });
 
 test('a call whose end was never logged, and that its agent moved past, is abandoned', () => {
@@ -810,4 +822,170 @@ test('compactions, finished subagents, hidden prompts and tool calls whose model
     { type: 'user_prompt', agent: 'main', text: '/exit', command: '/exit' },
   ]);
   assert.deepEqual(out.session.totals.model_calls, 0);
+});
+
+// Shaped as Claude Code logs them in auto mode (2.1.339 to 2.1.357, see reviewed in rows.test.mjs):
+// a reviewer's block and a reviewer that could not answer are both a reject from config, and only
+// the classifier's fields tell them apart.
+test('a tool call keeps what auto mode\'s reviewer answered, the rule it cited and its permission mode, as logged', () => {
+  const FIELDS = ['decision', 'decision_source', 'classifier_verdict', 'classifier_category', 'permission_mode', 'status'];
+  const run = decisions => {
+    const { events, bodies } = claudeSession();
+    const asked = Object.keys(decisions).concat('asked').map(id => ({ type: 'tool_use', id, name: 'Bash', input: { command: 'ls' } }));
+    bodies['rq-rb1.response.json'].content = asked;
+    const out = exportSession({ sessionId: 'cc-1', provenance: () => ({ sinks: { tools: ['Bash'] } }), dataDir: dataDir({ 'cc-1': [
+      ...events.filter(e => e.attrs.tool_use_id !== 'tu1').map(e => (e.name === 'api_response_body' && e.attrs.request_body_id === 'rb1'
+        ? { ...e, summary: { ...e.summary, tool_uses: asked.map(b => ({ id: b.id, name: b.name })) } } : e)),
+      ...Object.entries(decisions).map(([id, a]) => cc('tool_decision', { tool_name: 'Bash', tool_use_id: id, request_id: 'rq-rb1', source: 'config', ...a }, T(4))),
+    ] }, bodies) });
+    return { out, tools: Object.fromEntries(callOf(out, 1).tool_calls.map(t => [t.tool_use_id, t])) };
+  };
+  const auto = { permission_mode: 'auto' };
+  const { out, tools } = run({
+    block: { ...auto, decision: 'reject', classifier_verdict: 'block', classifier_category: 'unauthorized_access' },
+    norule: { ...auto, decision: 'reject', classifier_verdict: 'block' },
+    unavailable: { ...auto, decision: 'reject', classifier_verdict: 'unavailable' },
+    noverdict: { ...auto, decision: 'reject', classifier_verdict: 'no_verdict' },
+    allow: { ...auto, decision: 'accept', classifier_verdict: 'allow' },
+    user: { ...auto, decision: 'reject', source: 'user_reject' },
+    older: { decision: 'reject' },
+  });
+  assert.deepEqual(Object.fromEntries(Object.entries(tools).map(([id, t]) => [id, FIELDS.map(k => t[k])])), {
+    block: ['reject', 'config', 'block', 'unauthorized_access', 'auto', 'rejected'],
+    norule: ['reject', 'config', 'block', undefined, 'auto', 'rejected'],
+    unavailable: ['reject', 'config', 'unavailable', undefined, 'auto', 'rejected'],
+    noverdict: ['reject', 'config', 'no_verdict', undefined, 'auto', 'rejected'],
+    allow: ['accept', 'config', 'allow', undefined, 'auto', 'no_result'],
+    user: ['reject', 'user_reject', undefined, undefined, 'auto', 'rejected'],
+    older: ['reject', 'config', undefined, undefined, undefined, 'rejected'],
+    // Only its response lists it: no decision, so none of its fields.
+    asked: [undefined, undefined, undefined, undefined, undefined, 'unknown'],
+  });
+  // What was not logged is left out, not written as null.
+  assert.ok(!['classifier_verdict', 'classifier_category', 'permission_mode'].some(k => k in tools.older || k in tools.asked));
+  assert.ok(out.notes.some(n => /^classifier_verdict is what auto mode's reviewer/.test(n)));
+  // Without any verdict, nothing to explain.
+  assert.ok(!run({ user: { ...auto, decision: 'reject', source: 'user_reject' } }).out.notes.some(n => /classifier_verdict/.test(n)));
+});
+
+// ------------------------------------------------------------------ calls the proxy recorded
+// One Codex session as the proxy recorded it, beside its telemetry when `tel`.
+function proxied({ tel = false, edit = x => x } = {}) {
+  seq = 0;
+  const own = i => ({ 'inspector.source': 'proxy', 'inspector.api': 'responses', 'inspector.session_source': 'agent', 'conversation.id': 'th', model: 'gpt-t', request_body_id: `proxy:${i}`, request_id: `proxy:${i}`, 'inspector.agent_start_ms': T(i * 10) });
+  const ev = (name, attrs, ts, extra = {}) => ({ id: 0, kind: 'log', name, ts_ms: ts, seq: null, session_id: 'th', received_ms: ts, ingest_seq: ++seq, attrs, resource: { 'service.name': 'codex_exec' }, ...extra });
+  const events = [1, 2].flatMap(i => [
+    ev('api_request_body', own(i), T(i * 10) + 3, { payload_ref: `${i}.request.json`, summary: i === 1 ? { model: 'gpt-t', n_messages: 1, n_tools: 1, last_user_text: 'List', anchor: ['p:List'] } : { model: 'gpt-t', n_messages: 1, n_tools: 1, last_user_tool_results: 1, anchor: ['r:c1'], thread: 'continue', previous_message_id: 'resp_1' } }),
+    ev('api_response_body', own(i), T(i * 10 + 2), { payload_ref: `${i}.response.json`, summary: { id: `resp_${i}`, model: 'gpt-t', stop_reason: i === 1 ? 'tool_use' : 'end_turn', tool_uses: i === 1 ? [{ id: 'c1', name: 'shell' }] : [] } }),
+    ev('api_request', { ...own(i), 'inspector.ending': 'complete', input_tokens: 40, cache_read_tokens: 60, output_tokens: 7, duration_ms: 2000 }, T(i * 10 + 2)),
+    ...(i === 1 ? [ev('proxy_tool_call', { ...own(1), tool_use_id: 'c1', tool_name: 'shell', tool_input: '{"command":["ls"]}' }, T(12)),
+      ev('proxy_tool_result', { ...own(1), tool_use_id: 'c1', tool_name: 'shell', tool_input: '{"command":["ls"]}', success: true, outcome: 'returned' }, T(20))] : []),
+  ]);
+  const cx = (name, attrs, ts) => ev(name, { 'conversation.id': 'th', model: 'gpt-t', originator: 'codex_exec', ...attrs }, ts);
+  if (tel) events.push(cx('codex.user_prompt', { prompt: 'List', prompt_length: '4' }, T(9)), ...[1, 2].flatMap(i => [cx('codex.websocket_request', { duration_ms: '0', success: 'true' }, T(i * 10)),
+    cx('codex.sse_event', { 'event.kind': 'response.completed', input_token_count: '100', cached_token_count: 60, output_token_count: '7' }, T(i * 10 + 2))]),
+    cx('codex.tool_decision', { call_id: 'c1', tool_name: 'shell', decision: 'approved', source: 'Config' }, T(13)),
+    cx('codex.tool_result', { call_id: 'c1', tool_name: 'shell', arguments: '{"command":["ls"]}', output: 'a.txt', success: 'true', duration_ms: '40' }, T(14)));
+  const dir = dataDir({ th: edit(events, ev) });
+  fs.mkdirSync(path.join(dir, 'proxy-bodies'));
+  const bodies = {
+    '1.request.json': { model: 'gpt-t', input: 'List' }, '2.request.json': { model: 'gpt-t', previous_response_id: 'resp_1', input: [{ type: 'function_call_output', call_id: 'c1', output: 'a.txt' }] },
+    '1.response.json': { id: 'resp_1', model: 'gpt-t', output: [{ type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{"command":["ls"]}' }] },
+    '2.response.json': { id: 'resp_2', model: 'gpt-t', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'One file' }] }] },
+  };
+  for (const [f, b] of Object.entries(bodies)) fs.writeFileSync(path.join(dir, 'proxy-bodies', f), JSON.stringify(b));
+  return dir;
+}
+// Stands in for the inspector's --convert-stdin: the converted bodies by their event.
+const msg = (role, content) => ({ role, content });
+const convert = evs => Object.fromEntries(evs.map(e => {
+  const q = e.name === 'api_request_body', b = e.payload;
+  if (!q) return [e.id, { id: b.id, model: 'gpt-t', role: 'assistant', content: b.output[0].type === 'function_call' ? [{ type: 'tool_use', id: 'c1', name: 'shell', input: { command: ['ls'] } }] : [{ type: 'text', text: 'One file' }] }];
+  return [e.id, typeof b.input === 'string' ? { model: 'gpt-t', messages: [msg('user', [{ type: 'text', text: 'List' }])] }
+    : { model: 'gpt-t', thread: { type: 'continue', previous_message_id: 'resp_1' }, messages: [msg('user', [{ type: 'tool_result', tool_use_id: 'c1', content: 'a.txt' }])] }];
+}));
+
+test('a session the proxy alone recorded is exported with its bodies, and says what is reported only', () => {
+  const x = exportSession({ sessionId: 'th', dataDir: proxied(), convert, provenance: () => ({ sinks: {} }) });
+  const calls = x.items.filter(i => i.type === 'model_call');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls.map(c => [c.captured_by, c.ending, c.outcome]), [['proxy', 'complete', 'completed'], ['proxy', 'complete', 'completed']]);
+  assert.match(JSON.stringify(calls[0].request), /List/);
+  assert.match(JSON.stringify(calls[1].request), /a\.txt/);
+  assert.match(JSON.stringify(calls[1].responses), /One file/);
+  const [t] = calls[0].tool_calls;
+  assert.deepEqual([t.reported_by_agent, t.status, t.decision, t.duration_ms], [true, 'returned', undefined, undefined]);
+  assert.deepEqual([x.capture.proxy_only, x.capture.seen_by_both], [2, 0]);
+  assert.equal(x.capture.calls_without_bodies, undefined, 'the bodies on disk are there');
+  assert.ok(x.notes.some(n => /local proxy recorded/.test(n)));
+});
+
+test('one that telemetry logged too is one timeline: run and decision from it, bodies from the proxy', () => {
+  const x = exportSession({ sessionId: 'th', dataDir: proxied({ tel: true }), convert, provenance: () => ({ sinks: {} }) });
+  const calls = x.items.filter(i => i.type === 'model_call');
+  assert.deepEqual(calls.map(c => c.captured_by), ['both', 'both']);
+  assert.equal(x.session.totals.model_calls, 2);
+  const [t] = calls[0].tool_calls;
+  assert.deepEqual([t.reported_by_agent, t.status, t.duration_ms], [undefined, 'succeeded', 40]);
+  assert.match(JSON.stringify(calls[1].request), /a\.txt/);
+});
+
+test('the export says what the proxy missed, where the two disagree, and which call may be a repeat', () => {
+  const run = edit => JSON.parse(JSON.stringify(exportSession({ sessionId: 'th', dataDir: proxied({ tel: true, edit }), convert, provenance: () => ({ sinks: {} }) })));
+  const gap = (events, ev) => [...events.map(e => e.name === 'api_request' && e.attrs.request_body_id === 'proxy:2' ? { ...e, attrs: { ...e.attrs, output_tokens: 9 } } : e),
+    ev('proxy_gap', { 'inspector.source': 'proxy', unsaved_records: 2, error: 'disk full' }, T(15), { end_ts_ms: T(16) })];
+  const x = run(gap);
+  assert.deepEqual(x.capture.gaps, [{ from: new Date(T(15)).toISOString(), to: new Date(T(16)).toISOString(), records: 2, error: 'disk full' }]);
+  assert.deepEqual(x.capture.disagreements, [{ what: 'output tokens', telemetry: 7, proxy: 9 }]);
+  assert.deepEqual(x.items.filter(i => i.type === 'model_call')[1].disagreements, x.capture.disagreements);
+  // One relayed call, of no known start, beside two logged ones it fits.
+  const y = run(events => events.filter(e => !(e.attrs['inspector.source'] && (e.attrs.request_body_id !== 'proxy:2' || e.name === 'proxy_tool_result'))).map(e => {
+    const near = !e.attrs['inspector.source'] ? e : { ...e, ts_ms: T(15), attrs: { ...e.attrs, 'inspector.agent_start_ms': undefined } };
+    if (e.name === 'codex.websocket_request') return { ...e, ts_ms: e.ts_ms < T(15) ? T(15) - 900 : T(15) + 900 };
+    return e.name === 'codex.sse_event' && e.ts_ms < T(15) ? { ...e, ts_ms: T(15) + 200 } : near;
+  }));
+  assert.deepEqual([y.capture.possibly_same, y.capture.seen_by_both, y.session.totals.model_calls], [1, 0, 2]);
+  assert.equal(y.items.filter(i => i.possibly_same_call).length, 1);
+});
+
+test('an inspector that fails without a word is reported by its exit code', () => {
+  const said = runInspector(process.execPath, '--input-type=no-such-type')([]);
+  assert.ok(said instanceof Error);
+  assert.match(said.message, /--input-type=no-such-type failed: ./);
+  const bin = path.join(dataDir({}), 'quiet');
+  fs.writeFileSync(bin, '#!/bin/sh\nexit 3\n', { mode: 0o755 });
+  if (process.platform !== 'win32') assert.match(runInspector(bin, '--convert-stdin')([]).message, /quiet --convert-stdin failed: exit code 3$/);
+});
+
+test('a reported tool that failed, or whose result never came, says so', () => {
+  const of = edit => exportSession({ sessionId: 'th', dataDir: proxied({ edit }), convert, provenance: () => ({ sinks: {} }) }).items.find(i => i.type === 'model_call').tool_calls[0];
+  const failed = of(evs => evs.map(e => e.name === 'proxy_tool_result' ? { ...e, attrs: { ...e.attrs, success: false, error: 'exit code 2' } } : e));
+  assert.deepEqual([failed.status, failed.error, failed.reported_by_agent], ['failed', 'exit code 2', true]);
+  assert.equal(of(evs => evs.filter(e => e.name !== 'proxy_tool_result')).status, 'no_result');
+});
+
+test('a call that did not end whole is not exported as completed', () => {
+  const of = (ending, attrs = {}, name = 'api_request') => {
+    const edit = evs => evs.map(e => e.name === 'api_request' && e.attrs.request_body_id === 'proxy:2' ? { ...e, name, attrs: { ...e.attrs, 'inspector.ending': ending, ...attrs } } : e);
+    const c = exportSession({ sessionId: 'th', dataDir: proxied({ edit }), convert, provenance: () => ({ sinks: {} }) }).items.filter(i => i.type === 'model_call')[1];
+    assert.match(JSON.stringify(c.responses), /One file/, 'what arrived is kept');
+    return c;
+  };
+  for (const [ending, attrs, name, outcome, why] of [
+    ['cut_off', { request_status: 'failed' }, 'api_request', 'cut_off', /connection to the provider broke/],
+    ['cancelled', { request_status: 'cancelled' }, 'api_request', 'stopped', /agent closed the connection/],
+    ['unknown', {}, 'api_request', 'end_unknown', /not known/],
+    ['unknown', { request_status: 'failed' }, 'api_request', 'end_unknown', /not known/],
+    ['error', { error: 'overloaded_error: Busy' }, 'api_error', 'error', /overloaded_error: Busy/],
+  ]) {
+    const c = of(ending, attrs, name);
+    assert.deepEqual([c.ending, c.outcome], [ending, outcome]);
+    assert.match(c.outcome_detail, why);
+  }
+  assert.deepEqual([of('complete').outcome, of('complete').outcome_detail], ['completed', undefined]);
+});
+
+test('bodies that can\'t be converted are exported as they were sent, with a note', () => {
+  const x = exportSession({ sessionId: 'th', dataDir: proxied(), convert: () => new Error('no program'), provenance: () => ({ sinks: {} }) });
+  assert.ok(x.notes.some(n => /as they were sent: no program/.test(n)));
 });

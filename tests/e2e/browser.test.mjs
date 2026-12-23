@@ -23,7 +23,9 @@ const CHROME = [process.env.CHROME, '/Applications/Google Chrome.app/Contents/Ma
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const freePort = () => new Promise(res => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
 
-let server, chrome, page, ui, otlp, dataDir, chromeDir;
+let server, chrome, page, ui, otlp, proxy, provider, dataDir, chromeDir;
+// What the stand-in provider behind the proxy answers: set by a test, given the request's body.
+let answer = (body, res) => res.end('{}');
 
 // ------------------------------------------------------------------ OTLP
 const attr = (k, v) => typeof v === 'number' ? { key: k, value: { intValue: String(v) } } : { key: k, value: { stringValue: String(v) } };
@@ -84,8 +86,16 @@ before(async () => {
   assert.ok(fs.existsSync(BIN), `${BIN} not found: run \`cargo build\` first (or set INSPECTOR_BIN)`);
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cai-e2e-'));
   chromeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cai-e2e-chrome-'));
-  [ui, otlp] = [await freePort(), await freePort()];
-  server = spawn(BIN, ['--ui-port', ui, '--otlp-port', otlp, '--data-dir', dataDir], { stdio: 'ignore' });
+  [ui, otlp, proxy] = [await freePort(), await freePort(), await freePort()];
+  provider = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const c of req) body += c;
+    answer(JSON.parse(body), res);
+  });
+  await new Promise(res => provider.listen(0, '127.0.0.1', res));
+  const up = `http://127.0.0.1:${provider.address().port}`;
+  server = spawn(BIN, ['--ui-port', ui, '--otlp-port', otlp, '--data-dir', dataDir, '--proxy', '--proxy-port', proxy,
+    '--proxy-upstream', `anthropic=${up}`, '--proxy-upstream', `local=${up}`], { stdio: 'ignore' });
   for (let i = 0; ; i++) {
     try { if ((await fetch(`http://127.0.0.1:${ui}/api/info`)).ok) break; } catch {}
     assert.ok(i < 200, 'server did not start');
@@ -108,6 +118,7 @@ const stop = p => p && p.exitCode == null && p.signalCode == null
 after(async () => {
   page?.ws.close();
   await Promise.all([stop(chrome), stop(server)]);
+  provider?.close();
   for (const d of [dataDir, chromeDir]) if (d) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
 });
 
@@ -1181,9 +1192,9 @@ test('each session in the list shows a badge for the coding agent it comes from,
   await postFrom('claude-code', rec('agent-claude', 'user_prompt', t, { prompt: 'from claude code' }));
   await postFrom('codex_cli_rs', rec('agent-codex', 'user_prompt', t + 100, { prompt: 'from codex' }));
   await postFrom(null, rec('agent-none', 'user_prompt', t + 200, { prompt: 'from nobody' }));
-  const look = sid => `(() => { const s = ${rows(sid)}; const b = s?.querySelector('.s-head > .agent'); if (!b) return null;
+  const look = sid => `(() => { const s = ${rows(sid)}; const b = s?.querySelector('.s-head .agent'); if (!b) return null;
     const h = s.querySelector('.s-head'), r = b.getBoundingClientRect(), title = s.querySelector('.s-title').getBoundingClientRect(), caret = s.querySelector('.caret').getBoundingClientRect();
-    return { agent: b.dataset.agent, glyph: b.textContent, tip: b.title, index: [...h.children].indexOf(b), size: [Math.round(r.width), Math.round(r.height)],
+    return { agent: b.dataset.agent, glyph: b.textContent, tip: b.title, index: [...h.children].indexOf(b.closest('.who')), size: [Math.round(r.width), Math.round(r.height)],
       between: caret.right <= r.left && r.right <= title.left, color: getComputedStyle(b).color }; })()`;
   await waitFor(`!!${look('agent-none')}`, 'the three sessions');
   const claude = await page.evaluate(look('agent-claude')), codex = await page.evaluate(look('agent-codex')), none = await page.evaluate(look('agent-none'));
@@ -1201,7 +1212,7 @@ test('each session in the list shows a badge for the coding agent it comes from,
   // Clicking the badge opens and closes its session, as the rest of the line does.
   const open = `${rows('agent-codex')}.classList.contains('open')`;
   const was = await page.evaluate(open);
-  await page.evaluate(`${rows('agent-codex')}.querySelector('.s-head > .agent').click()`);
+  await page.evaluate(`${rows('agent-codex')}.querySelector('.s-head .agent').click()`);
   await waitFor(`${open} === ${!was}`, 'the session toggled');
   assert.deepEqual(page.errors, []);
 });
@@ -1253,7 +1264,7 @@ test('a Codex session shows like a Claude Code one: rows, details and diagram, w
   // One session: the subagent's thread is inside it, and the events outside any conversation are not listed.
   assert.equal(await page.evaluate(`!!${rows(K)}`), false);
   assert.equal(await page.evaluate(`[...document.querySelectorAll('section.session .s-title .t')].some(t => t.textContent.startsWith('(no session id)'))`), false);
-  const head = await page.evaluate(`(() => { const s = ${rows(R)}; return { agent: s.querySelector('.s-head > .agent').dataset.agent,
+  const head = await page.evaluate(`(() => { const s = ${rows(R)}; return { agent: s.querySelector('.s-head .agent').dataset.agent,
     title: s.querySelector('.s-title .t').firstChild.textContent, totals: s.querySelector('.s-totals').textContent }; })()`);
   assert.equal(head.agent, 'codex');
   assert.equal(head.title, 'count the words');
@@ -1973,5 +1984,94 @@ test('a command a hook rewrote before it ran is checked again live when its resu
   await page.evaluate(`${block}.click()`);
   await waitFor(`${block}?.querySelector('.fb-d')?.textContent.includes('(in what its model asked for) copied from WebFetch')`, 'the block details');
   assert.match(await page.evaluate(`${block}.querySelector('.fb-d').textContent`), /ran with another input than its model asked for/);
+  assert.deepEqual(page.errors, []);
+});
+
+// Other tests' sessions are dated ahead of the clock, and a relayed call is dated by it: shows them all.
+const listAll = () => page.evaluate(`document.getElementById('moreAll').click()`);
+// Sends a request through the proxy, as an agent does; resolves with the answer's text.
+const ask = (path, body, headers = {}) => new Promise((resolve, reject) => {
+  const r = http.request({ host: '127.0.0.1', port: proxy, path, method: 'POST', headers: { 'content-type': 'application/json', ...headers } }, res => {
+    let t = '';
+    res.on('data', d => { t += d; }).on('end', () => resolve(t)).on('error', reject);
+  });
+  r.on('error', reject).end(JSON.stringify(body));
+});
+
+test('an agent without telemetry shows live from what the proxy records, tool calls included', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const sid = 'my bot', user = { role: 'user', content: 'List the files' };
+  const call = { id: 'cc1', type: 'function', function: { name: 'shell', arguments: '{"command":"ls -la"}' } };
+  let release;
+  answer = (body, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const say = (delta, finish_reason = null, more = {}) => res.write(`data: ${JSON.stringify({ id: 'c', model: 'local-1', choices: [{ index: 0, delta, finish_reason }], ...more })}\n\n`);
+    say({ role: 'assistant', content: body.messages.length > 1 ? 'Two files' : 'Looking' });
+    const end = () => { if (body.messages.length === 1) say({ tool_calls: [{ index: 0, ...call }] }); say({}, body.messages.length > 1 ? 'stop' : 'tool_calls', { usage: { prompt_tokens: 20, completion_tokens: 4 } }); res.end('data: [DONE]\n\n'); };
+    if (body.messages.length === 1) release = end; else end();
+  };
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await waitFor(`document.getElementById('conn')?.textContent === 'live'`, 'the websocket');
+  await listAll();
+  const first = ask('/s/my%20bot/local/chat/completions', { model: 'local-1', stream: true, messages: [user] });
+  await waitFor(`!!${rows(sid)}`, 'the session, while its call runs');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  await waitFor(`${rowInfo(sid)}.length === 2 && ${rows(sid)}.textContent.includes('read from the request')`, 'the prompt and the call in flight');
+  release();
+  await first;
+  await waitFor(`${rowInfo(sid)}.join() === 'prompt,api,tool'`, 'the tool call its model asked for');
+  await ask('/s/my%20bot/local/chat/completions', { model: 'local-1', stream: true, messages: [user, { role: 'assistant', content: 'Looking', tool_calls: [call] }, { role: 'tool', tool_call_id: 'cc1', content: 'a\nb' }] });
+  await waitFor(`${rowInfo(sid)}.join() === 'prompt,api,tool,api' && ${rows(sid)}.textContent.includes('✓ returned a result')`, 'its result');
+  const text = await page.evaluate(`${rows(sid)}.textContent`);
+  assert.match(text, /reported by the agent/);
+  assert.match(text, /proxy only/);
+  assert.match(text, /no cost/);
+  assert.match(text, /0 calls seen by both · 2 by the proxy only · 0 by telemetry only/);
+
+  // Its request in the inspector's format, and as it was sent.
+  await click(sid, 1);
+  const tab = n => page.evaluate(`[...${rows(sid)}.querySelectorAll('.row.open .tab')].find(t => t.textContent === ${JSON.stringify(n)}).click()`);
+  await waitFor(`${rows(sid)}.querySelectorAll('.row.open .tab').length === 4`, 'its details');
+  assert.match(await page.evaluate(`${rows(sid)}.querySelector('.row.open .callout.sources').textContent`), /Recorded by the proxy only[\s\S]*the name in the base URL/);
+  await tab('Response');
+  await waitFor(`${rows(sid)}.querySelector('.row.open .r-detail').textContent.includes('ls -la')`, 'the tool call in the response');
+  await tab('Raw JSON');
+  await waitFor(`${rows(sid)}.querySelector('.row.open .r-detail').textContent.includes('data: [DONE]')`, 'the stream as it was sent');
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/flow/${encodeURIComponent(sid)}` });
+  await waitFor(`document.querySelector('#fCanvas .fb[data-id="t:cc1"]')?.textContent.includes('reported by the agent')`, 'the action in the flow');
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${encodeURIComponent(sid)}` });
+  await waitFor(`document.querySelectorAll('#gNodes > g').length >= 4`, 'the graph');
+  assert.deepEqual(page.errors, []);
+});
+
+test('telemetry that arrives after the proxy recorded a call joins its row, live, and the row stays open', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const sid = 'sess-both', now = Date.now();
+  answer = (body, res) => res.writeHead(200, { 'content-type': 'application/json', 'request-id': 'req_both' })
+    .end(JSON.stringify({ id: 'msg_b', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'Hello from the proxy' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 5 } }));
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await waitFor(`document.getElementById('conn')?.textContent === 'live'`, 'the websocket');
+  await listAll();
+  await ask('/anthropic/v1/messages', { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'say hello' }] }, { 'x-claude-code-session-id': sid, 'user-agent': 'claude-cli/2.1.356' });
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  await waitFor(`${rowInfo(sid)}.join() === 'prompt,api' && ${rows(sid)}.textContent.includes('proxy only')`, 'the relayed call');
+  // The label that says where the session was recorded: under the agent's mark, whole, on a line no taller for it.
+  const source = `${rows(sid)}.querySelector('.s-head .src').textContent`;
+  const placed = `(h => { const box = q => h.querySelector(q).getBoundingClientRect(), a = box('.agent'), l = box('.src'), w = box('.who'), src = h.querySelector('.src');
+    return [l.top >= a.bottom, w.width <= 30, w.height <= box('.s-title').height, src.scrollWidth <= src.clientWidth]; })(${rows(sid)}.querySelector('.s-head'))`;
+  assert.equal(await page.evaluate(source), 'PROXY');
+  assert.deepEqual(await page.evaluate(placed), [true, true, true, true]);
+  await click(sid, 1);
+  await waitFor(`${rowInfo(sid)}[1] === 'api:open'`, 'its row open');
+  await post(rec(sid, 'user_prompt', now - 10, { prompt: 'say hello' }), rec(sid, 'api_request', now + 50, { request_id: 'req_both', model: 'claude-opus-5-5', cost_usd: 0.25, input_tokens: 10, output_tokens: 6 }));
+  await waitFor(`${rows(sid)}.textContent.includes('1 calls seen by both') && ${rowInfo(sid)}.length === 2`, 'one row for both records');
+  assert.equal(await page.evaluate(source), 'BOTH', 'telemetry arrived: the label says both, without a reload');
+  assert.deepEqual(await page.evaluate(placed), [true, true, true, true]);
+  const text = await page.evaluate(`${rows(sid)}.textContent`);
+  assert.ok(text.includes('$0.250') && !text.includes('read from the request'), text);
+  assert.deepEqual(await page.evaluate(`[...${rows(sid)}.querySelectorAll('.row .pill')].map(p => p.textContent)`), ['≠ sources disagree']);
+  assert.deepEqual(await page.evaluate(rowInfo(sid)), ['prompt', 'api:open']);
+  await waitFor(`${rows(sid)}.querySelector('.row.open .callout.sources')?.textContent.includes('6 (telemetry) · 5 (proxy)')`, 'where the two disagree');
+  assert.match(await page.evaluate(`${rows(sid)}.querySelector('.row.open .callout.sources').textContent`), /bodiesproxyhow/, 'the body was kept');
   assert.deepEqual(page.errors, []);
 });

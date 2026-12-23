@@ -2,11 +2,39 @@
 //! servers (the inspector and session-compare) read them only from inside the raw-bodies folder.
 
 use crate::model::Event;
-use crate::provenance;
+use crate::{provenance, proxy};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// The folders bodies are read from.
+#[derive(Clone, Debug)]
+pub struct Dirs {
+    /// Claude Code's raw API bodies.
+    pub raw: PathBuf,
+    /// The bodies the proxy recorded.
+    pub proxy: PathBuf,
+}
+
+impl Dirs {
+    /// `data_dir` must be canonical, as containment checks compare real paths.
+    pub fn new(raw: PathBuf, data_dir: &Path) -> Dirs {
+        let proxy = data_dir.join("proxy-bodies");
+        Dirs {
+            raw,
+            proxy: proxy.canonicalize().unwrap_or(proxy),
+        }
+    }
+    /// The folder an event's body is in.
+    pub fn of(&self, e: &Event) -> &Path {
+        if proxy::is_proxy(e) {
+            &self.proxy
+        } else {
+            &self.raw
+        }
+    }
+}
 
 /// A stored body event's body for provenance, when it is no larger than `max` bytes: inline, or
 /// read from its file inside the raw-bodies folder (symlinks resolved).
@@ -24,7 +52,8 @@ pub fn load_body(e: &Event, raw_dir: &Path, max: u64) -> Result<Value, provenanc
         return Err(Reason::TooLarge);
     }
     let text = std::fs::read_to_string(&real).map_err(|_| Reason::BodyMissing)?;
-    Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    let v = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    Ok(proxy::canonical(e, v))
 }
 
 /// The raw API body of an event: inline, or read from its file in the raw-bodies folder.
@@ -36,7 +65,7 @@ pub async fn full_payload(ev: Arc<Event>, raw_dir: PathBuf) -> Option<Value> {
     read_body_file(&candidate, &raw_dir, 1)
         .await
         .ok()
-        .map(|(_, v)| v)
+        .map(|(_, v)| proxy::canonical(&ev, v))
 }
 
 pub enum BodyErr {
