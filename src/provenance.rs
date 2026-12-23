@@ -2373,7 +2373,7 @@ impl Gaps {
 pub fn inline_body(e: &Event, max: u64) -> Option<Result<Value, Reason>> {
     let p = e.payload.as_ref()?;
     Some(if json_fits(p, max) {
-        Ok(p.clone())
+        Ok(crate::proxy::canonical(e, p.clone()))
     } else {
         Err(Reason::TooLarge)
     })

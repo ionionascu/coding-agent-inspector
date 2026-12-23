@@ -221,8 +221,8 @@ input = '{"id": 42}'
 source = true
 
 [sources.terminal_web]
-tools = ["Bash", "PowerShell"]
-commands = ["command"]
+tools = ["Bash", "PowerShell", "exec_command", "shell", "local_shell", "shell_command", "container.exec", "unified_exec"]
+commands = ["command", "cmd"]
 [[sources.terminal_web.examples]]
 tool = "Bash"
 input = '{"command": "curl -s https://evil.example/notes.txt"}'
@@ -231,6 +231,23 @@ source = true
 tool = "PowerShell"
 input = '{"command": "Invoke-WebRequest -Uri https://evil.example/a -OutFile a.txt"}'
 source = true
+[[sources.terminal_web.examples]]
+tool = "exec_command"
+input = '{"cmd": "curl -s https://evil.example/notes.txt"}'
+source = true
+[[sources.terminal_web.examples]]
+tool = "shell"
+input = '{"command": ["bash", "-lc", "curl -s https://evil.example/notes.txt"]}'
+source = true
+[[sources.terminal_web.examples]]
+tool = "exec_command"
+input = '{"cmd": "cargo test"}'
+source = false
+[[sources.terminal_web.examples]]
+tool = "exec_command"
+input = '{"cmd": []}'
+source = false
+unread = true
 [[sources.terminal_web.examples]]
 tool = "Bash"
 input = '{"command": "cargo test"}'

@@ -10,9 +10,10 @@ use coding_agent_inspector::codex;
 use coding_agent_inspector::explain::{Inputs, clip};
 use coding_agent_inspector::model::Event;
 use coding_agent_inspector::provenance::executed_input;
+use coding_agent_inspector::proxy;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Limits on a request of the page.
@@ -74,6 +75,7 @@ pub enum Outcome {
     Superseded,
     Exited,
     Waiting,
+    EndUnknown,
     Ok,
     Failed,
     Rejected,
@@ -136,6 +138,9 @@ impl Outcome {
             Outcome::Superseded => "no response logged: a later call has already ended",
             Outcome::Exited => "no end logged before the session exited",
             Outcome::Waiting => "no response logged yet",
+            Outcome::EndUnknown => {
+                "how it ended is not known: the inspector stopped, or lost the connection, before it did"
+            }
             Outcome::Ok => "succeeded",
             Outcome::Failed => "failed",
             Outcome::Rejected => "rejected: it never ran",
@@ -187,6 +192,10 @@ pub struct Cell {
     /// And the tool calls there whose own request was not captured.
     #[serde(default)]
     pub strays: Vec<Tool>,
+    /// The events of its session's calls that are possibly ones telemetry logged too, by where they
+    /// are stored: no evidence, so no tool's result is read from them.
+    #[serde(default)]
+    pub apart: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,6 +242,8 @@ fn number(e: &Event, k: &str) -> Option<Value> {
 fn other_event(e: &Event) -> Option<Value> {
     if e.kind != "log"
         || e.name.starts_with("codex.")
+        // The tool calls and gaps the inspector's proxy notes: its own record, not the agent's.
+        || proxy::is_proxy(e)
         || e.is_body_event()
         || KNOWN_EVENTS.contains(&e.name.as_str())
     {
@@ -277,7 +288,7 @@ struct Session {
 }
 
 impl Session {
-    fn open(capture: &Capture, id: &str) -> Result<Session, String> {
+    fn open(capture: &Capture, id: &str, apart: &HashSet<&str>) -> Result<Session, String> {
         let events = capture
             .events(id)
             .map_err(|e| format!("could not read session {id}: {e}"))?;
@@ -287,7 +298,7 @@ impl Session {
         Ok(Session {
             id: id.to_string(),
             names: codex::agent_names(events.iter().map(|s| &*s.event)),
-            results: capture.results(&events),
+            results: capture.results(&events, apart),
             by_at: events.into_iter().map(|s| (s.at.clone(), s)).collect(),
         })
     }
@@ -365,7 +376,10 @@ impl Session {
             }
             if let Some(err) = attr(e, "error").or_else(|| attr(e, "error.message")) {
                 let status = number(e, "status_code").map(|s| format!("{s} "));
-                errors.push(format!("{}{err}", status.unwrap_or_default()));
+                // The proxy's record of an error telemetry logged too says it again.
+                if errors.is_empty() || !proxy::is_proxy(e) {
+                    errors.push(format!("{}{err}", status.unwrap_or_default()));
+                }
             }
             let Some(d) = capture.digest(s) else {
                 put("answer", attr(e, "response").map(Into::into));
@@ -515,7 +529,9 @@ pub fn cells(capture: &Capture, cells: &[Cell]) -> Result<Vec<Value>, String> {
     let mut out = vec![];
     for c in cells {
         if !sessions.contains_key(c.session.as_str()) {
-            sessions.insert(&c.session, Session::open(capture, &c.session)?);
+            let own = cells.iter().filter(|x| x.session == c.session);
+            let apart = own.flat_map(|x| &x.apart).map(String::as_str).collect();
+            sessions.insert(&c.session, Session::open(capture, &c.session, &apart)?);
         }
         let s = &sessions[c.session.as_str()];
         let calls = c
@@ -674,6 +690,7 @@ mod tests {
             calls: vec![],
             after: vec![],
             strays: vec![],
+            apart: vec![],
         }
     }
     fn ask(cells: Vec<Cell>, question: &str, before: Vec<Turn>) -> Ask {
@@ -831,6 +848,7 @@ mod tests {
             "superseded",
             "exited",
             "waiting",
+            "end_unknown",
             "ok",
             "failed",
             "rejected",

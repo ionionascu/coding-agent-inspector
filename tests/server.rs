@@ -464,6 +464,7 @@ async fn serves_the_page_and_setup_info() {
         ("/graph.js", "const Graph"),
         ("/flow.js", "const Flow"),
         ("/codex.js", "const Codex"),
+        ("/proxy.js", "const Relay"),
     ] {
         let r = http(srv.ui, "GET", path, &[], b"");
         assert_eq!(r.status, 200);

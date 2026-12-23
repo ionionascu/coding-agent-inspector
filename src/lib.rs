@@ -9,6 +9,7 @@ pub mod explain;
 pub mod model;
 pub mod otlp;
 pub mod provenance;
+pub mod proxy;
 pub mod rules;
 pub mod shell;
 pub mod store;

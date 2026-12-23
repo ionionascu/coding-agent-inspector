@@ -7,6 +7,7 @@
 //! inspector, also for sessions stored before.
 
 use crate::model::Event;
+use crate::proxy::{TOOL_CALL, TOOL_RESULT};
 use crate::rules::{Cmdlet, CodeOperands, OptionStyle, Program, RULES, Role, Rules};
 use crate::shell::{self, Command, Part, Word};
 use serde::Serialize;
@@ -1134,8 +1135,16 @@ pub fn event_effects(e: &Event) -> Option<Value> {
                 .or_else(|| a.get("full_command")?.as_str().map(str::to_string))?;
             command_effects(&cmd, tool == "PowerShell")
         }
-        ("log", "codex.tool_decision" | "codex.tool_result") if CODEX_TERMINAL.contains(&tool) => {
-            let args = object(a.get("arguments"))?;
+        // A call the proxy read from a response: Claude Code's tools by name, any other agent's
+        // terminal tool by the names Codex gives its own.
+        ("log", TOOL_CALL | TOOL_RESULT) if CLAUDE_TERMINAL.contains(&tool) => {
+            let cmd = str_of(object(a.get("tool_input")), "command")?;
+            command_effects(&cmd, tool == "PowerShell")
+        }
+        ("log", "codex.tool_decision" | "codex.tool_result" | TOOL_CALL | TOOL_RESULT)
+            if CODEX_TERMINAL.contains(&tool) =>
+        {
+            let args = object(a.get("arguments").or_else(|| a.get("tool_input")))?;
             match args.get("cmd").or_else(|| args.get("command"))? {
                 Value::String(s) => command_effects(s, false),
                 Value::Array(v) => argv_effects(

@@ -2,11 +2,11 @@
 
 ## Scope
 
-Target the latest Claude Code and Codex CLI releases. Their OpenTelemetry exports are the only data sources. Verify event names and fields in the [Claude Code monitoring docs](https://code.claude.com/docs/en/monitoring-usage) and [Codex's OTel settings](https://developers.openai.com/codex/config-advanced#observability-and-telemetry), and against a real `codex exec` capture, since Codex documents few of its event fields. Use the latest stable Rust and keep the toolchain current.
+Target the latest Claude Code and Codex CLI releases. Their OpenTelemetry exports are the main data source. The opt-in proxy (`--proxy`, see [Proxy mode](#proxy-mode)) is the only other one, and also records agents without telemetry. Verify event names and fields in the [Claude Code monitoring docs](https://code.claude.com/docs/en/monitoring-usage) and [Codex's OTel settings](https://developers.openai.com/codex/config-advanced#observability-and-telemetry), and against a real `codex exec` capture, since Codex documents few of its event fields. Use the latest stable Rust and keep the toolchain current.
 
 Also keep reading what a few earlier Claude Code and Codex releases log. When a release changes or adds an event format, read the new form beside the old one, never instead of it, and note in a code comment the release it was seen in. Avoid features that need a newer release. When one cannot be avoided, list it with its minimum release under **Supported versions** in [docs/limitations.md](docs/limitations.md#supported-versions), and say so in the change's description.
 
-Prioritize the model, request data and prompt on requests, and content, tool calls, tokens and cost on responses. Unlogged data is out of scope, including redacted extended thinking and calls made while the inspector was stopped. See [docs/limitations.md](docs/limitations.md) for capture gaps.
+Prioritize the model, request data and prompt on requests, and content, tool calls, tokens and cost on responses. Data that neither telemetry nor the proxy holds is out of scope, including redacted extended thinking and calls made while the inspector was stopped. See [docs/limitations.md](docs/limitations.md) for capture gaps.
 
 ## Storage and ingestion
 
@@ -53,7 +53,7 @@ Prioritize the model, request data and prompt on requests, and content, tool cal
 - Mark two prompts as the same only by the hash of their whole texts, spacing included (but for blank ends, line-end style and reminders). A question about a whole session has all its requests, whatever the grid hides.
 - Only a model request, and the session's end, takes a row. A tool call whose own request was not captured goes with the next captured request of its agent, else the session's end, as a `stray`: apart from the tools that request asked for, in the cell, the details and a question's evidence. It counts in the totals.
 - Mark each request of a subagent as its own. A session's end, and what an agent of your own logged there, has a cell too.
-- Questions go to the Anthropic API only when you ask, from the page itself (`Origin`), with evidence the server reads from the capture. The page sends only where events are stored, outcomes as fixed words and what you typed. Leave out account attributes.
+- Questions go to the Anthropic API only when you ask, from the page itself (`Origin`), with evidence the server reads from the capture. The page sends only where events are stored (also those of calls that are *possibly the same*, `apart`, which the server must not read tool results from), outcomes as fixed words and what you typed. Leave out account attributes.
 
 ## Call correlation
 
@@ -87,9 +87,24 @@ Prioritize the model, request data and prompt on requests, and content, tool cal
 - Count a terminal command that exits non-zero as failed, including an exit code that `write_stdin` reports for a command still running. Mark Codex's own start-up and connection events, its debug logs, and every Codex event outside a conversation (any severity) as minor, and treat a row all of whose events are minor as minor. Hide a session of nothing but minor events, also from searches, until minor events are shown. Know a session as Codex's by its `service.name` as well as by its events.
 - Mark Codex's main and subagent icons with its `>_`, and draw its main icon in its own colour, both as in the session list. Label a GPT model's icon `gpt`.
 
+## Proxy mode
+
+- The proxy (`src/proxy/`, [docs/proxy.md](docs/proxy.md)) only observes: pass requests, streamed bytes, WebSocket frames, errors and compression through unchanged, stop the upstream call when the agent leaves, and never let recording delay or fail a call. It is off without `--proxy`.
+- Forward only to upstreams fixed at startup, over HTTPS or to this computer. Listen on 127.0.0.1 only, check `Host`, and refuse requests a browser marks (`Origin`, `Sec-Fetch-Site`). Remove `x-inspector-*` headers before forwarding.
+- Store headers by allowlist (`HEADERS` in `src/proxy/record.rs`), never one that can hold a credential, cookie or account id. Store URLs without their query's values. With `--proxy-no-bodies` store nothing that was said, not even hashed.
+- Store the request once it was sent whole, also one sent in chunks without a length, and the ending as seen (`inspector.ending`: `complete`, `cut_off` (also a successful answer that is empty), `cancelled`, `http_error`, `error`, `unreachable`, `unknown`). When saving fails, warn, go on, and store a `proxy_gap` once saving works. Close calls a crash left open as `unknown` on the next start.
+- Mark its events `inspector.source = "proxy"`. The `inspector.` attributes are the proxy's alone: strip them from telemetry.
+- Store bodies as sent (decompressed), and convert OpenAI's formats to the Messages format when they are read (`proxy::canonical`), everywhere bodies are read. Raw JSON shows the original.
+- Keep both records on disk and join them in the page (`Relay.join` in `assets/proxy.js`), whichever came first. The proxy supplies bodies and endings, telemetry prompts, decisions, tool runs, tokens and cost. Count a call once: the totals of a session with both records equal those of its telemetry alone. Show where the two disagree. The proxy's ending goes before telemetry's `request_status`, unless it is `unknown`: telemetry's word then stands. An `api_error` telemetry logged stays an error.
+- An `unknown` ending has no `request_status`. Show it as *end unknown* everywhere, never as completed or cut off (`Graph.endUnknown`).
+- Pair Claude Code's calls by request id, and by the same body until one is logged: the whole request (the summary's `wording`), never its last message alone. `wording` is the `fingerprint` without thinking texts, which Claude Code redacts in the bodies it logs (seen in Claude Code 2.1.356). Without a response body or a request to compare (`--proxy-no-bodies`), pair a call that ended early by `Graph.earlyEndBodies`. Pair Codex's by thread, model and start time, tool ids or tokens, only when one call fits. Another start time or other tool ids make it another call, but Codex logs a request only once it was sent (up to 202 ms later) and gives what a code-mode script ran ids of its own (`exec-<uuid>`, both seen in Codex 0.179.0): neither contradicts anything. Any other stays apart as *possibly the same call*, outside totals, diagrams, compare's rows and the evidence of its questions, and so do the prompt and the tool calls its bodies tell.
+- Read a refusal from differing model names only for the Messages API: another provider answers under a dated name or its router's choice. An alias and its dated model are one model (`Relay.sameModel`).
+- A tool call known from bodies alone is *reported by the agent*: no decision, no run time, never *succeeded*. Its events have names of their own (`proxy_tool_call`, `proxy_tool_result`), so nothing takes them for a logged run.
+- Find a session by the agent's own id, then the name given (`x-inspector-session`, `/s/<name>/`), then the response a request names, then matching history, which is labelled inferred. Never infer a cost: a session the proxy alone recorded says *no cost*, never `$0`, also before a call ended or when all failed.
+
 ## Development and tests
 
-Rebuild after editing the embedded UI in `assets/compare/` (or serve it with `--web-dir`), `assets/index.html`, `assets/graph.js` (graph route `#/graph/<session id>`) or `assets/flow.js` (flow route `#/flow/<session id>`), or the rules in `rules/*.toml`. For manual checks, run a separate instance on unused ports with a scratch directory, e.g. `--ui-port 17171 --otlp-port 14419 --data-dir <tmp>`. Leave existing instances and captures alone.
+Rebuild after editing the embedded UI in `assets/compare/` (or serve it with `--web-dir`), `assets/index.html`, `assets/graph.js` (graph route `#/graph/<session id>`) or `assets/flow.js` (flow route `#/flow/<session id>`), `assets/codex.js`, `assets/proxy.js`, or the rules in `rules/*.toml`. For manual checks, run a separate instance on unused ports with a scratch directory, e.g. `--ui-port 17171 --otlp-port 14419 --data-dir <tmp>`. Leave existing instances and captures alone.
 
 Every change ships with tests. Cover each product requirement and invariant, including normal, edge and error paths for new behavior. Start bug fixes with a failing regression test. Verify each new test detects its intended breakage by reverting the fix or disabling the relevant check once. Preserve existing assertions unless the requirement changes.
 
@@ -98,6 +113,7 @@ Every change ships with tests. Cover each product requirement and invariant, inc
 | End of each `src/*.rs` in `#[cfg(test)] mod tests` | Decoding, summaries, storage, paths and header checks, and shell syntax. Use `src/test_util.rs` for scratch folders. |
 | `examples` in `rules/*.toml` | What a command names, per program, cmdlet or language: one example at least for each entry, checked by `cargo test`. |
 | `tests/server.rs` | Reproduce reported backend scenarios with real OTLP POSTs. Use the binary and real WebSockets for HTTP, disk and process behavior, including retries, restarts and shutdown. |
+| `tests/proxy.rs` | The proxy of the real binary, over HTTP and WebSocket, with a stand-in provider that decides every byte it answers. |
 | `tests/compare.rs` | The `session-compare` binary over HTTP, with a stand-in for the Messages API. |
 | `tests/js/*.test.mjs` | Cover new page logic with Node’s built-in runner and `tests/js/harness.mjs`. Keep row builders and graph functions callable from the harness and export needed functions from `Graph`. |
 | `tests/e2e/browser.test.mjs`, `tests/e2e/compare.test.mjs` | Verify UI changes in headless Chrome through the DevTools protocol. Automate checks for live updates, row order and toggles, routes, SVG rendering and DOM handlers. |

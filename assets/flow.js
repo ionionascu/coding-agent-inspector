@@ -132,7 +132,7 @@ const Flow = (() => {
         failed: e.name === 'api_error', error: e.name === 'api_error' ? `${a.status_code ?? ''} ${a.error ?? ''}`.trim() || 'error' : null,
         tin: (num(a.input_tokens) || 0) + (num(a.cache_read_tokens) || 0) + (num(a.cache_creation_tokens) || 0), tout: num(a.output_tokens) || 0,
         cost: num(a.cost_usd), dur: running || lost ? null : end - start, text: rs.text || '', tools: rs.tool_uses ? rs.tool_uses.map(t => t.name) : asked.get(a.request_id) || [],
-        cut: early === 'failed', stopped: early === 'cancelled', discarded: !early && f.discarded.has(a.request_id),
+        cut: early === 'failed', stopped: early === 'cancelled', unseen: e.name === 'api_request' && Graph.endUnknown(a), discarded: !early && f.discarded.has(a.request_id),
         refused: rf?.kind === 'refused', fallback: rf?.kind === 'fallback', refusal: rf,
         // The inspector found the block indices of its saved stream discontinuous.
         gap: rs.stream_integrity?.status === 'incomplete' });
@@ -173,6 +173,8 @@ const Flow = (() => {
         failed: !!c.rejected || c.ok === false, rejected: !!c.rejected, noResult: !c.result && !running && !c.rejected,
         // Refused by auto mode's reviewer (reviewerBlock in index.html): its label, else ''.
         blocked: reviewerBlock(c.decision),
+        // Known only from the bodies the proxy recorded: asked for, and what the agent sent back.
+        reported: !!(c.decision ?? c.result)?.reported,
         preview: ask ? question(c) : toolParamsPreview(c.a), dur: c.result ? dur : null,
         // What the list found it copied from untrusted content (toolProvenance in index.html).
         prov: s.provByTool?.get(c.id) ?? null });
@@ -180,7 +182,7 @@ const Flow = (() => {
     // A call provenance checks that only the response asking for it lists, with no tool event (the
     // list's row of it, buildSession in index.html): an action whose run is unknown, with what was
     // found copied into what its model asked for.
-    for (const r of s.rows.filter(r => r.proposal)) {
+    for (const r of s.rows.filter(r => r.proposal && !r.maybe)) {
       const e = r.proposal.resp, id = r.key.slice(5), name = r.view.tool, preview = r.view.l1;
       const start = e.ts_ms, sort = Math.max(start, rqEnd.get(e.attrs.request_id) ?? start);
       callPreview.set(id, preview);
@@ -365,7 +367,7 @@ const Flow = (() => {
   // (running, failed: all of its calls failed, warn: some did, done).
   const laneName = (lane, ctx) => lane === MAIN ? ctx.f.agentName : ctx.agents.get(lane)?.node.type || 'subagent';
   const base = p => /^[~.]?\//.test(String(p)) ? String(p).split('/').filter(Boolean).pop() || p : oneLine(p, 60);
-  const mark = i => i.running ? '⏳' : i.rejected ? '⊘' : i.failed ? '✗' : i.refused ? '🚫' : i.cut ? '✂' : i.stopped ? '■' : i.unknown ? '?' : i.noResult ? '·' : '✓';
+  const mark = i => i.running ? '⏳' : i.rejected ? '⊘' : i.failed ? '✗' : i.refused ? '🚫' : i.cut ? '✂' : i.stopped ? '■' : i.unknown || i.unseen ? '?' : i.noResult ? '·' : '✓';
   const money = (c, ctx) => ctx.noCost ? '' : fmtCost(c);
   // Names with how often each occurs, in order of first occurrence: "Read ×2, Bash".
   const counted = names => { const m = new Map(); for (const x of names) m.set(x, (m.get(x) || 0) + 1); return [...m].map(([k, n]) => n > 1 ? `${k} ×${n}` : k).join(', '); };
@@ -395,13 +397,13 @@ const Flow = (() => {
         const title = b.kind === 'compact' ? `Compact conversation · ${models.join(' + ')}` : `${who} · ${models.join(' + ')}`;
         const text = last.running ? '⏳ waiting for the response…' : last.noResult ? `∅ no response logged (${last.why})` : last.failed ? `✗ ${last.error}`
           : last.refusal ? Graph.refusalText(last.refusal, 600) + (last.text ? ' · ' + oneLine(last.text, 300) : '')
-          : last.text ? oneLine(last.text, 600) : tools.length ? '→ ' + counted(tools) : '';
+          : last.text ? oneLine(last.text, 600) : tools.length ? '→ ' + counted(tools) : last.unseen ? '? how it ended is not known' : '';
         // Calls without a response logged have no tokens or cost: a block of only those shows none.
         const lost = its.filter(i => i.noResult).length, known = lost < n;
         const cost = known ? money(sum(its, i => i.cost), ctx) : '', dur = sum(its, i => i.dur), discarded = its.filter(i => i.discarded).length;
-        const cut = its.filter(i => i.cut).length, stopped = its.filter(i => i.stopped).length, gaps = its.filter(i => i.gap).length;
+        const cut = its.filter(i => i.cut).length, stopped = its.filter(i => i.stopped).length, unseen = its.filter(i => i.unseen).length, gaps = its.filter(i => i.gap).length;
         const foot = [plural(n, 'call'), known ? `${fmtTok(sum(its, i => i.tin))} in / ${fmtTok(sum(its, i => i.tout))} out` : '', cost,
-          dur ? fmtDur(dur) : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', cut ? `${cut} cut off` : '', stopped ? `${stopped} stopped` : '', discarded ? `${discarded} discarded` : '',
+          dur ? fmtDur(dur) : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', cut ? `${cut} cut off` : '', stopped ? `${stopped} stopped` : '', unseen ? `${unseen} end unknown` : '', discarded ? `${discarded} discarded` : '',
           refused ? `🚫 ${refused} refused` : '', fellBack ? `↪ ${fellBack} to fallback` : '', gaps ? plural(gaps, 'incomplete stream') : '',
           lost ? (known ? `${lost} without response` : 'no response logged') : ''].filter(Boolean).join(' · ');
         const detail = its.map(i => `${fmtTime(i.start)} ${mark(i)} ${Graph.modelShort(i.model)} · `
@@ -479,12 +481,14 @@ const Flow = (() => {
         const blocked = its.filter(i => i.blocked).length;
         // Calls only their response lists: asked for, with no event that tells their run.
         const unknown = its.filter(i => i.unknown).length;
+        const reported = its.filter(i => i.reported).length;
         const dur = sum(its, i => i.dur);
         v = { chip: 'action', title: labels.join(' + '),
           text: n === 1 ? oneLine(last.preview, 600) : its.map(i => base(i.preview)).filter(Boolean).join(' · '),
           foot: [plural(n, 'call'), running - bg ? `${running - bg} running` : '', bg ? `${bg} in background` : '', rejected - blocked ? `${rejected - blocked} rejected` : '',
             blocked ? `${blocked} blocked by auto-mode reviewer` : '', nFailed - rejected ? `${nFailed - rejected} failed` : '',
-            unknown ? `${unknown} with no tool event logged (run unknown)` : '', dur ? fmtDur(dur) : ''].filter(Boolean).join(' · '),
+            unknown ? `${unknown} with no tool event logged (run unknown)` : '',
+            reported ? `${reported === n ? '' : reported + ' '}reported by the agent` : '', dur ? fmtDur(dur) : ''].filter(Boolean).join(' · '),
           detail: fitDetail(groups, MAX_DETAIL), fitted: true };
         if (copied) {
           v.prov = copied; v.foot = [v.foot, `${copied} copied from untrusted content`].join(' · ');
@@ -787,6 +791,8 @@ const Flow = (() => {
     if (it.rejected) return 'rejected';
     if (it.failed) return 'failed';
     if (it.noResult) return 'no_result';
+    // Without a log of its run, that it gave a result is all that is known.
+    if (it.reported) return 'returned';
     return it.bg ? 'succeeded_then_background' : 'succeeded';
   }
   // A call's exit code as a whole number (Claude Code logs attributes as strings), else null.
@@ -865,7 +871,7 @@ const Flow = (() => {
       session: m.sid ?? null,
       // The call that started the subagent: the server reads its task and kind from it.
       task_event: spawn ? (spawn.result ?? spawn.decision)?.id ?? null : null,
-      prompt_event: prompt?.id ?? null,
+      prompt_event: prompt?.reported ? null : prompt?.id ?? null,   // one read from a request is no event of its own
       turns,
       actions,
       alongside: peers(m.root, id).flatMap(x => x.items).map(action).filter(Boolean).slice(0, ASK_MAX.alongside),

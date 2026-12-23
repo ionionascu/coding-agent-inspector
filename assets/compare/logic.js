@@ -1,4 +1,4 @@
-// The inspector's own page logic (assets/codex.js, graph.js, flow.js and the script of index.html),
+// The inspector's own page logic (assets/codex.js, proxy.js, graph.js, flow.js and the script of index.html),
 // so this page says the same of a call as the inspector does: what belongs to it, whether it was
 // refused, discarded, sent again or cancelled, and how Codex's events read. The server puts that
 // code in the marked place below. It runs with browser globals that do nothing, as in

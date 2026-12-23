@@ -623,6 +623,7 @@ fn request_summary(p: &Value) -> Value {
         None if p.get("thread").is_none() && top_prev.is_some() => Some("continue"),
         None => None,
     };
+    let (fingerprint, wording) = request_fingerprints(p);
     json!({
         "model": p.get("model"),
         "max_tokens": p.get("max_tokens"),
@@ -644,7 +645,9 @@ fn request_summary(p: &Value) -> Value {
         // assets/graph.js). A "continue" request sends only its new messages, so its keys are few.
         "keys": unique(msgs.iter().flat_map(message_keys)),
         "anchor": anchor_keys(last_user),
-        "fingerprint": request_fingerprint(p),
+        "fingerprint": fingerprint,
+        // The same without thinking texts: two records of one request share it (assets/proxy.js).
+        "wording": wording,
         // Background tasks the request reports on: the page ends a task at a notification it
         // finds here as well as at one logged as a user_prompt (see buildGraph in assets/graph.js).
         "task_notices": task_notices(&msgs),
@@ -668,14 +671,40 @@ fn unique(keys: impl Iterator<Item = String>) -> Vec<String> {
 /// Settings that a retry may adjust (`max_tokens`, `thinking`, `metadata`) are left out. Keys are
 /// sorted by serde_json, so equal values give equal text. FNV-1a keeps the value stable across
 /// builds, because summaries are saved to disk.
-fn request_fingerprint(p: &Value) -> String {
-    let key = json!([
+///
+/// The second value leaves out the text of thinking blocks, which Claude Code redacts in the bodies
+/// it logs (`<REDACTED>`, seen in Claude Code 2.1.356) but not in those it sends.
+fn request_fingerprints(p: &Value) -> (String, String) {
+    let mut key = json!([
         p.get("model"),
         p.get("system"),
         p.get("tools"),
         p.get("messages")
     ]);
-    fnv64(key.to_string().as_bytes())
+    let whole = fnv64(key.to_string().as_bytes());
+    let mut redacted = false;
+    for b in key[3]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get_mut("content")?.as_array_mut())
+        .flatten()
+    {
+        let text = match b.get("type").and_then(Value::as_str) {
+            Some("thinking") => "thinking",
+            Some("redacted_thinking") => "data",
+            _ => continue,
+        };
+        if let Value::Object(o) = b {
+            redacted |= o.remove(text).is_some();
+        }
+    }
+    let wording = if redacted {
+        fnv64(key.to_string().as_bytes())
+    } else {
+        whole.clone()
+    };
+    (whole, wording)
 }
 
 fn response_summary(p: &Value) -> Value {
@@ -1665,6 +1694,39 @@ mod tests {
         let f = fp(&base);
         for other in [other_history, other_model, other_system, other_tools] {
             assert_ne!(f, fp(&other));
+        }
+    }
+
+    #[test]
+    fn wording_leaves_out_only_what_an_agent_redacts_in_its_log() {
+        let wording = |b: &Value| summarize("api_request_body", b.clone())["wording"].clone();
+        let sent = request(json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "step 1", "signature": "s1"},
+                {"type": "redacted_thinking", "data": "d1"},
+                {"type": "text", "text": "ok"},
+            ]},
+            {"role": "user", "content": "go on"},
+        ]));
+        // As Claude Code logs the same request.
+        let mut logged = sent.clone();
+        logged["messages"][1]["content"][0]["thinking"] = json!("<REDACTED>");
+        logged["messages"][1]["content"][1]["data"] = json!("<REDACTED>");
+        assert_ne!(fp(&sent), fp(&logged));
+        assert_eq!(wording(&sent), wording(&logged));
+        // Anything else that differs is another request.
+        for (at, v) in [
+            ("/model", json!("claude-sonnet-5-5")),
+            ("/system", json!("other")),
+            ("/tools", json!([])),
+            ("/messages/0/content", json!("hello")),
+            ("/messages/1/content/0/signature", json!("s2")),
+            ("/messages/1/content/2/text", json!("no")),
+        ] {
+            let mut other = sent.clone();
+            *other.pointer_mut(at).unwrap() = v;
+            assert_ne!(wording(&sent), wording(&other), "{at}");
         }
     }
 

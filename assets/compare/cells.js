@@ -17,6 +17,7 @@ export const OUTCOMES = {
   cut_off: ['cut off', 'bad'], stopped: ['stopped', 'warn'], discarded: ['discarded', 'warn'], retried: ['sent again', 'warn'],
   cancelled: ['likely cancelled', 'warn'], dropped: ['dropped', 'dim'], interrupted: ['interrupted', 'warn'],
   superseded: ['no response logged', 'warn'], exited: ['ended by exit', 'dim'], waiting: ['waiting…', 'dim'],
+  end_unknown: ['end unknown', 'warn'],
 };
 export const TOOL_OUTCOMES = {
   ok: ['✓', 'good'], failed: ['✗ failed', 'bad'], rejected: ['⊘ rejected', 'bad'], blocked: ['⊘ blocked by reviewer', 'bad'],
@@ -28,6 +29,8 @@ function callOutcome(r) {
   if (v.refusal?.kind === 'refused') return 'refused';
   if (v.badge === 'api error') return 'error';
   if (r.endedEarly) return r.endedEarly === 'failed' ? 'cut_off' : 'stopped';
+  // The proxy recorded it, and did not see its end.
+  if (v.badge === 'end unknown') return 'end_unknown';
   if (r.discardedBy) return 'discarded';
   if (v.refusal?.kind === 'fallback') return 'fallback';
   // Anything logged beside the request ends the call.
@@ -42,13 +45,15 @@ function toolOutcome(r, error, output) {
   if (v.badge === 'rejected') return 'rejected';
   if (v.failed) return 'failed';
   if (v.l2.includes('✓ success')) return 'ok';
-  // Its end was not logged, but its result was captured.
-  if (error != null) return error ? 'failed' : 'ok';
+  // Its end was not logged, but its result was captured. One known from bodies alone (r.reported) has
+  // no log of its run: that it gave a result is all that is known.
+  if (error != null) return error ? 'failed' : r.reported ? 'returned' : 'ok';
   if (output) return 'returned';
   return r.superseded || r.exited ? 'no_result' : 'running';
 }
 
-const at = events => [...new Set(events.map(e => (e.raw ?? e).at).filter(Boolean))];
+// One joined from telemetry and the proxy is stored twice.
+const at = events => [...new Set(events.flatMap(e => (e.logged || e.relayed ? [e.logged, e.relayed] : [e])).map(e => (e?.raw ?? e)?.at).filter(Boolean))];
 // Without Claude Code's reminders and blank lines: a cell has few lines to show.
 const clean = s => String(s ?? '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').replace(/\n\s*\n/g, '\n').trim();
 const hidden = p => p == null || p === '' || /^\s*(<redacted>|\[redacted\])/i.test(p);
@@ -87,7 +92,7 @@ export function buildColumn(app, id, events) {
 
   const callOf = app.toolCallers(s.rows), tools = new Map(), strayOf = new Map();
   for (const r of s.rows) {
-    if (r.type !== 'tool') continue;
+    if (r.type !== 'tool' || r.maybe) continue;   // asked for by a call that may be a repeat, which has no cell
     const tid = r.key.startsWith('tool:') ? r.key.slice(5) : '', o = toolOutcome(r, told.get(tid), results.has(tid)), call = callOf(r);
     const d = r.events.find(e => e.name === 'tool_decision' || e.name === 'tool_result');
     const t = { id: tid, name: r.view.tool, what: r.view.l1, outcome: o, why: whyOf(r, o), result: results.get(tid) ?? '', dur: r.view.dur, exitCode: r.view.exitCode,
@@ -99,12 +104,12 @@ export function buildColumn(app, id, events) {
   // were lost. A later request that holds its result tells that it ran, and how it ended.
   const logged = new Set(s.rows.filter(r => r.type === 'tool').map(r => r.key));
   for (const r of s.rows) {
-    for (const e of r.type === 'api' ? r.events : []) {
+    for (const e of r.type === 'api' && !r.maybe ? r.events : []) {
       for (const t of (e.name === 'api_response_body' && e.summary?.tool_uses) || []) {
         if (!t?.id || logged.has('tool:' + t.id)) continue;
         logged.add('tool:' + t.id);
         if (!tools.has(r)) tools.set(r, []);
-        tools.get(r).push({ id: t.id, name: t.name, what: app.toolParamsPreview({ tool_input: t.input }), outcome: told.has(t.id) ? (told.get(t.id) ? 'failed' : 'ok') : 'unknown', why: '',
+        tools.get(r).push({ id: t.id, name: t.name, what: app.toolParamsPreview({ tool_input: t.input }), outcome: told.has(t.id) ? (told.get(t.id) ? 'failed' : e.src === 'proxy' ? 'returned' : 'ok') : 'unknown', why: '',
           result: results.get(t.id) ?? '', dur: null, exitCode: null, subagent: subByCall.get(t.id) ?? null, at: [], ts: e.ts_ms });
       }
     }
@@ -114,12 +119,14 @@ export function buildColumn(app, id, events) {
   // (linkRows). A prompt you sent while the agent worked waits for the turn it starts.
   const minor = r => r.events.every(x => x.minor), answers = new Map(), headOf = new Map();
   for (const r of s.rows) {
-    if (r.type !== 'api' || r.who || minor(r) || sideCall(r)) continue;
+    if (r.type !== 'api' || r.maybe || r.who || minor(r) || sideCall(r)) continue;
     const head = s.turnOf.get(r);
     if (head && !answers.has(head)) { answers.set(head, r); headOf.set(r, head); }
   }
   const askedIn = r => {
-    const e = r.events[0], p = promptText(e), lost = hidden(p);
+    // One read from its request (no telemetry logged it) is cut short there: the request has it whole.
+    const e = r.events[0], p = promptText(e), lost = hidden(p) || r.reported;
+    if (r.reported) return { text: clean(p), lost, key: null, at: [] };
     return { text: lost ? `(prompt not logged, ${e.attrs.prompt_length ?? '?'} characters)` : clean(p), lost, key: e.cell?.prompt_key ?? null, at: at(r.events) };
   };
   // A prompt no event tells of (its log lost, or its agent logs none) is known from the request that
@@ -151,6 +158,9 @@ export function buildColumn(app, id, events) {
       if (!answers.has(r)) w.prompts.push(askedIn(r));
     } else if (r.type === 'api') {
       if (minor(r)) continue;
+      // It may be a call that has a cell already, and counts in no total: named beside the next one,
+      // without its events, which are no evidence about that other request.
+      if (r.maybe) { pending(r.who).notes.push('a call the proxy recorded is possibly one of these: nothing tells for sure'); continue; }
       const v = r.view, side = sideCall(r), req = r.events.find(x => x.name === 'api_request_body'), resp = r.events.find(x => x.name === 'api_response_body');
       const text = resp?.cell?.text || r.events.map(x => x.name === 'assistant_response' && !hidden(x.attrs.response) && x.attrs.response).find(Boolean) || resp?.summary?.text || '';
       if (v.qsrc === 'generate_session_title') title = titleOf(text) ?? title;
@@ -204,7 +214,7 @@ export function buildColumn(app, id, events) {
   const first = cells.find(c => c.kind === 'call' && c.prompts.length);
   const calls = cells.filter(c => c.kind === 'call'), all = cells.flatMap(c => [...c.tools, ...c.strays]), count = (list, k) => list.filter(x => x.outcome === k).length;
   return {
-    id: s.id, asked: id, agent, service: s.meta.service ?? '', version: s.meta.version ?? '', title, prompt: first?.prompts[0] ?? clean(s.title), promptKey: first ? first.promptKey : unanswered[0]?.key ?? null,
+    id: s.id, asked: id, apart: s.rows.filter(r => r.maybe).flatMap(r => at(r.events)), agent, service: s.meta.service ?? '', version: s.meta.version ?? '', title, prompt: first?.prompts[0] ?? clean(s.title), promptKey: first ? first.promptKey : unanswered[0]?.key ?? null,
     models: s.models, subagents: subs, started: s.first, last: s.last, exited: s.exited != null, cells,
     totals: { calls: calls.length, tools: all.length, prompts: cells.reduce((n, c) => n + c.prompts.length, 0), input: s.tin + s.tcr + s.tcw, cached: s.tcr, output: s.tout, cost: s.noCost ? null : s.cost,
       refused: count(calls, 'refused'), errors: count(calls, 'error'), rejected: count(all, 'rejected') + count(all, 'blocked'), failed: count(all, 'failed') },
@@ -270,10 +280,11 @@ export function samePrompt(columns) {
 }
 
 // A cell as the server is asked about it. The first cell of a column stands for the whole session: all its
-// requests, as in its totals, also those the grid hides (side calls, subagents).
+// requests, as in its totals, also those the grid hides (side calls, subagents). `apart` names what is no
+// evidence: the calls that are possibly ones telemetry logged, whose bodies the server must not read.
 export function asked(column, index, cells, whole = false) {
   if (whole) cells = column.cells;
   const tools = list => list.map(t => ({ id: t.id, at: t.at, outcome: t.outcome })), end = cells.find(c => c.kind === 'end');
   const call = c => ({ tag: c.tag, at: c.at, outcome: c.outcome, tools: tools(c.tools), strays: tools(c.strays) });
-  return { column: index, session: column.id, whole, calls: cells.filter(c => c.kind !== 'end').map(call), after: end?.at ?? [], strays: tools(end?.strays ?? []) };
+  return { column: index, session: column.id, whole, calls: cells.filter(c => c.kind !== 'end').map(call), after: end?.at ?? [], strays: tools(end?.strays ?? []), apart: column.apart };
 }

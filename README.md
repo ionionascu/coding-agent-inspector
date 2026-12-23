@@ -5,7 +5,7 @@
 
 By **Ion Ionascu** · [GitHub](https://github.com/ionionascu) · [LinkedIn](https://www.linkedin.com/in/ionionascu/)
 
-**An open-source observability and security research tool for coding agents.** It reads the OpenTelemetry that **Claude Code** and **Codex** already export and puts each session back together, live in your browser: every prompt, model call, tool call and subagent, with tokens and cost. It runs entirely on your own computer.
+**An open-source observability and security research tool for coding agents.** It reads the OpenTelemetry that **Claude Code** and **Codex** already export and puts each session back together, live in your browser: every prompt, model call, tool call and subagent, with tokens and cost. An optional local proxy also records the model calls themselves, for these two and for agents of your own. It runs entirely on your own computer.
 
 - **For developers:** see what your coding agent is doing while it does it, and what it costs.
 - **For researchers:** reconstruct each model interaction whole, follow delegation across parallel subagents, see which actions were approved, rejected or blocked by auto mode's reviewer, trace where the URLs, paths and tokens an action used came from, investigate unexpected behavior such as refusals, fallbacks and dropped responses, and export sessions as JSON timelines to review or compare runs.
@@ -59,21 +59,24 @@ The agents already export OpenTelemetry, and a collector with Grafana can chart 
 - **Ask what a command did.** Optional: start the inspector with an Anthropic API key, and the flow's **Explain** button asks Claude Haiku what a terminal command (or a run of them) does, and whether the agent looks to be up to something harmful, such as escaping a sandbox. See [Explain terminal commands](docs/configuration.md#explain-terminal-commands).
 - **Compare sessions side by side.** A second program, `session-compare`, shows two to four sessions as columns with a row per model request: the same prompt with another model or another agent, or two prompts with the same one. With an Anthropic API key you can ask Claude Haiku what differs. It runs from a source checkout. See [Compare sessions](docs/compare.md).
 - **Take a session elsewhere.** A script exports a captured session as a JSON timeline of its model calls, with each tool call's provenance (with its counts by origin and how complete the check was), for example to have another model review how the agent behaved or to compare two runs. See [Export a session](docs/ui-guide.md#export-a-session).
+- **Record the calls themselves.** Optional: with `--proxy`, an agent sends its model calls through the inspector, which passes them on unchanged and keeps a copy. That shows Codex's request and response bodies, how a stream really ended, and agents that have no telemetry (Anthropic Messages, OpenAI Responses and Chat Completions). Where telemetry has the same call, the two are joined into one row. See [Proxy mode](docs/proxy.md).
 - **Nothing to set up.** One executable, a launcher script and a browser tab. No collector, database or dashboards.
 
 ## Supported agents
 
 - **Claude Code**: full support, including request and response bodies and cost.
-- **Codex CLI**: partial. Codex logs no request or response bodies and no cost, so its sessions show the model, tokens, tools and answers. See [Limitations](docs/limitations.md#codex).
+- **Codex CLI**: partial. Codex logs no request or response bodies and no cost, so its sessions show the model, tokens, tools and answers. [Proxy mode](docs/proxy.md) adds the bodies. See [Limitations](docs/limitations.md#codex).
+- **Other agents**, such as one built with an SDK: through [proxy mode](docs/proxy.md) only. Tool calls are shown as the agent reported them to its model, and there is no cost.
 
 ## Privacy
 
-The inspector runs on your own computer and sends nothing anywhere; the agent still talks to its model provider as usual. The one exception is optional: if you start it with an Anthropic API key and click **Explain** in the flow, it sends the commands you picked, with their output and context, to the Anthropic API. `session-compare` does the same with the cells you ask about ([what is sent](docs/compare.md#ask-a-claude-model)). By default it listens only on 127.0.0.1. Binding it to another address with `--host` exposes every captured session to that network. It stores what it receives in plain text under `data/`. The launchers capture full prompts, responses and tool arguments, and for Claude Code also the complete API request and response bodies, so **`data/` can contain source code, file paths and secrets**. Treat it as private and keep it out of issues and screenshots. Details are in [SECURITY.md](SECURITY.md).
+The inspector runs on your own computer and sends nothing anywhere; the agent still talks to its model provider as usual. Two optional features send something. With `--proxy`, the calls of an agent you point at it pass through the inspector on their way to that provider. And if you start it with an Anthropic API key and click **Explain** in the flow, it sends the commands you picked, with their output and context, to the Anthropic API. `session-compare` does the same with the cells you ask about ([what is sent](docs/compare.md#ask-a-claude-model)). By default it listens only on 127.0.0.1. Binding it to another address with `--host` exposes every captured session to that network. It stores what it receives in plain text under `data/`. The launchers capture full prompts, responses and tool arguments, and for Claude Code also the complete API request and response bodies, so **`data/` can contain source code, file paths and secrets**. Treat it as private and keep it out of issues and screenshots. Details are in [SECURITY.md](SECURITY.md).
 
 ## Documentation
 
 - [Install](docs/install.md): each platform, checksums, build from source
 - [Configuration](docs/configuration.md): the launchers, manual setup, capturing every session
+- [Proxy mode](docs/proxy.md): record the model calls themselves, also of your own agents
 - [UI guide](docs/ui-guide.md): the session list, the graph and the flow, with screenshots
 - [Compare sessions](docs/compare.md): two to four sessions side by side
 - [Limitations](docs/limitations.md): what isn't captured, Codex differences, supported versions

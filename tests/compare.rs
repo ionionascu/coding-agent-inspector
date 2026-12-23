@@ -792,6 +792,61 @@ async fn sessions_that_share_a_file_do_not_reach_each_others_questions() {
 }
 
 #[tokio::test]
+async fn a_call_that_may_be_a_repeat_gives_a_question_no_tool_result() {
+    let dir = Dir::new();
+    let result = |text: &str| json!({"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": text}]}]});
+    dir.body("apart.json", &result("told by the ambiguous call"));
+    dir.body("own.json", &result("told by its own call"));
+    let body = |seq: i64, id: &str| {
+        with_body(
+            event(
+                "s",
+                "api_request_body",
+                seq,
+                json!({"model": "m", "request_body_id": id}),
+            ),
+            &format!("{id}.json"),
+        )
+    };
+    let tool = json!({"tool_use_id": "t1", "tool_name": "Bash", "decision": "accept"});
+    dir.session(
+        "s",
+        &[
+            event("s", "tool_decision", 1, tool),
+            body(2, "apart"),
+            body(3, "own"),
+        ],
+    );
+    let reply = json!({"model": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}], "usage": {}});
+    let (base, seen) = fake_api(vec![(200, reply.clone()), (200, reply)]).await;
+    let env = [
+        ("INSPECTOR_ANTHROPIC_API_KEY", KEY),
+        ("INSPECTOR_ANTHROPIC_BASE_URL", base.as_str()),
+    ];
+    let srv = Server::start(&dir, &[], &env);
+    let s = srv.json("/api/sessions/s").await;
+    let at = |i: usize| s["events"][i]["at"].clone();
+    // Two cells of the session: what one of them names holds for both.
+    let ask = |apart: Value| {
+        let tools = json!([{"id": "t1", "at": [at(0)], "outcome": "ok"}]);
+        json!({"cells": [{"column": 0, "session": "s", "calls": [{"tag": 1, "at": [], "outcome": "completed", "tools": tools}]},
+            {"column": 0, "session": "s", "calls": [], "apart": apart}]})
+    };
+    for apart in [json!([]), json!([at(1)])] {
+        let (status, v) = srv.post("/api/ask", &ask(apart)).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let seen = seen.lock().unwrap();
+    let sent = |i: usize| seen[i].1.to_string();
+    assert!(sent(0).contains("told by the ambiguous call"));
+    assert!(
+        sent(1).contains("told by its own call") && !sent(1).contains("ambiguous"),
+        "{}",
+        sent(1)
+    );
+}
+
+#[tokio::test]
 async fn a_hidden_prompt_is_read_from_the_request_that_carried_it() {
     let dir = Dir::new();
     dir.body(

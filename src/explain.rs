@@ -18,6 +18,7 @@
 //! key never reaches the page. Explanations are not stored: the page keeps them in memory.
 
 use crate::model::Event;
+use crate::proxy::{TOOL_CALL, TOOL_RESULT};
 use crate::store::Store;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -190,6 +191,8 @@ pub enum Status {
     NoResult,
     Succeeded,
     SucceededThenBackground,
+    /// The proxy saw the result the agent sent back; nothing logged how the command ran.
+    Returned,
 }
 
 impl Status {
@@ -204,6 +207,9 @@ impl Status {
             Status::Failed => format!("failed{code}"),
             Status::NoResult => "no result logged".into(),
             Status::Succeeded => format!("succeeded{code}"),
+            Status::Returned => {
+                format!("returned a result{code}, as the agent told its model: no log of its run")
+            }
             Status::SucceededThenBackground => {
                 format!("succeeded{code}, then ran in the background until it ended")
             }
@@ -411,7 +417,10 @@ fn tool_input(evs: &[Arc<Event>]) -> Option<String> {
 /// with Claude Code 2.1.345). Every other event of a call (its result, its spans, Codex's
 /// result) tells what ran.
 fn is_decision(e: &Event) -> bool {
-    matches!(e.name.as_str(), "tool_decision" | "codex.tool_decision")
+    matches!(
+        e.name.as_str(),
+        "tool_decision" | "codex.tool_decision" | TOOL_CALL
+    )
 }
 
 /// `tool_parameters` fields that only the run adds (Claude Code's result of a `git commit`).
@@ -643,7 +652,10 @@ fn environment(evs: &[Arc<Event>]) -> Map<String, Value> {
 
 /// The stored events of a tool call: its decision and result (Claude Code's and Codex's), and
 /// Claude Code's tool span, which stands in for a log that was not sent.
-const CALL_EVENTS: [&str; 5] = [
+/// And the ones the proxy read from the bodies, for an agent whose telemetry logs none.
+const CALL_EVENTS: [&str; 7] = [
+    TOOL_CALL,
+    TOOL_RESULT,
     "tool_decision",
     "tool_result",
     "codex.tool_decision",
@@ -694,9 +706,9 @@ fn agent_of(e: &Event) -> Option<String> {
 
 /// A Codex subagent thread and the thread that spawned it, as one event tells (`threadLink` in
 /// assets/codex.js): the spawn message names both, a subagent's event its parent conversation.
-/// Like the page, it reads only events named `codex.*`.
+/// Like the page, it reads only events named `codex.*`, and the Codex calls the proxy relayed.
 fn thread_link(e: &Event) -> Option<(&str, &str)> {
-    if !e.name.starts_with("codex.") {
+    if !e.name.starts_with("codex.") && !crate::proxy::session::is_codex_call(e) {
         return None;
     }
     if e.name == "codex.agent_communication"
@@ -930,6 +942,18 @@ pub async fn questions(
         ));
     }
     let latest = main.iter().flatten().map(|e| e.ts_ms).max().unwrap_or(0);
+    // A response the proxy recorded is stored when it ended, maybe after a tool it asked for ran
+    // (Codex starts one while its response streams): that it lists the call says it came before.
+    let asked_for = |e: &Event| {
+        let ids: HashSet<&str> = main.iter().flatten().filter_map(|e| call_id(e)).collect();
+        let uses = e.summary.as_ref().and_then(|s| s.get("tool_uses"));
+        crate::proxy::is_proxy(e)
+            && uses.and_then(Value::as_array).is_some_and(|u| {
+                u.iter()
+                    .filter_map(|t| t.get("id").and_then(Value::as_str))
+                    .any(|id| ids.contains(id))
+            })
+    };
     let mut responses = Vec::with_capacity(ask.turns.len());
     for t in &ask.turns {
         let Some(id) = t.response_event else {
@@ -953,7 +977,7 @@ pub async fn questions(
         };
         if !RESPONSE_EVENTS.contains(&e.name.as_str())
             || e.session_id != session
-            || e.ts_ms > latest
+            || (e.ts_ms > latest && !asked_for(&e))
             || caller() != agent
         {
             return Err(format!(
@@ -1536,14 +1560,8 @@ async fn body_outputs(
 /// standard credential headers (Authorization, Cookie, …) on a redirect to another
 /// origin, not `x-api-key`, so a redirect from the API or a proxy could send the
 /// key elsewhere.
-///
-/// TLS uses rustls with the ring provider (see Cargo.toml), which reqwest needs installed as the
-/// process default before it builds a client. Installing it again is a harmless error. rustls
-/// 0.23.48 deprecates ring's provider for lacking post-quantum key exchange; the provider that
-/// has it, aws-lc-rs, breaks the musl build and the glibc 2.34 floor of the Linux downloads.
-#[allow(deprecated)]
 fn client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::web::install_tls();
     reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
@@ -1555,14 +1573,8 @@ fn client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
 fn check_base(base: &str) -> Result<(), String> {
     let url = reqwest::Url::parse(base)
         .map_err(|e| format!("{BASE_URL_VAR} is not a valid URL ({base}): {e}"))?;
-    // An IPv6 host comes in brackets; the URL parser has already normalized IPv4 forms.
     let host = url.host_str().unwrap_or("");
-    let local = host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
+    let local = crate::web::is_loopback(&url);
     match url.scheme() {
         "https" if !host.is_empty() => Ok(()),
         "http" if local => Ok(()),
@@ -2043,6 +2055,64 @@ mod tests {
                 .filter(|c| *c == 'é')
                 .count(),
             9
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_only_the_proxy_recorded_is_told_as_the_agents_report() {
+        let own = |more: Value| {
+            let mut a = json!({"inspector.source": "proxy", "inspector.api": "messages", "request_body_id": "proxy:1", "request_id": "r1"});
+            a.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            a
+        };
+        let tool = json!({"tool_use_id": "t1", "tool_name": "Bash", "tool_input": "{\"command\":\"ls -la\"}"});
+        let mut answer = ev(0, "api_response_body", 500, own(json!({"model": "m"})));
+        answer.payload =
+            Some(json!({"content": [{"type": "text", "text": "I list the files first"}]}));
+        answer.summary = Some(json!({"tool_uses": [{"id": "t1", "name": "Bash"}]}));
+        let mut next = ev(0, "api_request_body", 400, own(json!({})));
+        next.payload = Some(json!({"messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "a.txt"}]}]}));
+        next.summarize(&next.payload.clone().unwrap());
+        let mut other = answer.clone();
+        other.summary = Some(json!({"tool_uses": [{"id": "t2", "name": "Bash"}]}));
+        // Codex runs a tool while the response that asked for it still streams: it ends later.
+        let (_tmp, store) = store_with(vec![
+            ev(0, TOOL_CALL, 300, own(tool.clone())),
+            ev(0, TOOL_RESULT, 400, own(tool)),
+            next,
+            answer,
+            other,
+        ])
+        .await;
+        let mut a = in_turn(action(&[1, 2]), 0);
+        a.status = Status::Returned;
+        let mut ask = Ask {
+            actions: vec![a],
+            turns: vec![turn(Some(4))],
+            ..base()
+        };
+        let q = question(&ask, &store, &reader(HashMap::new()))
+            .await
+            .unwrap();
+        let d = data(&q);
+        let text = d.to_string();
+        for t in [
+            "ls -la",
+            "a.txt",
+            "I list the files first",
+            "as the agent told its model",
+        ] {
+            assert!(text.contains(t), "{t}: {text}");
+        }
+        // A later response that did not ask for the command is still refused.
+        ask.turns = vec![turn(Some(5))];
+        let e = question(&ask, &store, &reader(HashMap::new())).await;
+        assert!(
+            e.unwrap_err()
+                .contains("no response of the commands' agent")
         );
     }
 

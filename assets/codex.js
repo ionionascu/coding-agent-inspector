@@ -33,8 +33,10 @@ const Codex = (() => {
   // A subagent thread and the thread that spawned it, from one event: the spawn message
   // (codex.agent_communication kind=spawn names both threads) or an event of the subagent that
   // names its parent conversation (its codex.agent_response does). null for any other event.
+  // A Codex call the proxy relayed (proxy.js) names both threads as Codex's own events do.
+  const isRelayed = e => e?.attrs?.['inspector.source'] === 'proxy' && !!e.attrs['conversation.id'];
   function threadLink(e) {
-    if (!isCodex(e)) return null;
+    if (!isCodex(e) && !isRelayed(e)) return null;
     const a = e.attrs || {};
     if (e.name === 'codex.agent_communication' && a.kind === 'spawn' && a.sender_thread_id && a.receiver_thread_id
       && a.sender_thread_id !== a.receiver_thread_id) return { child: String(a.receiver_thread_id), parent: String(a.sender_thread_id) };
@@ -197,7 +199,7 @@ const Codex = (() => {
   // in time order, the first for each thread, none that would close a loop. Events of other
   // agents pass through unchanged.
   function canonical(events, root, links) {
-    if (!events.some(e => isCodex(e) || codexDebug(e))) return events;
+    if (!events.some(e => isCodex(e) || isRelayed(e) || codexDebug(e))) return events;
     const threadOf = e => String(e.attrs?.['conversation.id'] || e.session_id || root);
     // Thread tree: each subagent thread and its parent, and each thread's agent path (/root/name).
     const parent = links ?? new Map(), path = new Map();
@@ -205,7 +207,7 @@ const Codex = (() => {
     for (const e of events) {
       const l = !links && threadLink(e);
       if (l && !parent.has(l.child) && !above(l.parent).has(l.child)) parent.set(l.child, l.parent);
-      if (!isCodex(e)) continue;
+      if (!isCodex(e) && !isRelayed(e)) continue;
       const a = e.attrs || {};
       if (a.agent_name && !path.has(threadOf(e))) path.set(threadOf(e), String(a.agent_name));
     }
@@ -263,7 +265,12 @@ const Codex = (() => {
     // Outside any conversation, Codex's events are about Codex itself (its model list, its
     // start-up): minor, whatever they are.
     const loose = e => e.session_id === UNKNOWN_SESSION ? { ...e, minor: true } : e;
-    return events.map(e => isCodex(e) ? loose(mapOne(e, ctxs.get(e.id))) : codexDebug(e) ? { ...e, minor: true } : e);
+    // A relayed call is its thread's too. The rest of it is as the page reads it already.
+    const relayed = e => {
+      const c = agentCtx(threadOf(e));
+      return c.agent_id ? { ...e, attrs: { ...e.attrs, agent_id: c.agent_id, ...(c.parent_agent_id ? { parent_agent_id: c.parent_agent_id } : {}), ...(c.agent_name ? { 'agent.name': c.agent_name } : {}) } } : e;
+    };
+    return events.map(e => isCodex(e) ? loose(mapOne(e, ctxs.get(e.id))) : isRelayed(e) ? relayed(e) : codexDebug(e) ? { ...e, minor: true } : e);
   }
   // A debug log of Codex's own (named after its source line, "event otel/src/…"): minor.
   // A log of Codex's own workings that is no codex.* event: its debug and trace logs, and any
@@ -274,5 +281,5 @@ const Codex = (() => {
   // A request a later request of its thread interrupted: it will never see an end.
   const interrupted = e => !!e?.ctx?.interrupted;
 
-  return { isCodex, threadLink, canonical, mapOne, interrupted, commandOf, patchFiles, exitCode, MINOR };
+  return { isCodex, threadLink, canonical, mapOne, interrupted, commandOf, patchFiles, exitCode, toolFields, MINOR };
 })();
