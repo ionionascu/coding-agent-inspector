@@ -9,7 +9,6 @@ By **Ion Ionascu** · [GitHub](https://github.com/ionionascu) · [LinkedIn](http
 
 - **For developers:** see what your coding agent is doing while it does it, and what it costs.
 - **For researchers:** reconstruct each model interaction whole, follow delegation across parallel subagents, see which actions were approved, rejected or blocked by auto mode's reviewer, trace where the URLs, paths and tokens an action used came from, investigate unexpected behavior such as refusals, fallbacks and dropped responses, and export sessions as JSON timelines to review or compare runs.
-
 Give it an Anthropic API key, and it can also ask Claude what a terminal command the agent ran does, and whether it looks harmful.
 
 ![Demo: a Claude Code session that starts two subagents in parallel streams into the inspector live and builds a graph of the agent, its model, tools and subagents. Then its flow, from top to bottom, where Claude Haiku explains the command that ran the tests, and its list of rows.](docs/images/demo.gif)
@@ -81,6 +80,12 @@ The inspector runs on your own computer and sends nothing anywhere; the agent st
 - [Compare sessions](docs/compare.md): two to four sessions side by side
 - [Limitations](docs/limitations.md): what isn't captured, Codex differences, supported versions
 - [Security and privacy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
+## How it is built
+
+I built this project with coding agents, to explore an idea quickly and to learn how these agents work. Claude Code wrote most of the code, and Codex reviewed some of it. I decide what the tool does, set the requirements in [AGENTS.md](AGENTS.md), and use automated tests and CI as the acceptance gates.
+
+I have not reviewed every line by hand. Keep that in mind before you use [proxy mode](docs/proxy.md) or capture sensitive sessions.
 
 ## Status
 
