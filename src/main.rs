@@ -322,13 +322,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!();
     println!(
-        "Run Codex with these settings (in the [otel] table of ~/.codex/config.toml, or each as -c key=value):"
+        "Run Codex with this Bash command (or set these keys without the otel. prefix under [otel] in ~/.codex/config.toml):"
     );
     println!();
+    print!("  codex");
     for (k, v) in codex_settings(&otlp_endpoint) {
-        println!("  -c '{k}={v}'");
+        print!(" \\\n    -c '{k}={v}'");
     }
-    println!();
+    println!("\n");
     if let Some(p) = &state.proxy {
         println!("To record their model calls through the proxy too, add:");
         println!();

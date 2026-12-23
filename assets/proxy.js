@@ -17,6 +17,12 @@
 const Relay = (() => {
   const SOURCE = 'inspector.source', PREFIX = 'inspector.';
   const isRelayed = e => e?.attrs?.[SOURCE] === 'proxy';
+  // Which record a session's events came from: 'telemetry', 'proxy' or 'both', whether or not a
+  // call of one was joined with the other's (null without events).
+  function sourceOf(events) {
+    const proxy = events.some(isRelayed), telemetry = events.some(e => !isRelayed(e));
+    return proxy && telemetry ? 'both' : proxy ? 'proxy' : telemetry ? 'telemetry' : null;
+  }
   // How far apart the two may say that a call was sent.
   const NEAR = 1500, NEAR_BODY = 60e3;
   // How far the start a Codex request names may be from the time its event was logged, besides how
@@ -396,5 +402,5 @@ const Relay = (() => {
     agent: 'an id the agent sent', header: 'the x-inspector-session header', path: 'the name in the base URL',
     response: 'the earlier response its request names', history: 'inferred from the conversation it repeats', new: 'none: a session of its own',
   };
-  return { isRelayed, hasBody, sameModel, said, bodySource, tokenSources, join, whole, differences, SESSION_SOURCE };
+  return { isRelayed, sourceOf, hasBody, sameModel, said, bodySource, tokenSources, join, whole, differences, SESSION_SOURCE };
 })();

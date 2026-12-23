@@ -10,6 +10,7 @@ The page at <http://127.0.0.1:7070> has two views of every session: the **sessio
 
 - The most recent session is at the top; inside a session, the newest row is at the bottom.
 - The list shows the 20 most recent sessions. **Show more** below the list adds 20 more, and **Show all** lists every one. With a filter, the limit counts the sessions that match.
+- A small label under the agent's mark tells where a session was recorded: **OTLP** (the agent's telemetry), **PROXY** ([the proxy](proxy.md)) or **BOTH**.
 - Each row is one of these:
   - **prompt**: a prompt you typed.
   - **api**: one model call. Its request body, response body, `api_request` event (tokens, cost, duration) and `assistant_response` event are merged into one row.

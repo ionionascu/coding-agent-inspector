@@ -183,6 +183,27 @@ test('the proxy\'s word on how a call ended goes before telemetry\'s, which is s
   }
 });
 
+test('the session line tells where the session was recorded: telemetry, the proxy or both', () => {
+  const dom = fakeDom(), app = load({ now: NOW, dom });
+  const label = s => {
+    const h = dom.document.createElement('div');
+    app.renderSessionHead(s, h);
+    const [l, ...more] = h.findAll('src');
+    assert.equal(more.length, 0);
+    assert.equal(l.getAttribute('aria-label'), l.getAttribute('title'));
+    return [l.dataset.source, l.className, l.textContent, l.getAttribute('title')];
+  };
+  const otlp = ['telemetry', 'src src-telemetry', 'OTLP', 'Recorded from the agent\'s telemetry (OTLP) only'];
+  eq(label(session(app, telemetry())), otlp);
+  eq(label(session(app, relayed())), ['proxy', 'src src-proxy', 'PROXY', 'Recorded by the proxy only: no telemetry (OTLP) arrived']);
+  // Both, whichever came first, and also when no call of one is the other's.
+  const both = ['both', 'src src-both', 'BOTH', 'Recorded from the agent\'s telemetry (OTLP) and by the proxy'];
+  for (const evs of [[...telemetry(), ...relayed()], [...relayed(), ...telemetry()], [telemetry()[0], pReq(0)]]) eq(label(session(app, evs)), both);
+  // Codex's events, mapped before they are joined, are telemetry too.
+  eq(label(session(app, [log('codex.user_prompt', { 'conversation.id': 's1', prompt: 'hi' })])), otlp);
+  assert.equal(app.Relay.sourceOf([]), null);
+});
+
 test('a session the proxy alone recorded has no cost, also before a call ended or when all failed', () => {
   const dom = fakeDom(), app = load({ now: NOW, dom });
   const failed = { ...pEnd(0, { 'inspector.ending': 'http_error', status_code: 529, error: 'overloaded_error: Busy' }), name: 'api_error' };

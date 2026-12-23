@@ -115,6 +115,8 @@ All three APIs are shown in one format, so the list, graph, flow, provenance, [s
 
 ### With telemetry
 
+The session list labels each session, under its agent's mark, with where it was recorded: **OTLP**, **PROXY** or **BOTH**.
+
 When an agent also sends telemetry, both records stay on disk as they came, and are joined when read. It doesn't matter which arrives first. The proxy supplies the bodies and how a call ended. Telemetry supplies prompts, decisions, tool runs and cost. Each call counts once.
 
 - **Claude Code**: both name the provider's request id, so the match is exact. Until telemetry logs that id, a call is matched by its whole request. With `--proxy-no-bodies` there is no request to compare, so a call can show twice until its end is logged.

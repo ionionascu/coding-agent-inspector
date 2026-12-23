@@ -1192,9 +1192,9 @@ test('each session in the list shows a badge for the coding agent it comes from,
   await postFrom('claude-code', rec('agent-claude', 'user_prompt', t, { prompt: 'from claude code' }));
   await postFrom('codex_cli_rs', rec('agent-codex', 'user_prompt', t + 100, { prompt: 'from codex' }));
   await postFrom(null, rec('agent-none', 'user_prompt', t + 200, { prompt: 'from nobody' }));
-  const look = sid => `(() => { const s = ${rows(sid)}; const b = s?.querySelector('.s-head > .agent'); if (!b) return null;
+  const look = sid => `(() => { const s = ${rows(sid)}; const b = s?.querySelector('.s-head .agent'); if (!b) return null;
     const h = s.querySelector('.s-head'), r = b.getBoundingClientRect(), title = s.querySelector('.s-title').getBoundingClientRect(), caret = s.querySelector('.caret').getBoundingClientRect();
-    return { agent: b.dataset.agent, glyph: b.textContent, tip: b.title, index: [...h.children].indexOf(b), size: [Math.round(r.width), Math.round(r.height)],
+    return { agent: b.dataset.agent, glyph: b.textContent, tip: b.title, index: [...h.children].indexOf(b.closest('.who')), size: [Math.round(r.width), Math.round(r.height)],
       between: caret.right <= r.left && r.right <= title.left, color: getComputedStyle(b).color }; })()`;
   await waitFor(`!!${look('agent-none')}`, 'the three sessions');
   const claude = await page.evaluate(look('agent-claude')), codex = await page.evaluate(look('agent-codex')), none = await page.evaluate(look('agent-none'));
@@ -1212,7 +1212,7 @@ test('each session in the list shows a badge for the coding agent it comes from,
   // Clicking the badge opens and closes its session, as the rest of the line does.
   const open = `${rows('agent-codex')}.classList.contains('open')`;
   const was = await page.evaluate(open);
-  await page.evaluate(`${rows('agent-codex')}.querySelector('.s-head > .agent').click()`);
+  await page.evaluate(`${rows('agent-codex')}.querySelector('.s-head .agent').click()`);
   await waitFor(`${open} === ${!was}`, 'the session toggled');
   assert.deepEqual(page.errors, []);
 });
@@ -1264,7 +1264,7 @@ test('a Codex session shows like a Claude Code one: rows, details and diagram, w
   // One session: the subagent's thread is inside it, and the events outside any conversation are not listed.
   assert.equal(await page.evaluate(`!!${rows(K)}`), false);
   assert.equal(await page.evaluate(`[...document.querySelectorAll('section.session .s-title .t')].some(t => t.textContent.startsWith('(no session id)'))`), false);
-  const head = await page.evaluate(`(() => { const s = ${rows(R)}; return { agent: s.querySelector('.s-head > .agent').dataset.agent,
+  const head = await page.evaluate(`(() => { const s = ${rows(R)}; return { agent: s.querySelector('.s-head .agent').dataset.agent,
     title: s.querySelector('.s-title .t').firstChild.textContent, totals: s.querySelector('.s-totals').textContent }; })()`);
   assert.equal(head.agent, 'codex');
   assert.equal(head.title, 'count the words');
@@ -2049,15 +2049,24 @@ test('telemetry that arrives after the proxy recorded a call joins its row, live
   answer = (body, res) => res.writeHead(200, { 'content-type': 'application/json', 'request-id': 'req_both' })
     .end(JSON.stringify({ id: 'msg_b', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'Hello from the proxy' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 5 } }));
   await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await waitFor(`document.getElementById('conn')?.textContent === 'live'`, 'the websocket');
   await listAll();
   await ask('/anthropic/v1/messages', { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'say hello' }] }, { 'x-claude-code-session-id': sid, 'user-agent': 'claude-cli/2.1.356' });
   await waitFor(`!!${rows(sid)}`, 'the session');
   if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
   await waitFor(`${rowInfo(sid)}.join() === 'prompt,api' && ${rows(sid)}.textContent.includes('proxy only')`, 'the relayed call');
+  // The label that says where the session was recorded: under the agent's mark, whole, on a line no taller for it.
+  const source = `${rows(sid)}.querySelector('.s-head .src').textContent`;
+  const placed = `(h => { const box = q => h.querySelector(q).getBoundingClientRect(), a = box('.agent'), l = box('.src'), w = box('.who'), src = h.querySelector('.src');
+    return [l.top >= a.bottom, w.width <= 30, w.height <= box('.s-title').height, src.scrollWidth <= src.clientWidth]; })(${rows(sid)}.querySelector('.s-head'))`;
+  assert.equal(await page.evaluate(source), 'PROXY');
+  assert.deepEqual(await page.evaluate(placed), [true, true, true, true]);
   await click(sid, 1);
   await waitFor(`${rowInfo(sid)}[1] === 'api:open'`, 'its row open');
   await post(rec(sid, 'user_prompt', now - 10, { prompt: 'say hello' }), rec(sid, 'api_request', now + 50, { request_id: 'req_both', model: 'claude-opus-5-5', cost_usd: 0.25, input_tokens: 10, output_tokens: 6 }));
   await waitFor(`${rows(sid)}.textContent.includes('1 calls seen by both') && ${rowInfo(sid)}.length === 2`, 'one row for both records');
+  assert.equal(await page.evaluate(source), 'BOTH', 'telemetry arrived: the label says both, without a reload');
+  assert.deepEqual(await page.evaluate(placed), [true, true, true, true]);
   const text = await page.evaluate(`${rows(sid)}.textContent`);
   assert.ok(text.includes('$0.250') && !text.includes('read from the request'), text);
   assert.deepEqual(await page.evaluate(`[...${rows(sid)}.querySelectorAll('.row .pill')].map(p => p.textContent)`), ['≠ sources disagree']);

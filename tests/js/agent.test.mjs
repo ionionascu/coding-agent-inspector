@@ -42,7 +42,8 @@ function badge(events) {
 
 test('the badge sits at the left of the session line, after the caret and before the title', () => {
   const { head, badge: b } = badge([from(log('user_prompt', { prompt: 'hello' }), 'claude-code', '2.1.0')]);
-  assert.deepEqual(head.children.map(c => c.className), ['caret', 'agent a-claude', 's-title', 's-totals']);
+  assert.deepEqual(head.children.map(c => c.className), ['caret', 'who', 's-title', 's-totals']);
+  assert.deepEqual(head.children[1].children.map(c => c.className), ['agent a-claude', 'src src-telemetry'], 'its source is under it');
   assert.equal(b.textContent, '✻');
   assert.equal(b.dataset.agent, 'claude');
   assert.equal(b.getAttribute('title'), 'Claude Code v2.1.0 (service.name: claude-code)');

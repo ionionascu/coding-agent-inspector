@@ -84,7 +84,7 @@ The inspector runs on your own computer and sends nothing anywhere; the agent st
 
 ## Status
 
-**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.356**, **Codex CLI 0.179.0** and **Firefox 162.0**. The automated browser tests run in **Google Chrome 159.0.8154.113**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
+**Alpha preview.** I’ve personally tested this application only on my Mac running **macOS 27.2.1**, using **Claude Code 2.1.357**, **Codex CLI 0.179.0** and **Firefox 162.0.2**. The automated browser tests run in **Google Chrome 159.0.8154.113**. Expect bugs. There are no guarantees of compatibility, stability, or accuracy.
 
 If you [report an issue](https://github.com/ionionascu/coding-agent-inspector/issues), include your OS, browser, Claude Code or Codex version, and inspector version. Use synthetic examples when sharing prompts, tool output, or screenshots.
 

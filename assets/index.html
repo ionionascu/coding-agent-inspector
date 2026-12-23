@@ -9,11 +9,12 @@
   --bg: #0f1115; --panel: #161a21; --panel2: #1c212a; --border: #2a313c; --text: #e3e7ee;
   --muted: #8b95a5; --accent: #d97757; --accent-text: #f0a080; --blue: #5b9cf5; --green: #4cc38a; --red: #ef5b5b;
   --yellow: #e5b454; --purple: #a98bf0; --cyan: #4fc1d1; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --src-otlp: var(--cyan); --src-proxy: var(--purple);   /* a session's source label */
   --you: var(--blue); --you-ink: #0f1115;   /* the You icon: the only filled one, and the glyph on it */
 }
 @media (prefers-color-scheme: light) {
   :root { --bg: #f5f6f8; --panel: #fff; --panel2: #f0f2f5; --border: #dde1e7; --text: #1d232c; --muted: #66707f; --accent-text: #a8482a;
-    --you: #2f74d8; --you-ink: #fff; }
+    --src-otlp: #0f6f7d; --src-proxy: #6a45c4; --you: #2f74d8; --you-ink: #fff; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -49,6 +50,11 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .agent.a-claude { --ag: var(--accent); font-size: 15px; } .agent.a-codex { --ag: var(--text); font-size: 10px; letter-spacing: -1px; }
 .agent.a-gemini { --ag: var(--blue); font-size: 13px; } .agent.a-other { --ag: var(--purple); }
 .agent.a-unknown { --ag: var(--muted); border-style: dashed; }
+/* Which record a session came from: one small label under the agent's mark, so it takes no width of its own. */
+.who { flex: none; display: grid; justify-items: center; gap: 3px; width: 30px; }
+.src { width: 100%; font: 700 8.5px/11px var(--mono); text-align: center; border-radius: 3px; color: var(--sc); background: color-mix(in srgb, var(--sc) 18%, var(--panel)); }
+.src.src-telemetry { --sc: var(--src-otlp); } .src.src-proxy { --sc: var(--src-proxy); }
+.src.src-both { color: var(--text); background: linear-gradient(90deg, color-mix(in srgb, var(--src-otlp) 45%, var(--panel)) 50%, color-mix(in srgb, var(--src-proxy) 45%, var(--panel)) 50%); }
 .s-title .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .s-title .m { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .live { color: var(--green); font-size: 11px; margin-left: 6px; }
@@ -612,6 +618,7 @@ function buildSession(s) {
   const joined = Relay.join(Codex.canonical(s.events, s.id, S.threadParent));
   const evs = s.cevents = joined.events;
   s.capture = joined.report;
+  s.source = Relay.sourceOf(s.events);
   const rq2rb = new Map();
   const logged = new Set();   // request ids of model calls recorded by a log event
   for (const e of evs) {
@@ -1405,12 +1412,23 @@ function agentBadge(meta) {
   return el('span', { class: 'agent a-' + a.cls, title: tip, 'aria-label': tip, role: 'img', 'data-agent': a.cls, text: a.glyph });
 }
 
+// Where a session was recorded: the agent's telemetry (OTLP), the proxy, or both.
+const SOURCES = {
+  telemetry: { text: 'OTLP', tip: 'Recorded from the agent\'s telemetry (OTLP) only' },
+  proxy: { text: 'PROXY', tip: 'Recorded by the proxy only: no telemetry (OTLP) arrived' },
+  both: { text: 'BOTH', tip: 'Recorded from the agent\'s telemetry (OTLP) and by the proxy' },
+};
+function sourceLabel(source) {
+  const { text, tip } = SOURCES[source];
+  return el('span', { class: 'src src-' + source, title: tip, 'aria-label': tip, role: 'img', 'data-source': source, text });
+}
+
 function renderSessionHead(s, head) {
   const recent = s.exited == null && Date.now() - s.last < 120000;
   const metaBits = [s.id, fmtDate(s.first) + ' → ' + fmtTime(s.last), s.meta.service ?? s.meta.client, s.meta.version && 'v' + s.meta.version, s.meta.entry, s.meta.terminal, s.models.join(', ')].filter(Boolean);
   head.replaceChildren(
     el('span', { class: 'caret', text: '▶' }),
-    agentBadge(s.meta),
+    el('div', { class: 'who' }, agentBadge(s.meta), s.source ? sourceLabel(s.source) : null),
     el('div', { class: 's-title' },
       el('div', { class: 't' }, s.title ? oneLine(s.title, 160) : (s.id === 'unknown' ? '(no session id)' : 'Session ' + s.id.slice(0, 8)),
         recent ? el('span', { class: 'live', text: '● active' }) : null),
