@@ -673,8 +673,10 @@ fn unique(keys: impl Iterator<Item = String>) -> Vec<String> {
 /// builds, because summaries are saved to disk.
 ///
 /// The second value leaves out what Claude Code changes in the bodies it logs but not in those it
-/// sends (both seen in Claude Code 2.1.356): the text of thinking blocks (`<REDACTED>`), and lists
-/// and objects nested deep in a message, such as the schema of a tool it adds (`NOT_LOGGED`).
+/// sends (both seen in Claude Code 2.1.356 and 2.1.357): the text of thinking blocks
+/// (`<REDACTED>`), and lists and objects nested deep in a message (`NOT_LOGGED`). The second was
+/// seen only in the schema of a tool added after the conversation started, which Claude Code
+/// sends in a `tool_addition` block of a `system` message. A tool in `tools` is logged whole.
 fn request_fingerprints(p: &Value) -> (String, String) {
     let mut key = json!([
         p.get("model"),
