@@ -957,6 +957,22 @@ test('an inspector that fails without a word is reported by its exit code', () =
   if (process.platform !== 'win32') assert.match(runInspector(bin, '--convert-stdin')([]).message, /quiet --convert-stdin failed: exit code 3$/);
 });
 
+test('an inspector that ends before it read its input is reported by how it ended', { skip: process.platform === 'win32' && 'runs shell scripts' }, () => {
+  const dir = dataDir({});
+  const ends = (name, script) => {
+    const bin = path.join(dir, name);
+    fs.writeFileSync(bin, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+    // More than a pipe holds, so writing it always fails.
+    return runInspector(bin, '--convert-stdin')(['x'.repeat(4 << 20)]);
+  };
+  assert.match(ends('old', 'echo "unknown option" >&2; exit 2').message, /old --convert-stdin failed: unknown option$/);
+  assert.match(ends('text', 'echo not-json').message, /text --convert-stdin answered no JSON$/);
+  // An answer to a part of the input is no answer.
+  const part = ends('part', 'echo "{}"');
+  assert.ok(part instanceof Error);
+  assert.match(part.message, /EPIPE/);
+});
+
 test('a reported tool that failed, or whose result never came, says so', () => {
   const of = edit => exportSession({ sessionId: 'th', dataDir: proxied({ edit }), convert, provenance: () => ({ sinks: {} }) }).items.find(i => i.type === 'model_call').tool_calls[0];
   const failed = of(evs => evs.map(e => e.name === 'proxy_tool_result' ? { ...e, attrs: { ...e.attrs, success: false, error: 'exit code 2' } } : e));
