@@ -252,9 +252,13 @@ export function inspectorBinary(named, env = process.env) {
 export function runInspector(bin, mode = '--provenance-stdin') {
   return input => {
     const r = spawnSync(bin, [mode], { input: JSON.stringify(input), maxBuffer: 1 << 30, encoding: 'utf8' });
-    if (r.error) return new Error(r.error.code === 'ENOENT' ? `inspector binary not found: ${bin}` : `${bin}: ${r.error.message}`);
+    // EPIPE: it ended before it read all of its input. How it ended says why.
+    const cut = r.error?.code === 'EPIPE';
+    if (r.error && !cut) return new Error(r.error.code === 'ENOENT' ? `inspector binary not found: ${bin}` : `${bin}: ${r.error.message}`);
     if (r.status !== 0) return new Error(`${bin} ${mode} failed: ${String(r.stderr || '').trim().split('\n').pop() || 'exit code ' + r.status}`);
-    try { return JSON.parse(r.stdout); } catch { return new Error(`${bin} ${mode} answered no JSON`); }
+    let answer;
+    try { answer = JSON.parse(r.stdout); } catch { return new Error(`${bin} ${mode} answered no JSON`); }
+    return cut ? new Error(`${bin}: ${r.error.message}`) : answer;
   };
 }
 // The body events of a session with their bodies inline, as the inspector reads them, and the
