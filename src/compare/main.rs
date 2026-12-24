@@ -4,10 +4,12 @@
 //! serves one page that asks for its data and draws it in the browser: the sessions are named in
 //! the page's address (`/?s=<id>&s=<id>`), and no page is made for them. The page judges calls
 //! with the inspector's own page logic, which `/logic.js` hands it (`logic_js`), so both
-//! programs say the same of a call. With an API key it can ask a Claude model about cells (ask.rs).
+//! programs say the same of a call. What a call costs whose agent logged no cost is estimated from
+//! public prices (prices.rs). With an API key it can ask a Claude model about cells (ask.rs).
 
 mod ask;
 mod capture;
+mod prices;
 
 use axum::{
     Json, Router,
@@ -251,6 +253,21 @@ async fn details(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
     }
 }
 
+/// What the requests of the cells cost at list prices, where no cost was logged.
+async fn estimates(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
+    let ask: ask::Ask = match posted(&st, &headers, &body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let priced = reading(&st, move |st| {
+        ask::estimates(&st.capture, &ask.cells).map_err(|e| refused(StatusCode::BAD_REQUEST, e))
+    });
+    match priced.await {
+        Ok(cells) => Json(json!({"checked": prices::checked(), "cells": cells})).into_response(),
+        Err(r) => r,
+    }
+}
+
 /// Asks the model about the selected cells.
 async fn ask_model(State(st): St, headers: HeaderMap, body: Bytes) -> Response {
     let ask: ask::Ask = match posted(&st, &headers, &body) {
@@ -348,6 +365,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{id}", get(session))
         .route("/api/details", post(details))
+        .route("/api/estimates", post(estimates))
         .route("/api/ask", post(ask_model))
         .layer(DefaultBodyLimit::max(MAX_REQUEST))
         .with_state(st.clone())

@@ -1,0 +1,153 @@
+# Prices: what session-compare estimates a model call at when its agent logged no cost (Codex, and
+# any call the proxy alone recorded). The arithmetic is in src/compare/prices.rs. An estimate is the
+# call's tokens at these list prices. A plan, a discount, another provider of the same model and
+# what is billed beside tokens (web searches, say) make the real cost another one.
+#
+# The prices are copied by hand from each provider's own page (`source`), in USD per million
+# tokens, for the models on it that coding agents use. To add or correct one, copy it from there,
+# and set `checked` to the day you compared the whole file with both pages. A model that is not
+# listed gets no estimate, so leave out one whose price you can't find.
+#
+# [PROVIDER.models]: a model by its name without a date (claude-haiku-4-5, not
+#   claude-haiku-4-5-20251001). Its keys:
+#     input             input that is neither read from the cache nor written to it
+#     cache_read        input read from the cache
+#     cache_write       input written to the cache for the shorter time (Anthropic: 5 minutes,
+#                       OpenAI: 30 minutes). Left out: writing costs what `input` does
+#     cache_write_long  the same for the longer time (1 hour, 12 hours)
+#     output            output, thinking included
+#     long              for a request of more than `over` input tokens, cached ones included: what
+#                       its input prices (`input`) and its output price (`output`) are multiplied by
+#     faster            what all prices are multiplied by for a speed or service tier other than the
+#                       standard one, by the name the API gives it. A call of a tier that is not
+#                       listed gets no estimate. OpenAI's `priority` is read as `fast`
+# [PROVIDER].billed_refusals: categories of a refusal that is billed also when it came before any
+#   output. Any other such refusal costs nothing. Left out: every refusal is billed.
+# [[examples]]: calls and what they cost, checked by `cargo test prices`: one at least for each kind
+#   of price. `input` counts what the provider's API does: OpenAI's holds the cached tokens too.
+
+checked = "2026-12-25"
+
+[anthropic]
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+# https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing
+billed_refusals = ["bio", "frontier_llm", "reasoning_extraction"]
+
+[anthropic.models]
+claude-fable-5-2 = { input = 8, cache_read = 0.2, cache_write = 10, cache_write_long = 16, output = 40, faster = { fast = 2 } }
+claude-mythos-5-2 = { input = 8, cache_read = 0.2, cache_write = 10, cache_write_long = 16, output = 40, faster = { fast = 2 } }
+claude-fable-5-1 = { input = 10, cache_read = 0.25, cache_write = 12.5, cache_write_long = 20, output = 50 }
+claude-mythos-5-1 = { input = 10, cache_read = 0.25, cache_write = 12.5, cache_write_long = 20, output = 50 }
+claude-fable-5 = { input = 10, cache_read = 1, cache_write = 12.5, cache_write_long = 20, output = 50 }
+claude-mythos-5 = { input = 10, cache_read = 1, cache_write = 12.5, cache_write_long = 20, output = 50 }
+claude-opus-5-6 = { input = 4, cache_read = 0.2, cache_write = 5, cache_write_long = 8, output = 20, faster = { fast = 2 } }
+claude-opus-5-5 = { input = 4, cache_read = 0.2, cache_write = 5, cache_write_long = 8, output = 20, faster = { fast = 2 } }
+claude-opus-5 = { input = 5, cache_read = 0.5, cache_write = 6.25, cache_write_long = 10, output = 25, faster = { fast = 2 } }
+claude-opus-4-8 = { input = 5, cache_read = 0.5, cache_write = 6.25, cache_write_long = 10, output = 25 }
+claude-opus-4-7 = { input = 5, cache_read = 0.5, cache_write = 6.25, cache_write_long = 10, output = 25 }
+claude-opus-4-6 = { input = 5, cache_read = 0.5, cache_write = 6.25, cache_write_long = 10, output = 25 }
+claude-opus-4-5 = { input = 5, cache_read = 0.5, cache_write = 6.25, cache_write_long = 10, output = 25 }
+claude-sonnet-5-6 = { input = 2, cache_read = 0.1, cache_write = 2.5, cache_write_long = 4, output = 10 }
+claude-sonnet-5-5 = { input = 2, cache_read = 0.1, cache_write = 2.5, cache_write_long = 4, output = 10 }
+claude-sonnet-5 = { input = 2, cache_read = 0.2, cache_write = 2.5, cache_write_long = 4, output = 10 }
+claude-sonnet-4-6 = { input = 3, cache_read = 0.3, cache_write = 3.75, cache_write_long = 6, output = 15 }
+claude-haiku-5-5 = { input = 0.1, cache_read = 0.01, cache_write = 0.125, cache_write_long = 0.2, output = 0.5, long = { over = 100_000, input = 5, output = 5 } }
+claude-haiku-4-5 = { input = 1, cache_read = 0.1, cache_write = 1.25, cache_write_long = 2, output = 5 }
+
+[openai]
+source = "https://developers.openai.com/api/docs/pricing"
+
+[openai.models]
+"gpt-6.3-astra" = { input = 8, cache_read = 0.4, cache_write = 10, cache_write_long = 20, output = 40, long = { over = 272_000, input = 2, output = 1.5 }, faster = { fast = 2 } }
+"gpt-6.2-sol" = { input = 2, cache_read = 0.1, cache_write = 2.5, cache_write_long = 5, output = 10, long = { over = 272_000, input = 2, output = 1.5 }, faster = { fast = 2, ultrafast = 3 } }
+"gpt-6.1-terra" = { input = 1, cache_read = 0.05, cache_write = 1.25, cache_write_long = 2.5, output = 5, long = { over = 272_000, input = 2, output = 1.5 }, faster = { fast = 2, flex = 0.5 } }
+"gpt-6-luna" = { input = 0.1, cache_read = 0.01, cache_write = 0.125, cache_write_long = 0.25, output = 0.5, long = { over = 272_000, input = 2, output = 1.5 }, faster = { fast = 2, flex = 0.5 } }
+"gpt-6.2-astra" = { input = 8, cache_read = 0.4, cache_write = 10, cache_write_long = 20, output = 40, long = { over = 272_000, input = 2, output = 1.5 }, faster = { fast = 2, ultrafast = 3 } }
+"gpt-6-astra" = { input = 10, cache_read = 1, cache_write = 12.5, cache_write_long = 25, output = 50, long = { over = 272_000, input = 2, output = 1.5 }, faster = { fast = 2, flex = 0.5, ultrafast = 6 } }
+"gpt-6.1-sol" = { input = 2, cache_read = 0.1, cache_write = 2.5, cache_write_long = 5, output = 10, long = { over = 272_000, input = 2, output = 1.5 }, faster = { fast = 2, flex = 0.5, ultrafast = 6 } }
+"gpt-6-sol" = { input = 2, cache_read = 0.2, cache_write = 2.5, cache_write_long = 5, output = 10, long = { over = 272_000, input = 2, output = 1.5 }, faster = { fast = 2, flex = 0.5 } }
+"gpt-5.6-sol" = { input = 5, cache_read = 0.5, cache_write = 6.25, cache_write_long = 12.5, output = 30, long = { over = 272_000, input = 2, output = 1.5 }, faster = { fast = 2, flex = 0.5 } }
+"gpt-5.6-terra" = { input = 2, cache_read = 0.2, cache_write = 2.5, cache_write_long = 5, output = 12, long = { over = 272_000, input = 2, output = 1.5 }, faster = { fast = 2, flex = 0.5 } }
+"gpt-5.6-luna" = { input = 0.2, cache_read = 0.02, cache_write = 0.25, cache_write_long = 0.5, output = 1.2, long = { over = 272_000, input = 2, output = 1.5 }, faster = { fast = 2, flex = 0.5 } }
+"gpt-5.5" = { input = 5, cache_read = 0.5, output = 30, long = { over = 272_000, input = 2, output = 1.5 }, faster = { fast = 2.5, flex = 0.5 } }
+"gpt-5.4" = { input = 2.5, cache_read = 0.25, output = 15, long = { over = 272_000, input = 2, output = 1.5 }, faster = { fast = 2, flex = 0.5 } }
+"gpt-5.4-mini" = { input = 0.75, cache_read = 0.075, output = 4.5, faster = { fast = 2, flex = 0.5 } }
+"gpt-5.4-nano" = { input = 0.2, cache_read = 0.02, output = 1.25, faster = { flex = 0.5 } }
+"gpt-5.2" = { input = 1.75, cache_read = 0.175, output = 14, faster = { fast = 2, flex = 0.5 } }
+"gpt-5.1" = { input = 1.25, cache_read = 0.125, output = 10, faster = { fast = 2, flex = 0.5 } }
+"gpt-5.3-codex" = { input = 1.75, cache_read = 0.175, output = 14, faster = { fast = 2 } }
+
+# ------------------------------------------------------------------------------------------------
+
+[[examples]]
+what = "each kind of token at its own price"
+model = "claude-opus-5-6"
+input = 1_000_000
+cache_read = 1_000_000
+cache_write = 1_000_000
+output = 1_000_000
+usd = 29.2
+
+[[examples]]
+what = "cache writes kept for the longer time"
+model = "claude-opus-5-6"
+cache_write = 1_000_000
+cache_write_long = 600_000
+usd = 6.8
+
+[[examples]]
+what = "a dated name of a model"
+model = "claude-haiku-4-5-20251001"
+output = 1_000_000
+usd = 5
+
+[[examples]]
+what = "a prompt as long as the standard price allows"
+model = "claude-haiku-5-5"
+input = 1_000
+cache_read = 99_000
+output = 1_000
+usd = 0.00159
+
+[[examples]]
+what = "a longer one"
+model = "claude-haiku-5-5"
+input = 1_001
+cache_read = 99_000
+output = 1_000
+usd = 0.0079505
+
+[[examples]]
+what = "a faster tier"
+model = "claude-opus-5-6"
+tier = "fast"
+input = 1_000_000
+output = 1_000_000
+usd = 48
+
+# The usage example of https://developers.openai.com/api/docs/guides/prompt-caching: of 12,000 input
+# tokens, 4,000 were read from the cache and 7,000 written to it.
+[[examples]]
+what = "OpenAI counts cached tokens inside the input"
+model = "gpt-6.3-astra"
+input = 12_000
+cache_read = 4_000
+cache_write = 7_000
+cache_write_long = 4_000
+usd = 0.1196
+
+[[examples]]
+what = "OpenAI's long context: input twice, output one and a half times"
+model = "gpt-6.3-astra"
+input = 300_000
+cache_read = 200_000
+output = 10_000
+usd = 2.36
+
+[[examples]]
+what = "a model without a price of its own for cache writes"
+model = "gpt-5.5"
+input = 100_000
+cache_read = 80_000
+cache_write = 10_000
+usd = 0.14

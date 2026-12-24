@@ -5,7 +5,8 @@
 //! the folder again; a file that did not change since is not read again for the list of sessions,
 //! and a body file (which is never rewritten) is read once.
 
-use coding_agent_inspector::bodies::{Dirs, load_body};
+use crate::prices::Billed;
+use coding_agent_inspector::bodies::{Dirs, load_sent};
 use coding_agent_inspector::explain::clip;
 use coding_agent_inspector::model::{Event, UNKNOWN_SESSION, fnv64, is_codex, rebuild_sse};
 use coding_agent_inspector::proxy;
@@ -77,6 +78,8 @@ pub struct Digest {
     pub tools: Vec<(String, String, Value)>,
     pub stop_reason: Option<String>,
     pub stop_details: Option<Value>,
+    /// What it says of how its call is billed.
+    pub billed: Billed,
 }
 
 pub struct Capture {
@@ -586,11 +589,15 @@ impl Capture {
         if let Some(d) = self.lock(&self.bodies).get(key) {
             return Some(d.clone());
         }
-        let body = load_body(&s.event, self.dirs.of(&s.event), MAX_BODY_BYTES).ok()?;
+        let sent = load_sent(&s.event, self.dirs.of(&s.event), MAX_BODY_BYTES).ok()?;
         let d = Arc::new(if s.event.name == "api_request_body" {
-            Digest::of_request(&body)
+            Digest::of_request(&proxy::canonical(&s.event, sent))
         } else {
-            Digest::of_response(&body)
+            let billed = Billed::of(&sent);
+            Digest {
+                billed,
+                ..Digest::of_response(&proxy::canonical(&s.event, sent))
+            }
         });
         let mut kept = self.lock(&self.bodies);
         if kept.len() >= MAX_BODIES {

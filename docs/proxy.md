@@ -113,7 +113,7 @@ Each session with recorded calls has a **Capture** line above its rows. Open it 
 - **≠ sources disagree**: open the row to see both values. Totals use telemetry's. How a call ended is the proxy's word, when it saw the end.
 - **possibly the same call**: see [below](#with-telemetry).
 
-A session the proxy alone recorded shows **no cost**, also before its first call ended or when all of them failed. The proxy sees tokens, not prices, and the inspector never works a cost out.
+A session the proxy alone recorded shows **no cost**, also before its first call ended or when all of them failed. The proxy sees tokens, not prices, and the inspector never works a cost out. [Session compare](compare.md#estimated-costs) does, from public list prices, and marks it as an estimate.
 
 All three APIs are shown in one format, so the list, graph, flow, provenance, [session compare](compare.md) and [export](ui-guide.md#export-a-session) work the same way for each. The **Raw JSON** tab shows each body as it was sent. A request that sends only what is new, as Codex's do over WebSocket, shows the earlier conversation rebuilt from the calls recorded before it, and says where that ends if one was missed.
 

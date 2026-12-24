@@ -39,8 +39,13 @@ impl Dirs {
 /// A stored body event's body for provenance, when it is no larger than `max` bytes: inline, or
 /// read from its file inside the raw-bodies folder (symlinks resolved).
 pub fn load_body(e: &Event, raw_dir: &Path, max: u64) -> Result<Value, provenance::Reason> {
+    load_sent(e, raw_dir, max).map(|v| proxy::canonical(e, v))
+}
+
+/// The same body as it was sent, in its own API's format.
+pub fn load_sent(e: &Event, raw_dir: &Path, max: u64) -> Result<Value, provenance::Reason> {
     use provenance::Reason;
-    if let Some(b) = provenance::inline_body(e, max) {
+    if let Some(b) = provenance::inline_sent(e, max) {
         return b;
     }
     let r = e.payload_ref.as_deref().ok_or(Reason::BodyMissing)?;
@@ -52,8 +57,7 @@ pub fn load_body(e: &Event, raw_dir: &Path, max: u64) -> Result<Value, provenanc
         return Err(Reason::TooLarge);
     }
     let text = std::fs::read_to_string(&real).map_err(|_| Reason::BodyMissing)?;
-    let v = serde_json::from_str(&text).unwrap_or(Value::String(text));
-    Ok(proxy::canonical(e, v))
+    Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
 }
 
 /// The raw API body of an event: inline, or read from its file in the raw-bodies folder.

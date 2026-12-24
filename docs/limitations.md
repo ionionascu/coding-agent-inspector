@@ -52,7 +52,7 @@ See [Claude Code monitoring](https://code.claude.com/docs/en/monitoring-usage) f
 Codex sessions are shown the same way as Claude Code's (see the [UI guide](ui-guide.md#codex-sessions)), but Codex logs different things, so some parts differ:
 
 - **No request or response bodies, so no Request or Response tabs**, unless the calls go through [the proxy](proxy.md). A model call shows its model, tokens, duration, the tools it asked for and the agent's answer (`log_agent_responses`). Calls whose response Codex discarded can't be detected.
-- **No cost.** Codex logs tokens but no price, so its sessions show **no cost** rather than a guess or `$0`, and the total at the top counts them apart (for example *$0.500 + 1 session with no cost logged*). A cost is shown only if Codex logs one (`usage.estimated_usd`).
+- **No cost.** Codex logs tokens but no price, so its sessions show **no cost** rather than a guess or `$0`, and the total at the top counts them apart (for example *$0.500 + 1 session with no cost logged*). A cost is shown only if Codex logs one (`usage.estimated_usd`). Only [session compare](compare.md#estimated-costs) estimates one, from public list prices, and says so.
 - **Tokens:** OpenAI counts cached tokens as part of the input. The inspector shows them as cache reads, apart from the uncached input, as for Claude Code.
 - **Logs only.** Codex's trace spans describe its internals, and many carry no conversation id, so the launcher leaves them off. Spans sent anyway are stored, and those with a conversation id are listed when you tick **spans**.
 - **Subagents** run in threads of their own. The page shows each one inside the conversation that started it, under the agent that spawned it, paired with its `spawn_agent` call. The messages between agents are encrypted, so the subagent is named by its task name.
@@ -70,7 +70,7 @@ See [Codex's OpenTelemetry settings](https://developers.openai.com/codex/config-
 What the proxy can't tell, and what changes for an agent that uses it, is in [Proxy mode](proxy.md#limits). In short:
 
 - **It sees calls, not actions.** Without telemetry, a tool call is what the model asked for and what the agent said came back: no approval, run time or proof that it ran. Its outcome is *returned a result*, or failed when the agent marked it as an error or the result starts with an exit code other than 0.
-- **No cost** without telemetry.
+- **No cost** without telemetry. [Session compare](compare.md#estimated-costs) estimates one from the tokens.
 - **Prompts** without telemetry are read from requests: text the main agent's request adds without a tool result. A text that the agent adds by itself looks the same.
 - **Codex calls** that fit more than one logged call are marked *possibly the same call* and left out of the totals.
 - **Sessions of agents that send no id** are inferred from the conversation unless you name them. An agent that rewrites its history can start a new session.

@@ -403,7 +403,7 @@ fn chat_message(m: &Value) -> Vec<Value> {
 
 /// The events of a stream: of its text, or the list a WebSocket's were saved as. None for a body
 /// that is one object.
-fn events(body: &Value) -> Option<Vec<Value>> {
+pub fn events(body: &Value) -> Option<Vec<Value>> {
     match body {
         Value::String(s) => Some(
             s.lines()

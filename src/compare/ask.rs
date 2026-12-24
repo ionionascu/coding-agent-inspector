@@ -2,10 +2,14 @@
 //! panel, and as the evidence of a question to a Claude model.
 //!
 //! The page names each cell by its session and where its events are stored, with how the inspector's
-//! rules judged each call as a fixed word. The only text it sends is the question you typed and the
+//! rules judged each call as a fixed word, and whether its cost may be in that of a call that sent
+//! the same request again. The only text it sends is the question you typed and the
 //! questions and answers before it. Everything the model reads of a session comes from the capture.
 
-use crate::capture::{Capture, Stored, built_in_command, hidden_prompt, source, your_prompt};
+use crate::capture::{
+    Capture, Digest, Stored, built_in_command, hidden_prompt, source, your_prompt,
+};
+use crate::prices::{self, Priced};
 use coding_agent_inspector::codex;
 use coding_agent_inspector::explain::{Inputs, clip};
 use coding_agent_inspector::model::Event;
@@ -56,6 +60,12 @@ tool and nothing an agent ran inside one tool call, and knows a tool call failed
 agent told its model so. When sessions were recorded differently, a fact missing from one, or fewer \
 tool calls or failures in it, can come from the recording alone: do not call it a difference in what \
 the agents did. A recording_gap means that the proxy could not save some calls at that point.
+
+cost_usd is what the agent logged. Where none was logged, estimated_cost_usd is this viewer's own \
+estimate: the request's tokens at the public list prices of the day estimated_from_prices_of names, \
+assuming what estimate_assumes lists. A subscription or a discount costs something else. Always call \
+it an estimate, also in a sum or a comparison with logged costs. cost_not_estimated says why there is \
+none: that request's cost is unknown, not zero.
 
 Sessions may differ in \
 model, agent, prompt or all three: do not credit a difference to one of them when another could \
@@ -178,6 +188,9 @@ pub struct Call {
     /// Where its events are stored.
     pub at: Vec<String>,
     pub outcome: Outcome,
+    /// The same request was sent again, and that one's logged cost may hold this one's.
+    #[serde(default)]
+    pub resent: bool,
     #[serde(default)]
     pub tools: Vec<Tool>,
     /// Tool calls shown with it whose own request was not captured: it did not ask for them.
@@ -232,7 +245,7 @@ fn attr<'a>(e: &'a Event, k: &str) -> Option<&'a str> {
 }
 
 /// A number however the exporter wrote it: Claude Code logs most as text.
-fn number(e: &Event, k: &str) -> Option<Value> {
+pub fn number(e: &Event, k: &str) -> Option<Value> {
     match e.attrs.get(k)? {
         Value::String(s) => s.parse::<f64>().ok().map(|n| {
             if n.fract() == 0.0 {
@@ -446,6 +459,18 @@ impl Session {
                 }
             }
         }
+        match self.estimate(capture, &events, c.resent) {
+            Some(Priced::Estimate { usd, assumes }) => {
+                put("estimated_cost_usd", Some(usd.into()));
+                put("estimated_from_prices_of", Some(prices::checked().into()));
+                put(
+                    "estimate_assumes",
+                    (!assumes.is_empty()).then(|| assumes.into()),
+                );
+            }
+            Some(Priced::Not(why)) => put("cost_not_estimated", Some(why.into())),
+            None => {}
+        }
         // The prompt is what the request adds too, mostly: said once. One whose text was not logged
         // is known from there alone.
         input.retain(|t| !prompts.iter().any(|p| p.trim() == t.trim()));
@@ -465,6 +490,13 @@ impl Session {
         put("tool_calls", (!tools.is_empty()).then(|| tools.into()));
         put(MISSING_REQUESTS, self.strays(&c.strays)?);
         Ok(Value::Object(o))
+    }
+
+    /// What a request whose cost was not logged costs at list prices.
+    fn estimate(&self, capture: &Capture, events: &[&Stored], resent: bool) -> Option<Priced> {
+        let digests: Vec<Option<Arc<Digest>>> = events.iter().map(|s| capture.digest(s)).collect();
+        let events = events.iter().map(|s| &*s.event);
+        prices::estimate(events.zip(digests.iter().map(Option::as_deref)), resent)
     }
 
     /// Tool calls whose own request was not captured, if any.
@@ -556,14 +588,36 @@ impl Session {
     }
 }
 
-/// Every selected cell, whole.
-pub fn cells(capture: &Capture, cells: &[Cell]) -> Result<Vec<Value>, String> {
+fn check_size(cells: &[Cell]) -> Result<(), String> {
     if cells.is_empty() {
         return Err("no cell selected".into());
     }
     if cells.len() > MAX_CELLS || cells.iter().map(|c| c.calls.len()).sum::<usize>() > MAX_CALLS {
         return Err(format!("too much selected: at most {MAX_CELLS} cells"));
     }
+    Ok(())
+}
+
+/// For each cell, what each of its requests costs at list prices: `{usd, assumes}`, or `{why}` when
+/// that can't be told, or null when its cost was logged or its tokens were not.
+pub fn estimates(capture: &Capture, cells: &[Cell]) -> Result<Vec<Value>, String> {
+    check_size(cells)?;
+    cells
+        .iter()
+        .map(|c| {
+            let s = Session::open(capture, &c.session, &HashSet::new())?;
+            let calls = c.calls.iter().map(|x| {
+                let priced = s.estimate(capture, &s.stored(&x.at)?, x.resent);
+                Ok(priced.map_or(Value::Null, |p| p.json()))
+            });
+            calls.collect()
+        })
+        .collect()
+}
+
+/// Every selected cell, whole.
+pub fn cells(capture: &Capture, cells: &[Cell]) -> Result<Vec<Value>, String> {
+    check_size(cells)?;
     let mut sessions: HashMap<&str, Session> = HashMap::new();
     let mut out = vec![];
     for c in cells {
