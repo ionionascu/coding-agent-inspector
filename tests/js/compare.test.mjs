@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { log, span, reset } from './harness.mjs';
-import { addEstimates, align, asked, buildColumn, needsEstimate, notesOf, samePrompt, shown, OUTCOMES, TOOL_OUTCOMES } from '../../assets/compare/cells.js';
+import { addEstimates, align, asked, buildColumn, cyberUnknown, needsEstimate, notesOf, samePrompt, shown, OUTCOMES, TOOL_OUTCOMES } from '../../assets/compare/cells.js';
 import { DENSITY, plan, share, sizes } from '../../assets/compare/sizes.js';
 
 const asset = f => fs.readFileSync(new URL(`../../assets/${f}`, import.meta.url), 'utf8');
@@ -644,6 +644,42 @@ test('a column says which record it came from, and where the two disagree', () =
   assert.deepEqual(calls(of(() => [...otel(), ...prox()]))[0].differs, []);
   const cut = of(() => [...otel(), ...prox().map(e => (e.name === 'api_request' ? { ...e, attrs: { ...e.attrs, output_tokens: 3 } } : e))]);
   assert.deepEqual(JSON.parse(JSON.stringify(calls(cut)[0].differs)), [{ what: 'output tokens', telemetry: 5, proxy: 3 }]);
+});
+
+test('a column tells the cyber access its bodies name, and whose word it is', () => {
+  reset();
+  // One relayed call: what its request asked for, what its answer names, whether that says it was applied.
+  const relay = (n, t, asked, named, applied) => {
+    const a = { 'inspector.source': 'proxy', 'inspector.api': 'responses', request_body_id: 'proxy:' + n, model: 'gpt-t', 'conversation.id': 's1' };
+    return [{ ...log('api_request_body', a, { ts: T(t), summary: { n_messages: 1 } }), cell: { input: ['go'], results: [], ...(asked && { cyber_program: asked }) } },
+      log('api_request', { ...a, request_id: 'resp' + n, 'inspector.ending': 'complete' }, { ts: T(t) + 500 }),
+      { ...log('api_response_body', { ...a, request_id: 'resp' + n }, { ts: T(t) + 501 }), cell: { text: 'ok', thinking: '', ...(named && { cyber_program: named }), ...(applied && { daybreak_blue_applied: true }) } }];
+  };
+  const codex = events => column(events.map(e => ({ ...e, resource: { 'service.name': 'codex_cli_rs' } })));
+  const blue = codex([...relay(1, 1, 'daybreak_blue', 'daybreak_blue', true), ...relay(2, 3, 'daybreak_blue', 'standard'), ...relay(3, 5)]);
+  assert.deepEqual(blue.cyber, ['Daybreak Blue: asked for by 2 requests, named in 1 answer', 'Standard safeguards: named in 1 answer',
+    'Daybreak Blue applied, says the moderation record of 1 answer', 'No program named: 1 request']);
+  assert.deepEqual(codex(relay(1, 1, 'daybreak_new')).cyber, ['daybreak_new: asked for by 1 request'], 'a program not known keeps its name');
+  assert.deepEqual(codex(relay(1, 1)).cyber, [], 'none named: nothing is told');
+});
+
+test('a refusal tells the cyber access of a Claude account, and nothing else does', () => {
+  reset();
+  const refusal = (n, explanation, category = 'cyber') => { const c = call(n, n * 2, { stop: 'refusal' }); c[2].summary = { model: 'm', stop_reason: 'refusal', stop_details: { category, explanation } }; return c; };
+  const has = 'Cyber safeguards flagged this message. You have Defense Access, and this message was still flagged.';
+  const apply = 'Cyber safeguards flagged this message. If this is legitimate security work, you can apply for the Cyber Verification Program: https://example.com.';
+  assert.deepEqual(column([prompt(1, 'go'), ...refusal(1, has), ...refusal(2, has)]).cyber, ['Defense Access, says the API in 2 refusals']);
+  assert.deepEqual(column([prompt(1, 'go'), ...refusal(1, apply)]).cyber, ['1 refusal suggests applying for the Cyber Verification Program']);
+  assert.deepEqual(column([prompt(1, 'go'), ...refusal(1, apply), ...refusal(2, apply)]).cyber, ['2 refusals suggest applying for the Cyber Verification Program']);
+  for (const events of [refusal(1, has, 'bio'), refusal(1, 'Not this.'), refusal(1, undefined), call(1, 2, { text: has })]) assert.deepEqual(column([prompt(1, 'go'), ...events]).cyber, []);
+});
+
+test('a column without cyber access says why, where that is known', () => {
+  const of = (models, cls, source) => cyberUnknown({ models, agent: { cls }, source });
+  assert.match(of(['claude-opus-5-6'], 'claude', 'both'), /only when it refuses/);
+  assert.match(of(['gpt-t'], 'codex', 'telemetry'), /only the proxy records it/);
+  assert.equal(of(['gpt-t'], 'codex', 'both'), '');
+  assert.equal(of(['other'], 'unknown', 'telemetry'), '');
 });
 
 test('calls the proxy could not save are noted where they are missing, for a known agent too', () => {

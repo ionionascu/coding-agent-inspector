@@ -62,6 +62,41 @@ struct Known {
     links: Vec<(String, String)>,
 }
 
+/// The longest name of an access program a cell gets, in characters.
+const PROGRAM_CHARS: usize = 60;
+
+/// What an OpenAI body says of the call's cyber access (Daybreak), which Codex's telemetry leaves out.
+/// Seen in Codex 0.180.0; Codex 0.179.0 already sent `access_programs`.
+#[derive(Debug, Default, PartialEq)]
+pub struct Cyber {
+    /// `access_programs.cyber`: in a request the program asked for, in a response the one it names.
+    program: Option<String>,
+    /// The response's moderation record says that Daybreak Blue was applied to the answer.
+    blue_applied: bool,
+}
+
+impl Cyber {
+    /// `body`: a request or a response as it was sent, in its own API's format.
+    fn of(body: &Value) -> Cyber {
+        let stream = proxy::convert::events(body);
+        let parts = stream.as_deref().unwrap_or(std::slice::from_ref(body));
+        let mut c = Cyber::default();
+        for part in parts {
+            let named = part.get("response").unwrap_or(part);
+            if let Some(p) = named
+                .pointer("/access_programs/cyber")
+                .and_then(Value::as_str)
+            {
+                c.program = Some(p.chars().take(PROGRAM_CHARS).collect());
+            }
+            c.blue_applied |= part.pointer(
+                "/metadata/openai_chatgpt_moderation_metadata/final_answer/daybreakBlueApplied",
+            ) == Some(&Value::Bool(true));
+        }
+        c
+    }
+}
+
 /// What a request or response body adds to its event, for a cell and for the evidence.
 #[derive(Debug, Default, PartialEq)]
 pub struct Digest {
@@ -80,6 +115,7 @@ pub struct Digest {
     pub stop_details: Option<Value>,
     /// What it says of how its call is billed.
     pub billed: Billed,
+    pub cyber: Cyber,
 }
 
 pub struct Capture {
@@ -422,7 +458,7 @@ impl Digest {
                 None => s.to_string(),
             }
         };
-        if response {
+        let mut cell = if response {
             json!({"text": cut(&self.text), "thinking": cut(&self.thinking)})
         } else {
             json!({
@@ -430,7 +466,14 @@ impl Digest {
                 "input": self.input.iter().map(|t| cut(t)).collect::<Vec<_>>(),
                 "results": self.results.iter().map(|(id, t, bad)| json!({"id": id, "text": cut(t), "error": bad})).collect::<Vec<_>>(),
             })
+        };
+        if let Some(p) = &self.cyber.program {
+            cell["cyber_program"] = p.clone().into();
         }
+        if self.cyber.blue_applied {
+            cell["daybreak_blue_applied"] = true.into();
+        }
+        cell
     }
 }
 
@@ -590,12 +633,17 @@ impl Capture {
             return Some(d.clone());
         }
         let sent = load_sent(&s.event, self.dirs.of(&s.event), MAX_BODY_BYTES).ok()?;
+        let cyber = Cyber::of(&sent);
         let d = Arc::new(if s.event.name == "api_request_body" {
-            Digest::of_request(&proxy::canonical(&s.event, sent))
+            Digest {
+                cyber,
+                ..Digest::of_request(&proxy::canonical(&s.event, sent))
+            }
         } else {
             let billed = Billed::of(&sent);
             Digest {
                 billed,
+                cyber,
                 ..Digest::of_response(&proxy::canonical(&s.event, sent))
             }
         });
@@ -1199,6 +1247,76 @@ mod tests {
         assert_eq!(
             (d.text.as_str(), d.stop_reason.as_deref()),
             ("streamed", Some("end_turn"))
+        );
+    }
+
+    #[test]
+    fn bodies_tell_the_cyber_program_asked_for_named_and_applied() {
+        let s = Scratch::new();
+        let blue = json!({"cyber": "daybreak_blue"});
+        let meta = |v: Value| json!({"type": "response.metadata", "metadata": {"openai_chatgpt_moderation_metadata": {"final_answer": {"daybreakBlueApplied": v}}}});
+        let created =
+            |a: &Value| json!({"type": "response.created", "response": {"access_programs": a}});
+        let bodies = [
+            json!({"model": "gpt-t", "input": [], "access_programs": blue}),
+            json!([created(&blue), meta(json!(true)), {"type": "response.completed", "response": {"access_programs": blue}}]),
+            json!(format!(
+                "data: {}\n\n",
+                created(&json!({"cyber": "standard"}))
+            )),
+            json!({"object": "response", "output": [], "access_programs": blue}),
+            // Nothing named, or not as a name: nothing is told.
+            json!([
+                created(&Value::Null),
+                meta(json!(false)),
+                meta(json!("true"))
+            ]),
+            json!({"model": "gpt-t", "input": [], "access_programs": {"cyber": 1}}),
+            json!({"model": "gpt-t", "input": [], "access_programs": {"cyber": "x".repeat(500)}}),
+        ];
+        let events: Vec<Value> = (1..)
+            .zip(&bodies)
+            .map(|(i, b)| {
+                let name = if b.get("input").is_some() {
+                    "api_request_body"
+                } else {
+                    "api_response_body"
+                };
+                let mut e = event(
+                    "s",
+                    name,
+                    i,
+                    json!({"inspector.source": "proxy", "inspector.api": "responses"}),
+                );
+                e["payload"] = b.clone();
+                e
+            })
+            .collect();
+        s.write("s", &events);
+        let page = s.capture.page_events(&s.capture.events("s").unwrap());
+        let told: Vec<_> = page
+            .iter()
+            .map(|e| {
+                let c = &e["cell"];
+                assert!(c.is_object(), "read: {e}");
+                (
+                    c["cyber_program"].as_str(),
+                    c["daybreak_blue_applied"].as_bool(),
+                )
+            })
+            .collect();
+        let long = "x".repeat(PROGRAM_CHARS);
+        assert_eq!(
+            told,
+            [
+                (Some("daybreak_blue"), None),
+                (Some("daybreak_blue"), Some(true)),
+                (Some("standard"), None),
+                (Some("daybreak_blue"), None),
+                (None, None),
+                (None, None),
+                (Some(long.as_str()), None),
+            ]
         );
     }
 
