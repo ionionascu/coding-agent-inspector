@@ -47,10 +47,11 @@ jobs:
         run: cargo install cargo-llvm-cov --version "$LLVM_COV_VERSION" --locked
       - run: test "$(cargo llvm-cov --version)" = "cargo-llvm-cov $LLVM_COV_VERSION"
       - run: cargo llvm-cov --locked --summary-only --fail-under-lines 95
-      # The export's provenance test runs the binary (llvm-cov builds into a folder of its own).
+      # The export's provenance test and the browser tests run the binaries, the inspector and
+      # session-compare (llvm-cov builds into a folder of its own).
       - run: cargo build --locked
       - run: node --test --experimental-test-coverage tests/js/*.test.mjs
-      - name: Test the live UI in Chrome
+      - name: Test the pages of the inspector and session-compare in Chrome
         run: |
           CHROME="$(command -v google-chrome)"
           test -x "$CHROME"
@@ -124,7 +125,7 @@ jobs:
         with:
           name: notices
           path: target/notices
-      - name: Package and smoke-test the download
+      - name: Package both programs and smoke-test the download
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} .github/release/package.py ${{ matrix.target }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

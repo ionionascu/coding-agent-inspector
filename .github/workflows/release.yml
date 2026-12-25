@@ -55,6 +55,7 @@ jobs:
           pattern: binary-*
           path: dist
           merge-multiple: true
+      # Each archive holds the inspector and session-compare.
       # The macOS download is signed and notarized on the maintainer's Mac, so
       # this job holds no Apple credentials. It drafts the release without it;
       # see "Cut a release" in docs/publishing.md for the local steps.

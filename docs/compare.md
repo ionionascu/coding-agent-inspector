@@ -2,16 +2,39 @@
 
 `session-compare` shows two to four captured sessions side by side: a column per session, a row per model request. Use it to see how the same prompt went with another model or another agent, how two prompts went with the same one, or how agents of your own differ.
 
-It is a program apart from the inspector. It reads the inspector's `data/` folder, never writes to it, and works whether or not the inspector is running. It runs from a source checkout ([Build from source](install.md#build-from-source)) and is not included in the release archives.
+It is a program apart from the inspector, in the same download. It reads the inspector's `data/` folder, never writes to it, and works whether or not the inspector is running.
+
+![Session Compare with three sessions given the same prompt, side by side: Claude Code with Opus 5.6, Claude Code with Haiku 5.5 and Codex with gpt-6-sol. The first cell of each column sums up its requests, tool calls, tokens, cost, time and failures, and each row below holds one model request of each, with its tool calls and their results.](images/session-compare.png)
+
+*Three real runs of one prompt on a small demo project with a planted bug. Project paths were shortened for the screenshot.*
 
 ## Start it
 
+Capture at least two sessions with the inspector first ([Install](install.md)). Then start `session-compare` from the folder you start the inspector from, since it looks for `data/` there. The inspector can keep running.
+
+**macOS or Linux**
+
 ```sh
-cargo build --release
-./target/release/session-compare <session id> <session id> [<session id> [<session id>]]
+cd ~/coding-agent-inspector
+./session-compare
 ```
 
-Open the link it prints. The start of an id is enough when no other session's id starts the same way. Without ids, the page opens empty: add sessions there by id, or by searching their first prompt, agent or model. The address names the sessions and the view, so a comparison can be bookmarked.
+**Windows (PowerShell)**
+
+```powershell
+Set-Location "$HOME/coding-agent-inspector"
+.\session-compare.exe
+```
+
+In a [source build](install.md#build-from-source), `cargo build --release --locked` builds it beside the inspector: run `./target/release/session-compare` from the source folder.
+
+Open the link it prints, <http://127.0.0.1:7071>. Add sessions there by id, or by searching their first prompt, agent or model. The address names the sessions and the view, so a comparison can be bookmarked. Press **Ctrl+C** in its terminal to stop it.
+
+You can also name the sessions when you start it. The start of an id is enough when no other session's id starts the same way:
+
+```sh
+./session-compare <session id> <session id> [<session id> [<session id>]]
+```
 
 | Option | Default | What it does |
 | --- | --- | --- |
@@ -51,11 +74,19 @@ To add a model or correct a price, see [CONTRIBUTING.md](../CONTRIBUTING.md#teac
 
 ## Ask a Claude model
 
-With an Anthropic API key, you can ask Claude Haiku (or the model set with `--explain-model`) about what you see:
+With an Anthropic API key, you can ask Claude Haiku (or the model set with `--explain-model`) about what you see. Start `session-compare` with the key in its environment:
 
 ```sh
-INSPECTOR_ANTHROPIC_API_KEY=... ./target/release/session-compare <session id> <session id>
+INSPECTOR_ANTHROPIC_API_KEY=... ./session-compare           # macOS or Linux
 ```
+
+```powershell
+$env:INSPECTOR_ANTHROPIC_API_KEY = "..."; .\session-compare.exe      # Windows PowerShell
+```
+
+![Three whole sessions ticked in Session Compare, with its question panel enlarged. Asked which of them saw its new test fail before fixing the bug, Claude Haiku answers that sessions A and C did and B did not. Asked whether B's test would have caught the bug, it says yes in principle, inferred from the logic rather than observed.](images/session-compare-ask.png)
+
+*The panel on the right, enlarged in front: three whole sessions are selected, and a second question builds on the first answer.*
 
 Click a cell to have it explained. To compare, tick cells, or select a whole row with **⇄** beside its number. Tick a column's first cell to ask about the whole session: all its requests, also the side calls and subagents the grid hides. Closing the panel keeps what you selected: a bar at the bottom opens it again or clears the selection. On a small screen, where the panel covers the grid, ticking a cell shows only that bar. Type a question or leave it empty, and ask on below the answer.
 

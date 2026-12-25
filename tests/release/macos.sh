@@ -21,8 +21,10 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
 mkdir -p bin input/coding-agent-inspector
-printf 'original binary\n' > input/coding-agent-inspector/coding-agent-inspector
-chmod +x input/coding-agent-inspector/coding-agent-inspector
+for program in coding-agent-inspector session-compare; do
+  echo "original $program" > "input/coding-agent-inspector/$program"
+  chmod +x "input/coding-agent-inspector/$program"
+done
 echo 'project license' > input/coding-agent-inspector/LICENSE
 tar -czf original.tar.gz -C input coding-agent-inspector
 cat > bin/security <<'SH'
@@ -36,16 +38,18 @@ cat > bin/codesign <<'SH'
 set -eu
 if [[ $1 == --force ]]; then
   [[ " $* " == *' --options runtime '* && " $* " == *' --timestamp '* && " $* " == *' --sign 1234567890123456789012345678901234567890 '* ]] || exit 1
-  echo 'signed binary' > "${!#}"
+  echo "signed $(basename "${!#}")" > "${!#}"
 else
-  [[ $1 == --verify && $(cat "${!#}") == 'signed binary' ]]
+  [[ $1 == --verify && $(cat "${!#}") == "signed $(basename "${!#}")" ]]
 fi
 SH
 cat > bin/xcrun <<'SH'
 #!/bin/bash
 set -eu
 [[ $1 == notarytool && $2 == submit && " $* " == *' --wait '* ]] || exit 1
-[[ $(unzip -p "$3" coding-agent-inspector) == 'signed binary' ]] || exit 1
+for program in coding-agent-inspector session-compare; do
+  [[ $(unzip -p "$3" "$program") == "signed $program" ]] || exit 1
+done
 printf '{"status":"%s"}\n' "$NOTARY_STATUS"
 exit "${NOTARY_EXIT:-0}"
 SH
@@ -68,8 +72,10 @@ with tarfile.open("release.tar.gz") as archive:
 PY
       mkdir extracted
       tar -xzf release.tar.gz -C extracted
-      test -x extracted/coding-agent-inspector/coding-agent-inspector
-      test "$(cat extracted/coding-agent-inspector/coding-agent-inspector)" = 'signed binary'
+      for program in coding-agent-inspector session-compare; do
+        test -x "extracted/coding-agent-inspector/$program"
+        test "$(cat "extracted/coding-agent-inspector/$program")" = "signed $program"
+      done
       cmp input/coding-agent-inspector/LICENSE extracted/coding-agent-inspector/LICENSE
       ;;
     rejected)
