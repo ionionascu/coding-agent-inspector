@@ -79,7 +79,8 @@ test('merged turns send each command with the model and the response of its own 
   const SONNET = 'claude-sonnet-5-5';
   const evs = [
     prompt(0, 'Clean up'),
-    call(2, 'r1'),
+    // Its response still streamed while its two commands ran: nothing tells that the second one waited.
+    call(5.5, 'r1', { dur: 4.5 }),
     log('assistant_response', { request_id: 'r1', response: 'Listing first.' }, { ts: T(2) }),
     ...tool(3, 4, 'b1', 'Bash', { full_command: 'ls' }, { rq: 'r1' }),
     ...tool(4, 5, 'b2', 'Bash', { full_command: 'du -sh .' }, { rq: 'r1' }),
@@ -320,8 +321,9 @@ test('a turn is known by its call\'s model or its response, and only the respons
 
 test('a block of many commands names every one of them, never only the first', () => {
   const app = load({ now: NOW });
-  const evs = [prompt(0, 'go'), call(1, 'r1')];
-  for (let i = 0; i < 61; i++) evs.push(...tool(2 + i * 0.5, 2.2 + i * 0.5, 'b' + i, 'Bash', { full_command: 'echo ' + i }, { rq: 'r1' }));
+  const evs = [prompt(0, 'go')];
+  // Each asked for by a response of its own: what one response asked for together would stand in a frame.
+  for (let i = 0; i < 61; i++) evs.push(call(1.9 + i * 0.5, 'r' + i, { dur: 0.1 }), ...tool(2 + i * 0.5, 2.2 + i * 0.5, 'b' + i, 'Bash', { full_command: 'echo ' + i }, { rq: 'r' + i }));
   const m = app.Flow.build(session(app, evs));
   const b = blocks(m.root).find(x => x.kind === 'tool');
   assert.equal(b.items.length, 61);
@@ -332,11 +334,28 @@ test('a block of many commands names every one of them, never only the first', (
 test('a block whose call is not known is not asked about in part', () => {
   const app = load({ now: NOW });
   const m = app.Flow.build(session(app, [prompt(0, 'go'), call(1, 'r1'),
-    ...tool(2, 3, 'b1', 'Bash', { full_command: 'ls' }, { rq: 'r1' }), ...tool(4, 5, 'b2', 'Bash', { full_command: 'pwd' }, { rq: 'r1' })]));
+    ...tool(2, 3, 'b1', 'Bash', { full_command: 'ls' }), ...tool(4, 5, 'b2', 'Bash', { full_command: 'pwd' })]));
   const b = blocks(m.root).find(x => x.kind === 'tool');
   assert.equal(b.items.length, 2);
   m.ctx.f.calls = m.ctx.f.calls.filter(c => c.id !== 'b2');
   assert.equal(app.Flow.askFor(m, b.id), null);
+});
+
+test('commands of one response that ran in turn go along with each other, by when they ran', () => {
+  const app = load({ now: NOW });
+  const say = (m, id) => { const a = app.Flow.askFor(m, id), of = l => l && plain(l.map(x => m.ctx.f.evs.find(e => e.id === x.events[0]).attrs.tool_use_id)); return [of(a.actions), of(a.before), of(a.after), a.left_out]; };
+  const run = n => app.Flow.build(session(app, [prompt(0, 'go'), call(1, 'r1'), ...Array.from({ length: n }, (_, i) => tool(2 + i, 2.5 + i, 'b' + i, 'Bash', { full_command: 'echo ' + i }, { rq: 'r1' })).flat(),
+    ...tool(100, 101, 'e', 'Edit', { file_path: '/a' }, { rq: 'r1' }), call(110, 'r2'), ...tool(111, 112, 'other', 'Bash', { full_command: 'ls' }, { rq: 'r2' })]));
+  const m = run(3);
+  assert.deepEqual(say(m, 't:b0'), [['b0'], undefined, ['b1', 'b2'], undefined]);
+  assert.deepEqual(say(m, 't:b1'), [['b1'], ['b0'], ['b2'], undefined], 'terminal commands alone, and of its own response');
+  assert.deepEqual(say(m, 't:other'), [['other'], undefined, undefined, undefined]);
+  // An output of theirs logged later makes the answer outdated, as one of the block's own does.
+  assert.equal(JSON.parse(app.Flow.evidence(m, 't:b1')).outputs.length, 3);
+  // At most twenty, the nearest, and how many more there were.
+  const [, before, after, left] = say(run(30), 't:b15');
+  assert.deepEqual([before.length + after.length, left, before.at(-1), after[0]], [20, 9, 'b14', 'b16']);
+  assert.ok(!before.includes('b0') && !after.includes('b29'));
 });
 
 test('only the blocks a parallel branch starts with ran alongside', () => {
@@ -878,11 +897,11 @@ test('a note tells which of its block\'s commands it covers, once the block chan
   assert.equal(Flow.noteHeight({ state: 'done', acts: ['c:a'], data: d }, ['c:a', 'c:b']) - Flow.noteHeight({ state: 'done', acts: ['c:a'], data: d }, ['c:a']), 2 * 17 + 4);
 });
 
-// The default page's block grows by command b2 of the same response: still block t:b1.
+// The default page's block grows by command b2, whose request was not logged: still block t:b1.
 const grow = p => {
   p.pg.addEvents([
-    log('tool_decision', { request_id: 'r1', tool_use_id: 'b2', tool_name: 'Bash', decision: 'accept', tool_parameters: '{"full_command":"rm -rf dist"}' }, { ts: T(5), session: 'f1' }),
-    log('tool_result', { request_id: 'r1', tool_use_id: 'b2', tool_name: 'Bash', success: 'true' }, { ts: T(6), session: 'f1' }),
+    log('tool_decision', { tool_use_id: 'b2', tool_name: 'Bash', decision: 'accept', tool_parameters: '{"full_command":"rm -rf dist"}' }, { ts: T(5), session: 'f1' }),
+    log('tool_result', { tool_use_id: 'b2', tool_name: 'Bash', success: 'true' }, { ts: T(6), session: 'f1' }),
   ]);
   for (const s of p.pg.S.sessions.values()) p.pg.buildSession(s);
   p.draw();
@@ -1098,14 +1117,14 @@ test('the evidence of a block is what the page would ask about it, and none for 
 test('a stale note of several commands says so of them all', async () => {
   const p = page();
   await tick();
-  // Command b2 of the same response, still running.
-  p.pg.addEvents([log('tool_decision', { request_id: 'r1', tool_use_id: 'b2', tool_name: 'Bash', decision: 'accept', tool_parameters: '{"full_command":"make"}' }, { ts: T(5), session: 'f1' })]);
+  // Command b2, still running, whose request was not logged.
+  p.pg.addEvents([log('tool_decision', { tool_use_id: 'b2', tool_name: 'Bash', decision: 'accept', tool_parameters: '{"full_command":"make"}' }, { ts: T(5), session: 'f1' })]);
   for (const s of p.pg.S.sessions.values()) p.pg.buildSession(s);
   p.draw();
   p.button().click();
   reply(p.calls.shift(), 200, ANSWER);
   await tick();
-  p.pg.addEvents([log('tool_result', { request_id: 'r1', tool_use_id: 'b2', tool_name: 'Bash', success: 'true', exit_code: '0' }, { ts: T(6), session: 'f1' })]);
+  p.pg.addEvents([log('tool_result', { tool_use_id: 'b2', tool_name: 'Bash', success: 'true', exit_code: '0' }, { ts: T(6), session: 'f1' })]);
   for (const s of p.pg.S.sessions.values()) p.pg.buildSession(s);
   p.draw();
   assert.equal(p.note().findAll('fn-chg')[0].textContent,

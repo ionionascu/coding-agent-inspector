@@ -54,6 +54,11 @@ tool_calls_of_missing_requests ran, or were refused, but the request that asked 
 captured: the request they are listed with did not ask for them, it is only the next one captured \
 of the same agent.
 
+tool_calls_ran marks a request whose tool calls were asked for together but ran one after another, \
+wholly or partly, by their logged times. waited_for_another marks each call that started only after \
+another of them had ended. Why the agent did so is not logged: do not state a reason as a fact. A \
+request of several tool calls without the mark ran them at the same time, or its times do not tell.
+
 recorded_by says how a session was captured: by the agent's own telemetry, by a proxy that saw only \
 its model calls, or by both. The proxy sees no approvals or rejections, no cost, no run time of a \
 tool and nothing an agent ran inside one tool call, and knows a tool call failed only when the \
@@ -172,12 +177,38 @@ impl Outcome {
     }
 }
 
+/// How the tool calls that one request asked for together ran, when that was one after another, as the
+/// inspector's rules judged it (ranApart in assets/index.html). `Likely…`: that one request asked for
+/// them is inferred, as Codex does not log it.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ran {
+    One,
+    Partly,
+    LikelyOne,
+    LikelyPartly,
+}
+
+impl Ran {
+    fn words(self) -> &'static str {
+        match self {
+            Ran::One => "asked for together, ran one at a time",
+            Ran::Partly => "asked for together, ran partly one at a time",
+            Ran::LikelyOne => "likely asked for together, ran one at a time",
+            Ran::LikelyPartly => "likely asked for together, ran partly one at a time",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tool {
     pub id: String,
     pub at: Vec<String>,
     pub outcome: Outcome,
+    /// It started only after another call of its request had ended, though both were asked for together.
+    #[serde(default)]
+    pub waited: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,6 +222,9 @@ pub struct Call {
     /// The same request was sent again, and that one's logged cost may hold this one's.
     #[serde(default)]
     pub resent: bool,
+    /// How its tool calls ran, when that was one after another.
+    #[serde(default)]
+    pub ran: Option<Ran>,
     #[serde(default)]
     pub tools: Vec<Tool>,
     /// Tool calls shown with it whose own request was not captured: it did not ask for them.
@@ -487,6 +521,7 @@ impl Session {
             .iter()
             .map(|t| self.tool(t, asked.get(&t.id)))
             .collect::<Result<Vec<_>, _>>()?;
+        put("tool_calls_ran", c.ran.map(|r| r.words().into()));
         put("tool_calls", (!tools.is_empty()).then(|| tools.into()));
         put(MISSING_REQUESTS, self.strays(&c.strays)?);
         Ok(Value::Object(o))
@@ -560,6 +595,7 @@ impl Session {
         };
         put("tool", name.map(Into::into));
         put("outcome", Some(t.outcome.words().into()));
+        put("waited_for_another", t.waited.then(|| true.into()));
         match input {
             Input::One(i) => put("input", i),
             Input::Rewritten {
@@ -955,6 +991,17 @@ mod tests {
             .map(|n| serde_json::from_value::<Outcome>(json!(n)).unwrap().words())
             .collect();
         assert_eq!(words.len(), names.len());
+    }
+
+    #[test]
+    fn every_way_the_page_says_tool_calls_ran_has_its_own_words() {
+        let names = ["one", "partly", "likely_one", "likely_partly"];
+        let words: std::collections::HashSet<_> = names
+            .iter()
+            .map(|n| serde_json::from_value::<Ran>(json!(n)).unwrap().words())
+            .collect();
+        assert_eq!(words.len(), names.len());
+        assert!(serde_json::from_value::<Ran>(json!("because it was careful")).is_err());
     }
 
     #[test]

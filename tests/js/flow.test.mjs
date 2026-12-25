@@ -112,9 +112,10 @@ test('steps of one kind in a row merge; steps of different kinds do not', () => 
   const m = flow([
     prompt(0, 'go'),
     call(2, 'r1'),
-    ...tool(3, 4, 'g1', 'Grep', { pattern: 'x' }, { rq: 'r1' }),
-    ...tool(5, 6, 'g2', 'Glob', { pattern: '*.rs' }, { rq: 'r1' }),
-    ...tool(7, 8, 'r', 'Read', { file_path: '/a/b/c.rs' }, { rq: 'r1' }),
+    // No request logged for them: calls one response asked for together would stand in a frame.
+    ...tool(3, 4, 'g1', 'Grep', { pattern: 'x' }),
+    ...tool(5, 6, 'g2', 'Glob', { pattern: '*.rs' }),
+    ...tool(7, 8, 'r', 'Read', { file_path: '/a/b/c.rs' }),
   ]);
   assert.equal(shape(m.root), 'prompt > model > tool×2 > tool');
   assert.equal(blocks(m.root)[2].view.title, 'Search files');
@@ -151,8 +152,8 @@ test('a hidden prompt says how to log it; a slash command names itself', () => {
 test('a question to you is a block of its own, with the question', () => {
   const m = flow([
     prompt(0, 'plan it'), call(2, 'r1'),
-    ...tool(3, 9, 'q1', 'AskUserQuestion', {}, { rq: 'r1', input: { questions: [{ question: 'Which database?' }, { question: 'Keep the cache?' }] } }),
-    ...tool(10, 11, 'q2', 'ExitPlanMode', {}, { rq: 'r1', input: { plan: 'Step 1: migrate' } }),
+    ...tool(3, 9, 'q1', 'AskUserQuestion', {}, { input: { questions: [{ question: 'Which database?' }, { question: 'Keep the cache?' }] } }),
+    ...tool(10, 11, 'q2', 'ExitPlanMode', {}, { input: { plan: 'Step 1: migrate' } }),
   ]);
   assert.equal(shape(m.root), 'prompt > model > ask > ask');
   const [, , q, plan] = blocks(m.root);
@@ -186,8 +187,8 @@ test('a tool call logged only by its result starts its duration before it', () =
 test('a failed or rejected tool call marks its block', () => {
   const m = flow([
     prompt(0, 'go'), call(2, 'r1'),
-    ...tool(3, 4, 'b1', 'Bash', { full_command: 'false' }, { rq: 'r1', ok: false }),
-    ...tool(5, 6, 'b2', 'Bash', { full_command: 'true' }, { rq: 'r1' }),
+    ...tool(3, 4, 'b1', 'Bash', { full_command: 'false' }, { ok: false }),
+    ...tool(5, 6, 'b2', 'Bash', { full_command: 'true' }),
     call(8, 'r2'),
     log('tool_decision', { request_id: 'r2', tool_use_id: 'w3', tool_name: 'Write', decision: 'reject', tool_parameters: '{"file_path":"/etc/hosts"}' }, { ts: T(9) }),
   ]);
@@ -294,7 +295,9 @@ test('a prompt logged as prompt_text, and /quit without a command source, read a
 });
 
 test('a block lists at most 30 of its calls', () => {
-  const m = flow([prompt(0, 'go'), call(1, 'r1'), ...Array.from({ length: 35 }, (_, i) => tool(2 + i, 2.5 + i, 'b' + i, 'Bash', { full_command: 'echo ' + i }, { rq: 'r1' })).flat()]);
+  // Each asked for by a response of its own: what one response asked for together would stand in a frame.
+  const m = flow([prompt(0, 'go'), ...Array.from({ length: 35 }, (_, i) => [call(1.5 + i, 'r' + i, { dur: 0.4 }), ...tool(1.6 + i, 1.9 + i, 'b' + i, 'Bash', { full_command: 'echo ' + i }, { rq: 'r' + i })]).flat()]);
+  assert.equal(shape(m.root), 'prompt > model×35 > tool×35');
   const term = blocks(m.root)[2];
   assert.equal(term.items.length, 35);
   assert.equal(term.view.detail.length, 31);

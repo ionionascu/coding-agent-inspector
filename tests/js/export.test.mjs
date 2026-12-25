@@ -118,6 +118,21 @@ function claudeSession() {
 const calls = out => out.items.filter(i => i.type === 'model_call');
 const callOf = (out, n) => calls(out).find(c => c.call === n);
 
+test('a model call whose tool calls ran one after another, though asked for together, says so', () => {
+  const run = (id, from, to) => [cc('tool_decision', { tool_use_id: id, tool_name: 'Bash', request_id: 'rq-rb1', decision: 'accept', source: 'config' }, T(4) + from),
+    cc('tool_result', { tool_use_id: id, tool_name: 'Bash', request_id: 'rq-rb1', success: 'true', duration_ms: String(to - from) }, T(4) + to)];
+  const of = (...runs) => {
+    const list = ['tu1', 'tu2'].map(id => ({ type: 'tool_use', id, name: 'Bash', input: { command: 'ls' } })), b = body([user('go')], { type: 'create' });
+    const out = exportSession({ dataDir: dataDir({ 'cc-1': [prompt(T(1), 'go'), reqBody('rb1', T(2), b), ended('rb1', T(3)), respBody('rb1', T(3), { summary: { stop_reason: 'tool_use', tool_uses: list } }), ...runs.flat()] },
+      { 'rb1.request.json': b, 'rq-rb1.response.json': { id: 'msg_1', role: 'assistant', stop_reason: 'tool_use', content: list } }), sessionId: 'cc-1' });
+    return JSON.parse(JSON.stringify({ ran: out.items.find(x => x.type === 'model_call').tool_calls_ran ?? null, noted: JSON.stringify(out).includes('tool_calls_ran marks a model call') }));
+  };
+  const iso = ms => new Date(T(4) + ms).toISOString();
+  assert.deepEqual(of(run('tu1', 0, 100), run('tu2', 103, 200)), { noted: true, ran: { how: 'one_at_a_time', asked_for_together: 2,
+    order: [{ tool_use_id: 'tu1', started: iso(0) }, { tool_use_id: 'tu2', started: iso(103), ms_after_all_before_had_ended: 3 }] } });
+  assert.deepEqual(of(run('tu1', 0, 100), run('tu2', 50, 200)), { noted: false, ran: null });
+});
+
 test('a Claude Code session: every request with its responses or the reason it has none, oldest first', () => {
   const { events, bodies } = claudeSession();
   const out = exportSession({ dataDir: dataDir({ 'cc-1': events }, bodies), sessionId: 'cc-1' });
@@ -360,6 +375,16 @@ function codexSession() {
     kid: [cx('codex.websocket_request', { duration_ms: '0', success: 'true' }, T(7), 'kid'), done(T(7.5), 'kid')],
   };
 }
+
+test('that one Codex response asked for the tool calls that ran one after another is marked as inferred', () => {
+  const tool = (id, from, to) => [cx('codex.tool_decision', { call_id: id, tool_name: 'shell', decision: 'approved', source: 'Config' }, T(3) + from),
+    cx('codex.tool_result', { call_id: id, tool_name: 'shell', arguments: '{}', output: 'ok', success: 'true', duration_ms: String(to - from) }, T(3) + to)];
+  const out = exportSession({ dataDir: dataDir({ root: [cx('codex.user_prompt', { prompt: 'go', prompt_length: '2' }, T(1)), cx('codex.websocket_request', { duration_ms: '0', success: 'true' }, T(2)),
+    cx('codex.sse_event', { 'event.kind': 'response.completed', input_token_count: '10', output_token_count: '1' }, T(3)), ...tool('c1', 2, 100), ...tool('c2', 103, 200)] }), sessionId: 'root' });
+  const ran = callOf(out, 1).tool_calls_ran;
+  assert.deepEqual([ran.how, ran.asked_for_together, ran.asked_for_together_inferred], ['one_at_a_time', 2, true]);
+  assert.ok(out.notes.some(n => /tool_calls_ran.*Codex does not log which response asked for a tool call/.test(n)));
+});
 
 test('a Codex session: model, tokens, answer, tool calls with output, interrupted calls and no cost', () => {
   const out = exportSession({ dataDir: dataDir(codexSession()), sessionId: 'root' });

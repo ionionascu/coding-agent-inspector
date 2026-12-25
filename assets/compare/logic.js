@@ -13,7 +13,7 @@ const none = () => 0;
 export function createInspector() {
   return (function (document, window, navigator, localStorage, location, WebSocket, fetch, requestAnimationFrame, setInterval, setTimeout, clearTimeout) {
     /* INSPECTOR LOGIC */
-    return { S, addEvents, buildSession, linkRows, rootThread, agentOf, toolCallers, toolParamsPreview, isStd, SOURCES, Graph, Codex, Flow };
+    return { S, addEvents, buildSession, linkRows, rootThread, agentOf, toolCallers, toolParamsPreview, RAN, ranTitle, ranNote, ranLines, ranWhy, isStd, SOURCES, Graph, Codex, Flow };
   })(nothing(), nothing(), nothing(), nothing(), { hash: '', protocol: 'http:', host: '' }, class { close() {} },
     () => new Promise(() => {}), none, none, none, none);
 }

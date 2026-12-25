@@ -40,7 +40,7 @@ function session(id, { service = 'claude-code', model = 'claude-opus-5-6', promp
   add('user_prompt', { prompt });
   const messages = [{ role: 'user', content: prompt }];
   calls.forEach((c, i) => {
-    const who = c.agent ? { agent_id: c.agent, query_source: 'agent:builtin:Explore' } : c.source ? { query_source: c.source } : {}, tools = c.tools ?? [];
+    const who = c.agent ? { agent_id: c.agent, query_source: c.source ?? 'agent:builtin:Explore' } : c.source ? { query_source: c.source } : {}, tools = c.tools ?? [];
     // `gone`: the request was not captured, only its tool calls.
     if (!c.gone) add('api_request_body', { request_body_id: `b${i}`, ...who }, { model, messages: c.agent ? [{ role: 'user', content: 'Subagent task' }] : messages });
     if (!c.gone) add('api_request', { request_id: `r${i}`, request_body_id: `b${i}`, input_tokens: 1000, output_tokens: 50, cost_usd: 0.01, duration_ms: 700, ...who });
@@ -159,6 +159,7 @@ before(async () => {
   session('lost-7', { prompt: 'Look', at: 5e5, lost: true, calls: [{ text: 'Looking.', tools: ['ls'], stop: 'tool_use' }, { text: 'Seen.' }] });
   session('odd|8', { prompt: 'An odd id', at: 6e5, calls: [{ text: 'Odd.' }] });
   session('gone-9', { prompt: 'Look twice', at: 7e5, calls: [{ text: 'First.', tools: ['ls'], stop: 'tool_use' }, { gone: true, tools: ['cat lost.txt'] }, { text: 'Second.' }, { gone: true, tools: ['echo last'] }] });
+  session('narrow-13', { prompt: 'Look', at: 11e5, calls: [{ agent: 'a2222222222222222', source: 'agent:builtin:general-purpose-reviewer', text: 'Looking.', tools: ['ls', 'pwd'], stop: 'max_tokens' }] });
   codex('codex-6', [20]);
   relayed('relay-10', 8e5, false);
   relayed('mixed-11', 9e5, true);
@@ -234,6 +235,22 @@ test('the first cells describe the sessions, the next ones the requests, refusal
   assert.equal(await page.evaluate(`document.querySelectorAll('#grid img').length`), 0);
 });
 
+test('a request whose tool calls ran one after another says so, before each that waited and in its details', { skip }, async () => {
+  await open('?s=aaaa-1&s=tight-5', 2);
+  const cell = `document.querySelector('[data-column="1"] .chip.ran')?.closest('.cell')`;
+  assert.deepEqual(await page.evaluate(`[document.querySelectorAll('.chip.ran').length, ${cell}.querySelector('.chip.ran').textContent]`), [1, '⇣ one at a time'], 'a request of a single tool call has no mark');
+  await page.evaluate(`document.querySelector('[data-density="roomy"]').click()`);
+  await waitFor(`[...${cell}.querySelectorAll('.tool:not(.res)')].map(t => t.textContent.startsWith('⇣')).join() === 'false,true,true'`, 'the calls that waited');
+  await page.evaluate(`${cell}.click()`);
+  await waitFor(`document.querySelector('#details h3.ran')?.textContent === '⇣ 3 asked for together · ran one at a time'`, 'its details');
+  assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('#details h3.ran ~ ol li')].map(l => l.firstChild.textContent + ' ' + l.childNodes[2].textContent + (/ran first$/.test(l.textContent) ? ', first' : /started .* after .* had ended$/.test(l.textContent) ? ', after' : ''))`), ['Bash ls, first', 'Bash pwd, after', 'Bash id, after']);
+  assert.match(await page.evaluate(`document.getElementById('details').textContent`), /Why they did not run at the same time is not logged/);
+  // The first cell of each session counts them, where a request asked for several.
+  const about = i => page.evaluate(`document.querySelector('.about[data-column="${i}"]').innerText.replace(/\\s+/g, ' ')`);
+  assert.match(await about(1), /Several tools asked for together by 1 request: 1 ran them one at a time/);
+  assert.doesNotMatch(await about(0), /Several tools/);
+});
+
 test('sessions are found by their prompt, added, and removed; at most four', { skip }, async () => {
   await page.send('Page.navigate', { url: `http://127.0.0.1:${port}/` });
   await waitFor(`document.getElementById('grid')?.innerText.includes('Compare 2 to 4 sessions')`);
@@ -299,6 +316,18 @@ test('a click opens all of a request; selected cells are asked about, and asked 
   await waitFor(`document.querySelector('.qa .a')?.textContent.startsWith('Answer 4')`);
   const data = JSON.parse(/<session_data>\n([\s\S]*)\n<\/session_data>/.exec(asked[3].messages[0].content[0].text)[1]);
   assert.deepEqual(data.map(c => [c.whole_session, c.requests.length]), [[true, 3], [true, 2]]);
+});
+
+test('in a narrow column the title line of a cell keeps its checkbox and its marks in view', { skip }, async () => {
+  await screen(1040);
+  await open('?s=narrow-13&s=aaaa-1&s=bbbb-2&s=cccc-3', 4);
+  const c = `document.querySelector('.cell[data-column="0"].sub')`;
+  assert.deepEqual(await page.evaluate(`[...${c}.querySelectorAll('.chip')].map(x => x.classList[1])`), ['sub', 'ran', 'warn']);
+  const inside = await page.evaluate(`(() => { const c = ${c}, r = c.getBoundingClientRect(), of = e => { const b = e.getBoundingClientRect(); return b.left >= r.left && b.right <= r.right && b.width > 8; };
+    return { width: Math.round(r.width), all: [...c.querySelectorAll('.chip, input')].map(of) }; })()`);
+  assert.ok(inside.width <= 260, `a narrow column: ${inside.width}`);
+  assert.deepEqual(inside.all, [true, true, true, true]);
+  await screen(1440);
 });
 
 test('a cell with the least room still holds all it shows', { skip }, async () => {
