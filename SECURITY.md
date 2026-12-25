@@ -14,7 +14,7 @@ With `--proxy`, an agent you point at it sends its model calls to the inspector,
 
 When the inspector was started with `INSPECTOR_ANTHROPIC_API_KEY`, each click on **Explain** in the flow sends one request to the Anthropic API (or `INSPECTOR_ANTHROPIC_BASE_URL`), or, for a block too long for one, one per part, at most 8. It holds the commands you picked, with their output, which can include secrets the commands printed, and their context: your prompt before them, the agent's text and the agent's name, version and OS. See [Explain terminal commands](docs/configuration.md#explain-terminal-commands). The page sends nothing without a click, answers are not stored, and the key stays in the server process. A program on your computer can also ask, without a click: see [Network exposure](#network-exposure).
 
-`session-compare`, a program of its own ([Compare sessions](docs/compare.md)), only reads the capture. Started with the same key, it sends a question only when you ask one: the captured content of the cells you selected (prompts, answers, thinking, tool inputs and results), which can include source code and secrets, with your question and the answers before it.
+`session-compare`, a program of its own in the same download ([Compare sessions](docs/compare.md)), only reads the capture. Started with the same key, it sends a question only when you ask one: the captured content of the cells you selected (prompts, answers, thinking, tool inputs and results), which can include source code and secrets, with your question and the answers before it.
 
 ## What it stores
 

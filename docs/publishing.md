@@ -32,7 +32,7 @@ The catch-all in `.github/CODEOWNERS` includes the workflows and CODEOWNERS itse
    git push origin refs/tags/v0.1.0-alpha.9
    ```
 
-3. Open **Actions → Release**. The workflow checks that you created a protected tag, that the tagged commit is on `main`, and that the tag equals `v` plus the Cargo version. It reruns CI at that commit. Review the run, the five native build results and their downloadable archives, then approve **Review deployments → release**. Only the draft job receives a token with repository write permission. It holds no Apple credentials and signs nothing. It creates a **draft** release with the Windows and Linux archives and their `SHA256SUMS`, without the macOS archive. Alpha, beta and other prerelease versions get GitHub's **Pre-release** label. The tested, unsigned macOS archive stays in the run's `binary-aarch64-apple-darwin` artifact for seven days. A failed build or a rejected deployment creates no draft. If a failure leaves a draft behind, inspect and discard it before retrying the job for the same tag.
+3. Open **Actions → Release**. The workflow checks that you created a protected tag, that the tagged commit is on `main`, and that the tag equals `v` plus the Cargo version. It reruns CI at that commit. Review the run, the five native build results and their downloadable archives (each holds the inspector and `session-compare`, and was unpacked and tried), then approve **Review deployments → release**. Only the draft job receives a token with repository write permission. It holds no Apple credentials and signs nothing. It creates a **draft** release with the Windows and Linux archives and their `SHA256SUMS`, without the macOS archive. Alpha, beta and other prerelease versions get GitHub's **Pre-release** label. The tested, unsigned macOS archive stays in the run's `binary-aarch64-apple-darwin` artifact for seven days. A failed build or a rejected deployment creates no draft. If a failure leaves a draft behind, inspect and discard it before retrying the job for the same tag.
 4. On your Mac, sign and notarize that tested macOS archive, add it to the draft and replace `SHA256SUMS` with checksums of all five archives. See [macOS signing](#macos-signing) for the credentials. Run this in Bash from a clean checkout of the tag:
 
    ```bash
@@ -49,7 +49,7 @@ The catch-all in `.github/CODEOWNERS` includes the workflows and CODEOWNERS itse
    gh release upload "$tag" --repo "$repo" --clobber "$archive" SHA256SUMS
    ```
 
-   `prepare-macos.sh` signs the executable in a temporary keychain, submits a ZIP of it to Apple and repacks the archive only after Apple accepts it. Otherwise it leaves the archive untouched and fails.
+   `prepare-macos.sh` signs both executables, the inspector and `session-compare`, in a temporary keychain, submits a ZIP of them to Apple and repacks the archive only after Apple accepts it. Otherwise it leaves the archive untouched and fails.
 5. Check the draft for all five archives and `SHA256SUMS`, edit its notes (say how the macOS download was signed and notarized), then publish it with `gh release edit "$tag" --repo "$repo" --draft=false`. Release immutability fixes the assets once published, so fixes get a new version and tag. [GitHub CLI release behavior](https://cli.github.com/manual/gh_release_create).
 
 ## macOS signing
@@ -75,15 +75,17 @@ Run the following in Bash. The compiler flags replace the home and checkout pref
 ```bash
 set -euo pipefail
 target=aarch64-apple-darwin
-binary="target/$target/release/coding-agent-inspector"
+programs=(coding-agent-inspector session-compare)
 CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~"$'\x1f'"--remap-path-prefix=$(pwd -P)=." \
   cargo +stable build --locked --release --target "$target"
-bash .github/release/sign-macos.sh "$binary" "$IDENTITY_P12"
+for program in "${programs[@]}"; do
+  bash .github/release/sign-macos.sh "target/$target/release/$program" "$IDENTITY_P12"
+done
 unset P12_PASSWORD
 python3 .github/release/package.py "$target"
 ```
 
-The packager writes and verifies `root:wheel` (UID and GID zero) on every macOS tar entry. Check the signed executable inside the final archive for local paths and generate the checksum from those exact bytes.
+The packager writes and verifies `root:wheel` (UID and GID zero) on every macOS tar entry. Check the signed executables inside the final archive for local paths and generate the checksum from those exact bytes.
 
 ```bash
 tag=$(git describe --tags --exact-match HEAD)
@@ -91,10 +93,12 @@ archive="coding-agent-inspector-$tag-$target.tar.gz"
 python3 - "target/dist/$archive" <<'PY'
 import os, pathlib, sys, tarfile
 with tarfile.open(sys.argv[1]) as archive:
-    binary = archive.extractfile("coding-agent-inspector/coding-agent-inspector").read()
-for path in (pathlib.Path.home(), pathlib.Path.cwd()):
-    if os.fsencode(str(path) + "/") in binary:
-        raise SystemExit(f"Local path found in packaged executable: {path}")
+    binaries = {name: archive.extractfile(f"coding-agent-inspector/{name}").read()
+                for name in ("coding-agent-inspector", "session-compare")}
+for name, binary in binaries.items():
+    for path in (pathlib.Path.home(), pathlib.Path.cwd()):
+        if os.fsencode(str(path) + "/") in binary:
+            raise SystemExit(f"Local path found in {name}: {path}")
 PY
 (cd target/dist && shasum -a 256 "$archive" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
 ```

@@ -11,6 +11,8 @@ By **Ion Ionascu** · [GitHub](https://github.com/ionionascu) · [LinkedIn](http
 - **For researchers:** reconstruct each model interaction whole, follow delegation across parallel subagents, see which actions were approved, rejected or blocked by auto mode's reviewer, trace where the URLs, paths and tokens an action used came from, investigate unexpected behavior such as refusals, fallbacks and dropped responses, and export sessions as JSON timelines to review or compare runs.
 Give it an Anthropic API key, and it can also ask Claude what a terminal command the agent ran does, and whether it looks harmful.
 
+Every download also holds [**Session Compare**](#compare-sessions), which puts two to four captured sessions side by side and answers your questions about them.
+
 ![Demo: a Claude Code session that starts two subagents in parallel streams into the inspector live and builds a graph of the agent, its model, tools and subagents. Then its flow, from top to bottom, where Claude Haiku explains the command that ran the tests, and its list of rows.](docs/images/demo.gif)
 
 ## Quick start
@@ -46,6 +48,24 @@ Give Claude a prompt and its session appears in the page. For Codex, run `~/codi
 
 The [UI guide](docs/ui-guide.md) explains each view.
 
+## Compare sessions
+
+Which model or agent handled a task better, and where did they part ways? `session-compare` shows two to four captured sessions side by side: a column per session, a row per model request.
+
+<a href="docs/images/session-compare.png"><img src="docs/images/session-compare.png" width="820" alt="Session Compare with three sessions given the same prompt, side by side: Claude Code with Opus 5.6, Claude Code with Haiku 5.5 and Codex with gpt-6-sol. The first cell of each column sums up its requests, tool calls, tokens, cost, time and failures, and each row below holds one model request of each, with its tool calls and their results."></a>
+
+**Ask about what you see.** With an Anthropic API key, tick any cells, a row or whole sessions, and ask Claude Haiku what differs, or a question of your own. Then ask on.
+
+<a href="docs/images/session-compare-ask.png"><img src="docs/images/session-compare-ask.png" width="820" alt="Three whole sessions ticked in Session Compare, with its question panel enlarged. Asked which of them saw its new test fail before fixing the bug, Claude Haiku answers that sessions A and C did and B did not. Asked whether B's test would have caught the bug, it says yes in principle, inferred from the logic rather than observed."></a>
+
+It comes in the same download as the inspector and reads the sessions the inspector captured. In another terminal:
+
+```sh
+cd ~/coding-agent-inspector && ./session-compare     # then open http://127.0.0.1:7071 and search for your sessions
+```
+
+To ask questions, start it with your key: `INSPECTOR_ANTHROPIC_API_KEY=... ./session-compare`. Asking sends the captured content of the cells you ticked to the Anthropic API, billed to that key; nothing is sent until you ask. An answer can be wrong, so check it against the cells. See [Compare sessions](docs/compare.md) for Windows, the options and how to read the page.
+
 ## Why use it
 
 The agents already export OpenTelemetry, and a collector with Grafana can chart it. The inspector reads the same events and puts each session back together:
@@ -56,10 +76,10 @@ The agents already export OpenTelemetry, and a collector with Grafana can chart 
 - **Who decided what.** Each tool call shows whether it was approved or rejected, and a call that Claude Code's auto-mode reviewer refused says so, with the rule it cited. When a hook or permission decision rewrote a call's input, the inspector shows what ran beside what the model asked for.
 - **Where an action may have been copied from.** For prompt-injection research in Claude Code sessions: when a command, file write, fetch or MCP call uses a URL, path or token that appeared word for word in a web page, an MCP result or another agent's message its model had, and in none of your prompts, the row is marked **copied** and names that source, and the flow draws an arrow back to it. Fixed rules, no model, and evidence of copying, not of cause: a paraphrase leaves no match, and a literal overlap can be harmless. A check that could not read all it needed (a body not captured, a response stream with a gap in its block indices) says so instead of finding nothing, and copies past what a list shows are still counted by origin. See [Provenance](docs/ui-guide.md#provenance).
 - **Ask what a command did.** Optional: start the inspector with an Anthropic API key, and the flow's **Explain** button asks Claude Haiku what a terminal command (or a run of them) does, and whether the agent looks to be up to something harmful, such as escaping a sandbox. See [Explain terminal commands](docs/configuration.md#explain-terminal-commands).
-- **Compare sessions side by side.** A second program, `session-compare`, shows two to four sessions as columns with a row per model request: the same prompt with another model or another agent, or two prompts with the same one. Where no cost was logged, as with Codex, it estimates one from public list prices. With an Anthropic API key you can ask Claude Haiku what differs. It runs from a source checkout. See [Compare sessions](docs/compare.md).
+- **Compare sessions side by side.** A second program in the same download, `session-compare`, shows two to four sessions as columns with a row per model request: the same prompt with another model or another agent, or two prompts with the same one. Where no cost was logged, as with Codex, it estimates one from public list prices. With an Anthropic API key you can ask Claude Haiku what differs. See [Compare sessions](#compare-sessions).
 - **Take a session elsewhere.** A script exports a captured session as a JSON timeline of its model calls, with each tool call's provenance (with its counts by origin and how complete the check was), for example to have another model review how the agent behaved or to compare two runs. See [Export a session](docs/ui-guide.md#export-a-session).
 - **Record the calls themselves.** Optional: with `--proxy`, an agent sends its model calls through the inspector, which passes them on unchanged and keeps a copy. That shows Codex's request and response bodies, how a stream really ended, and agents that have no telemetry (Anthropic Messages, OpenAI Responses and Chat Completions). Where telemetry has the same call, the two are joined into one row. See [Proxy mode](docs/proxy.md).
-- **Nothing to set up.** One executable, a launcher script and a browser tab. No collector, database or dashboards.
+- **Nothing to set up.** An executable, a launcher script and a browser tab. No collector, database or dashboards.
 
 ## Supported agents
 
@@ -77,7 +97,7 @@ The inspector runs on your own computer and sends nothing anywhere; the agent st
 - [Configuration](docs/configuration.md): the launchers, manual setup, capturing every session
 - [Proxy mode](docs/proxy.md): record the model calls themselves, also of your own agents
 - [UI guide](docs/ui-guide.md): the session list, the graph and the flow, with screenshots
-- [Compare sessions](docs/compare.md): two to four sessions side by side
+- [Compare sessions](docs/compare.md): two to four sessions side by side, and questions about them
 - [Limitations](docs/limitations.md): what isn't captured, Codex differences, supported versions
 - [Security and privacy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 

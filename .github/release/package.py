@@ -5,12 +5,17 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
 
 import macos_archive
 
+# The programs of a download. The first gives the archive and its folder their name.
+PROGRAMS = ["coding-agent-inspector", "session-compare"]
 # The newest glibc a -linux-gnu download may need: docs/install.md promises it runs from here on.
 GLIBC_FLOOR = (2, 34)
 PT_INTERP = 3
@@ -102,18 +107,18 @@ def ship_markdown(name, folder, repository, version, shipped):
 
 
 def smoke_test(folder, project, version, windows):
-    name = "coding-agent-inspector"
-    binary = folder / (name + ".exe" if windows else name)
+    binaries = [folder / (name + (".exe" if windows else "")) for name in PROGRAMS]
     ext = ".cmd" if windows else ".sh"
     launcher = folder / ("claude-with-inspector" + ext)
     codex_launcher = folder / ("codex-with-inspector" + ext)
-    expected = {binary.name, launcher.name, codex_launcher.name, "LICENSE", "README.md", "CONTRIBUTING.md",
-                "SECURITY.md", "THIRD-PARTY.txt"}
+    expected = {*(binary.name for binary in binaries), launcher.name, codex_launcher.name, "LICENSE", "README.md",
+                "CONTRIBUTING.md", "SECURITY.md", "THIRD-PARTY.txt"}
     contents = {entry.name for entry in folder.iterdir()}
     assert contents == expected, f"missing: {expected - contents}, unexpected: {contents - expected}"
     for document in folder.glob("*.md"):
         check_local_links(document)
-    assert subprocess.check_output([binary, "--version"], text=True).strip() == f"{name} {version}"
+    for name, binary in zip(PROGRAMS, binaries):
+        assert subprocess.check_output([binary, "--version"], text=True).strip() == f"{name} {version}"
 
     # Launch from a separate project, like a user would. Use a stand-in for Claude
     # so this can check argument forwarding and capture paths without an account.
@@ -156,6 +161,7 @@ def smoke_test(folder, project, version, windows):
     assert subprocess.run(args, env=taken, cwd=project, capture_output=True).returncode == 1
     assert raw.is_dir()
     smoke_test_codex(codex_launcher, project, env, windows)
+    smoke_test_compare(binaries[1], folder)
 
 
 def smoke_test_codex(launcher, project, env, windows):
@@ -192,26 +198,62 @@ def smoke_test_codex(launcher, project, env, windows):
     assert (f'"openai_base_url=\\"{url}\\""' if windows else f'openai_base_url="{url}"') in out, out
 
 
+def smoke_test_compare(binary, folder):
+    """session-compare serves its page, and the sessions under `data` in the folder it is started from."""
+    events = folder / "data" / "events"
+    events.mkdir(parents=True, exist_ok=True)
+    call = {"kind": "log", "name": "api_request", "ts_ms": 1_800_000_000_000, "received_ms": 1, "session_id": "smoke-test",
+            "attrs": {"model": "claude-test", "request_id": "r1"}, "resource": {"service.name": "claude-code"}}
+    (events / "smoke-test.jsonl").write_text(json.dumps(call) + "\n", encoding="utf-8")
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+
+    def get(path):
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as response:
+            return response.read().decode("utf-8")
+
+    server = subprocess.Popen([binary, "--port", str(port)], cwd=folder)
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            assert server.poll() is None, f"{binary.name} ended with {server.returncode}"
+            try:
+                page = get("/")
+                break
+            except OSError:
+                assert time.monotonic() < deadline, f"{binary.name} did not start"
+                time.sleep(0.1)
+        assert "<title>Session Compare</title>" in page, page
+        for file in re.findall(r'(?:src|href)="([^":]+)"', page):
+            assert get("/" + file), f"{file} is empty"
+        sessions = json.loads(get("/api/sessions"))["sessions"]
+        assert [session["id"] for session in sessions] == ["smoke-test"], sessions
+    finally:
+        server.terminate()
+        server.wait(timeout=30)
+
+
 def main(target):
-    name = "coding-agent-inspector"
+    name = PROGRAMS[0]
     metadata = subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"])
     package = json.loads(metadata)["packages"][0]
     version = package["version"]
     repository = package["repository"]
     windows = os.name == "nt"
-    binary = name + (".exe" if windows else "")
     ext = ".cmd" if windows else ".sh"
     launchers = ["claude-with-inspector" + ext, "codex-with-inspector" + ext]
     check_notices_cover(target)
-    built = Path("target") / target / "release" / binary
-    check_linux_binary(built, target)
+    built = [Path("target") / target / "release" / (program + (".exe" if windows else "")) for program in PROGRAMS]
+    for binary in built:
+        check_linux_binary(binary, target)
     dist = Path("target/dist").resolve()
     dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="inspector download ") as tmp:
         root = Path(tmp).resolve()
         folder = root / "stage" / name
         folder.mkdir(parents=True)
-        files = [built, *map(Path, launchers), Path("LICENSE"), Path("target/notices/THIRD-PARTY.txt")]
+        files = [*built, *map(Path, launchers), Path("LICENSE"), Path("target/notices/THIRD-PARTY.txt")]
         documents = ["README.md", "CONTRIBUTING.md", "SECURITY.md"]
         shipped = {source.name for source in files} | set(documents)
         for source in files:

@@ -132,7 +132,9 @@ Codex sessions are shown the same way as Claude Code's: the same rows, details a
 
 ## Compare sessions
 
-`session-compare` is a program of its own that shows two to four captured sessions side by side, a row per model request. See [Compare sessions](compare.md).
+`session-compare` is a program of its own, in the same download, that shows two to four captured sessions side by side, a row per model request. Start it from the folder you start the inspector from, and open <http://127.0.0.1:7071>. With an Anthropic API key you can ask a Claude model about the cells you select. See [Compare sessions](compare.md).
+
+[![Session Compare with three sessions given the same prompt, side by side: Claude Code with Opus 5.6, Claude Code with Haiku 5.5 and Codex with gpt-6-sol. The first cell of each column sums up its requests, tool calls, tokens, cost, time and failures, and each row below holds one model request of each, with its tool calls and their results.](images/session-compare.png)](compare.md)
 
 ## Export a session
 

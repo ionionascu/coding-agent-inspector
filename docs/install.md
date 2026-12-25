@@ -4,7 +4,7 @@ You need a browser, two terminals, and the agent you want to watch. Use the late
 
 ## Download a release
 
-Open the [official GitHub Releases page](https://github.com/ionionascu/coding-agent-inspector/releases). Choose the newest published version, including a **Pre-release** if you want the latest alpha. Under **Assets**, download **SHA256SUMS** and the archive for your computer into a new folder named `inspector` in Downloads. The executable and launchers are inside the archive. If the release list is empty, or no archive fits your computer, [build from source](#build-from-source).
+Open the [official GitHub Releases page](https://github.com/ionionascu/coding-agent-inspector/releases). Choose the newest published version, including a **Pre-release** if you want the latest alpha. Under **Assets**, download **SHA256SUMS** and the archive for your computer into a new folder named `inspector` in Downloads. The inspector, [`session-compare`](compare.md) and the launchers are inside the archive. If the release list is empty, or no archive fits your computer, [build from source](#build-from-source).
 
 | Computer | Choose the asset ending in |
 | --- | --- |
@@ -38,7 +38,7 @@ On a Mac, **Apple menu → About This Mac** shows the chip or processor. On Linu
 
 2. Run the three lines of the [quick start](../README.md#quick-start). They extract the inspector into `coding-agent-inspector` in your home folder and start it from there; leave that terminal running. In a **second terminal**, change into the project you want the agent to work on, then run the launcher by its full path, as shown. It keeps the agent in your project directory.
 
-**On macOS**, the release workflow signs the executable with Developer ID and submits it to Apple for notarization. Connect to the internet on first launch so Gatekeeper can retrieve the ticket. Start the inspector and launcher from Terminal as shown. The download is a command-line tool, not an app, so double-clicking it in Finder shows an "Apple could not verify" warning even though it is notarized. Earlier releases and development CI downloads can still trigger an unidentified-developer warning. [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445).
+**On macOS**, the maintainer signs both executables, the inspector and `session-compare`, with Developer ID and has Apple notarize them before a release is published. Connect to the internet on the first launch of each so Gatekeeper can retrieve the ticket. Start the inspector and launcher from Terminal as shown. The download is a command-line tool, not an app, so double-clicking it in Finder shows an "Apple could not verify" warning even though it is notarized. Earlier releases and development CI downloads can still trigger an unidentified-developer warning. [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445).
 
 ## Windows
 
@@ -58,7 +58,7 @@ On a Mac, **Apple menu → About This Mac** shows the chip or processor. On Linu
    .\coding-agent-inspector.exe
    ```
 
-   The executable has no Windows publisher signature. SmartScreen may warn about the download, and Smart App Control or your organization’s policy may block it. If blocked, use a locally permitted [build from source](#build-from-source) or ask your administrator for an approved build. [Microsoft’s Smart App Control guide](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions).
+   The executables have no Windows publisher signature. SmartScreen may warn about the download, and Smart App Control or your organization’s policy may block it. If blocked, use a locally permitted [build from source](#build-from-source) or ask your administrator for an approved build. [Microsoft’s Smart App Control guide](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions).
 
 3. Open <http://127.0.0.1:7070> in your browser. Open a **second PowerShell window** in the project you want to work on and run the included launcher by its full path. For Codex, run `& "$HOME/coding-agent-inspector/codex-with-inspector.cmd"` instead.
 
@@ -72,9 +72,23 @@ Give Claude a prompt such as `Reply with the word hello.` A session should appea
 
 The launcher enables full prompt, response and tool-detail capture for that one process. The commands above keep it under `coding-agent-inspector/data` in your home folder; see [SECURITY.md](../SECURITY.md) for what it holds. Exit the launched session to stop writing raw body files. Then press **Ctrl+C** in the inspector terminal to finish pending writes and stop the server. To use it again, start the inspector from the same folder and launch the agent in a second terminal. To capture every session without the launcher, see [Configuration](configuration.md#enable-it-for-every-claude-code-session).
 
+## Compare two sessions
+
+Once you have captured two sessions or more, start `session-compare` from the same folder as the inspector, which can keep running:
+
+```sh
+cd "$HOME/coding-agent-inspector" && ./session-compare               # macOS or Linux
+```
+
+```powershell
+Set-Location "$HOME/coding-agent-inspector"; .\session-compare.exe   # Windows PowerShell
+```
+
+Open <http://127.0.0.1:7071> and search for the sessions to put side by side. [Compare sessions](compare.md) explains the page and how to ask a Claude model about it.
+
 ## Build from source
 
-Build the inspector yourself if no release fits your computer, your system blocks the downloaded executable, or you want the latest code. These steps assume nothing is installed yet. The UI is embedded in the binary, so the build produces a single executable.
+Build the inspector yourself if no release fits your computer, your system blocks the downloaded executable, or you want the latest code. These steps assume nothing is installed yet. The pages are embedded in the binaries, so the build produces two executables that need no other files: the inspector and `session-compare`.
 
 ### 1. Install Git and Rust
 
@@ -153,11 +167,11 @@ Open <http://127.0.0.1:7070>. In a **second terminal**, change into the project 
 & "$HOME/coding-agent-inspector-src/claude-with-inspector.cmd"         # Windows PowerShell
 ```
 
-Then continue with [See your first call](#see-your-first-call). Captured data goes to `data/` in the source folder, which Git ignores. For server options, see [Configuration](configuration.md#server-options).
+Then continue with [See your first call](#see-your-first-call). Captured data goes to `data/` in the source folder, which Git ignores. To [compare sessions](compare.md), run `./target/release/session-compare` (`.\target\release\session-compare.exe` on Windows) from the same folder. For server options, see [Configuration](configuration.md#server-options).
 
 ### Update a source build
 
-Stop the inspector with **Ctrl+C** first (Windows can't replace a running executable), then fetch the latest code, rebuild and start it again:
+Stop the inspector and `session-compare` with **Ctrl+C** first (Windows can't replace a running executable), then fetch the latest code, rebuild and start it again:
 
 ```sh
 cd "$HOME/coding-agent-inspector-src"

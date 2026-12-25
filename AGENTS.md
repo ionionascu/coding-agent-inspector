@@ -153,6 +153,7 @@ Never show an inference as a fact, anywhere: show what was not logged as unknown
 ## Launchers and releases
 
 - Keep an agent's two launchers alike (`*-with-inspector.sh` and `.cmd`), with the line ends `.gitattributes` sets. The `.sh` ones pass `shellcheck`. They send model calls through the proxy only when `INSPECTOR_PROXY` is set.
+- Each archive ships both programs, the inspector and `session-compare`, with one checksum. `PROGRAMS` in `.github/release/package.py` names them: it checks each one's libc and version, and starts `session-compare` from the unpacked download on a stored session. `prepare-macos.sh` signs and notarizes both.
 - A new file a program embeds or an archive ships goes into `include` in `Cargo.toml` and, for the archives, `.github/release/package.py`, which also tests each download.
 - The release workflow holds no signing credentials, signs nothing and only drafts a release: the maintainer signs and notarizes the macOS archive locally ([docs/publishing.md](docs/publishing.md), checked by `tests/release/macos.sh`). Never tag, publish, sign or change repository settings yourself.
 - In workflows, pin each action to a commit with its version in a comment, and keep `permissions` as narrow as the job needs. A new dependency's license must be one `about.toml` accepts: CI builds the third-party notices from it.
