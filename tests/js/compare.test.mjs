@@ -102,6 +102,55 @@ test('tool calls say how they ended', () => {
   assert.deepEqual([c.totals.rejected, c.totals.failed], [1, 1]);
 });
 
+test('tool calls one response asked for together that ran one after another say so, in their order', () => {
+  const run = (id, from, to) => [log('tool_decision', { tool_use_id: id, tool_name: 'Bash', request_id: 'r1', decision: 'accept', source: 'config' }, { ts: T(1) + from }),
+    log('tool_result', { tool_use_id: id, tool_name: 'Bash', request_id: 'r1', success: 'true', duration_ms: to - from, tool_input: JSON.stringify({ command: 'echo ' + id }) }, { ts: T(1) + to })];
+  const of = (...runs) => calls(column([prompt(1, 'go'), ...call(1, 1, { tools: [{ id: 'a', name: 'Bash' }, { id: 'b', name: 'Bash' }], stop: 'tool_use' }), ...runs.flat()]))[0];
+  reset();
+  const apart = of(run('a', 900, 1000), run('b', 1005, 1100));
+  assert.deepEqual([apart.ran.n, apart.ran.kind, apart.ran.short], [2, 'one', 'one at a time']);
+  assert.deepEqual([apart.ran.title, apart.ran.note], ['⇣ 2 asked for together · ran one at a time', 'One response asked for 2 tool calls together. They ran one at a time.']);
+  // Each call is told by what it ran and when, as the inspector's own details tell it.
+  assert.deepEqual(apart.ran.lines.map(l => [l.name, l.what]), [['Bash', 'echo a'], ['Bash', 'echo b']]);
+  assert.match(apart.ran.lines[0].when, /\d.* · took 100ms · ran first$/);
+  assert.match(apart.ran.lines[1].when, /\d.* · took 95ms · started 5ms after the one before it had ended$/);
+  assert.match(apart.ran.why, /Why they did not run at the same time is not logged/);
+  assert.deepEqual(apart.tools.map(t => [t.id, t.after]), [['a', false], ['b', true]]);
+  reset();
+  const beside = of(run('a', 900, 1000), run('b', 905, 1100));
+  assert.deepEqual([beside.ran, beside.tools.map(t => t.after)], [null, [false, false]], 'at the same time: nothing to say');
+});
+
+// Requests that each asked for two tool calls, `[from, to]` ms after they were sent (null: no run logged).
+const twos = (...pairs) => pairs.flatMap((runs, i) => {
+  const n = i + 1, t = n * 10;
+  return [...call(n, t, { tools: ['a', 'b'].map(x => ({ id: x + n, name: 'Bash' })), stop: 'tool_use' }), ...runs.flatMap((r, k) => (r ? [
+    log('tool_decision', { tool_use_id: 'ab'[k] + n, tool_name: 'Bash', request_id: 'r' + n, decision: 'accept', source: 'config' }, { ts: T(t) + r[0] }),
+    log('tool_result', { tool_use_id: 'ab'[k] + n, tool_name: 'Bash', request_id: 'r' + n, success: 'true', duration_ms: r[1] - r[0] }, { ts: T(t) + r[1] })] : []))];
+});
+const APART = [[900, 1000], [1005, 1100]], BESIDE = [[900, 1000], [905, 1100]];
+
+test('a session counts its requests for several tool calls by how those ran, unknown ones too', () => {
+  reset();
+  const c = column([prompt(1, 'go'), ...twos(APART, BESIDE, APART, [null, null]), ...call(9, 90, { tools: [{ id: 'z', name: 'Bash' }] })]);
+  assert.deepEqual({ ...c.totals.several }, { one: 2, partly: 0, together: 1, unknown: 1, likely: false });
+});
+
+test('a question says of a request that its tool calls ran one after another, and of each that it waited', () => {
+  reset();
+  const c = column([prompt(1, 'go'), ...twos(APART, BESIDE)]), [apart, beside] = asked(c, 0, [], true).calls;
+  assert.deepEqual([apart.ran, apart.tools.map(t => t.waited)], ['one', [undefined, true]]);
+  assert.deepEqual(['ran' in beside, beside.tools.some(t => 'waited' in t)], [false, false]);
+  // Codex logs no link between a response and its tools: the word says so.
+  reset();
+  let ns = 1;
+  const cx = (name, a, ms) => ({ ...log(name, { 'event.name': name, 'conversation.id': 'c1', model: 'gpt-t', ...a }, { ts: T(1) + ms, session: 'c1' }), seq: null, time_ns: ns++, resource: { 'service.name': 'codex_cli_rs' } });
+  const tool = (id, from, to) => [cx('codex.tool_decision', { call_id: id, tool_name: 'shell', decision: 'approved' }, from), cx('codex.tool_result', { call_id: id, tool_name: 'shell', arguments: '{}', output: 'ok', success: 'true', duration_ms: String(to - from) }, to)];
+  const x = column([cx('codex.websocket_request', { success: 'true', duration_ms: '0' }, 0), cx('codex.sse_event', { 'event.kind': 'response.completed', input_token_count: '10', output_token_count: '5' }, 500), ...tool('a', 502, 600), ...tool('b', 603, 700)], 'c1');
+  assert.equal(asked(x, 0, [], true).calls[0].ran, 'likely_one');
+  assert.equal(x.totals.several.likely, true);
+});
+
 test('a subagent has its requests named as its own, linked to the call that started it', () => {
   reset();
   const A = 'a1111111111111111', by = { agent_id: A };

@@ -684,6 +684,8 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
   else if (isCodex) notes.push('Codex logs no request or response bodies: a model call shows its model, tokens, the text the agent answered and the tool calls it made (with their arguments and output). Codex logs no cost.');
   else if (agent.cls === 'claude' || !s.capture) notes.push('Thinking text is redacted by Claude Code: thinking blocks are kept only as markers.');
   notes.push('Tool results reach the model in the next request of the same agent (tool_result blocks); tool_calls under each call tell how each requested tool ran.');
+  if (s.rows.some(r => r.type === 'api' && r.ran)) notes.push('tool_calls_ran marks a model call that asked for several tool calls together which then ran one after another, wholly or partly, by their logged start and end. Why is not logged.'
+    + (s.rows.some(r => r.type === 'api' && r.ran?.ran.likely) ? ' asked_for_together_inferred: Codex does not log which response asked for a tool call, so that one asked for them all goes by the order of events.' : ''));
   if ([...toolRows.keys()].some(t => t.classifier_verdict)) notes.push('classifier_verdict is what auto mode\'s reviewer (Claude Code\'s permission classifier) answered for a tool call, as Claude Code logged it: only "block" is a refusal by the reviewer, with the rule it cited in classifier_category when one was logged (a check that failed partway can also be logged as a block). With "unavailable" or "no_verdict" it gave no usable verdict and Claude Code denied the call for that reason. A call without the field has no logged verdict, which does not say whether it was reviewed.');
   if (streamGaps) notes.push(`${streamGaps} response(s) saved as their event stream have content block indices with a gap (stream_integrity): the inspector found it, neither the API nor Claude Code logged it. Every block observed is in the response; why the indices are discontinuous is not known.`);
   if (calls.some(c => !c.item.request.body_available) && !isCodex) notes.push('Some calls have no request body: raw bodies were not captured for them (OTEL_LOG_RAW_API_BODIES), so only what the events record is shown.');
@@ -858,11 +860,20 @@ export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessage
       type: 'model_call', call: n, time: iso(first.ts_ms), ts_ms: first.ts_ms, seq: first.seq, id: first.id,
       agent: who, query_source: qsrc, captured_by: r.src ?? undefined, possibly_same_call: r.maybe ? true : undefined, ending: end,
       disagreements: r.diff, model, request, outcome, no_response_reason: outcome === 'no_response' ? reason : undefined,
-      outcome_detail: outcome !== 'no_response' ? reason : undefined, responses: [], tool_calls: uniqTools,
+      outcome_detail: outcome !== 'no_response' ? reason : undefined, responses: [], tool_calls: uniqTools, tool_calls_ran: ranApart(r),
     });
     item.responses = responses;   // kept when empty: the reason says why
     return { n, key: r.key, item, who, qsrc, msgs, respMsg, respId, fingerprint, thread: qs.thread, previousMessageId: qs.previous_message_id };
   }
+}
+
+// How the tool calls of a response that asked for several ran, when the page says they ran one after
+// another (ranApart in assets/index.html).
+function ranApart(r) {
+  if (!r.ran) return undefined;
+  const { kind, n, likely, calls } = r.ran.ran;
+  return { how: kind === 'one' ? 'one_at_a_time' : 'partly_one_at_a_time', asked_for_together: n, ...(likely && { asked_for_together_inferred: true }),
+    order: calls.filter(c => c.start != null).map(c => drop({ tool_use_id: c.id, started: iso(c.start), ms_after_all_before_had_ended: c.after ?? undefined })) };
 }
 
 function toolCall(r, isCodex) {

@@ -250,7 +250,8 @@ impl Event {
     /// A light version for the browser list: no raw body, long strings truncated. A Codex tool
     /// result cut this way gets a summary of what the page needs from the whole event. An event
     /// of a terminal command gets what the whole command names (`command_effects`), read with
-    /// the running inspector's rules.
+    /// the running inspector's rules. One whose input is cut off says whether it asks to run in the
+    /// background (`run_in_background`), which stands after the command, so the cut can lose it.
     pub fn lite_json(&self) -> Value {
         let has_payload = self.payload.is_some() || self.payload_ref.is_some();
         let summary = self
@@ -258,6 +259,7 @@ impl Event {
             .clone()
             .or_else(|| crate::codex::tool_summary(self));
         let effects = crate::effects::event_effects(self);
+        let background = self.cut_input_background();
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         let mut truncated = false;
         if let Value::Object(o) = &mut v {
@@ -274,8 +276,23 @@ impl Event {
             if let Some(fx) = effects {
                 o.insert("command_effects".into(), fx);
             }
+            if let Some(b) = background {
+                o.insert("run_in_background".into(), b.into());
+            }
         }
         v
+    }
+
+    /// Whether a terminal command asks to run in the background, when its input is too long to reach
+    /// the browser whole. None for any other event, and for an input that is no JSON object.
+    fn cut_input_background(&self) -> Option<bool> {
+        let input = self.attrs.get("tool_input")?.as_str()?;
+        if input.chars().count() <= PREVIEW_CHARS || !crate::effects::terminal_tool(self) {
+            return None;
+        }
+        let input: Value = serde_json::from_str(input).ok()?;
+        let asks = input.as_object()?.get("run_in_background");
+        Some(asks.is_some_and(|v| v == &Value::Bool(true) || v.as_str() == Some("true")))
     }
 }
 
@@ -1303,6 +1320,36 @@ mod tests {
         assert_eq!(v["attrs"]["short"], "ok");
         // The summary is already compact and is sent as is.
         assert_eq!(v["summary"]["text"].as_str().unwrap().len(), 700);
+    }
+
+    #[test]
+    fn a_command_whose_input_is_cut_says_whether_it_runs_in_the_background() {
+        let of = |tool: &str, input: Value| {
+            let attrs =
+                json!({"event.name": "tool_result", "tool_name": tool, "tool_input": input});
+            from_log(raw_log(attrs), 0).lite_json()
+        };
+        let long = "x".repeat(700);
+        let bash = |more: Value| {
+            let mut input = json!({"command": long});
+            input["run_in_background"] = more;
+            of("Bash", input.to_string().into())["run_in_background"].clone()
+        };
+        assert_eq!(bash(json!(true)), true);
+        assert_eq!(bash(json!("true")), true);
+        assert_eq!(bash(json!(false)), false);
+        let plain = of("Bash", json!({"command": long}).to_string().into());
+        assert_eq!(plain["run_in_background"], false);
+        // Whole, the page reads it itself; another tool has none; and what can't be read says nothing.
+        let whole = json!({"command": "ls", "run_in_background": true}).to_string();
+        let write = json!({"content": long, "run_in_background": true}).to_string();
+        for v in [
+            of("Bash", whole.into()),
+            of("Write", write.into()),
+            of("Bash", long.clone().into()),
+        ] {
+            assert!(v.get("run_in_background").is_none(), "{v}");
+        }
     }
 
     #[test]

@@ -171,6 +171,7 @@ function nameBar(id, i) {
   return h('div', { class: 'name' }, h('b', {}, letter(i)), c && badge(c.agent), c && sourceLabel(c.source), h('span', { class: 't', title: c?.id ?? id }, c ? c.title || c.prompt || c.id : id),
     h('button', { title: 'Remove this session', 'aria-label': `Remove session ${letter(i)}`, onclick: () => remove(id) }, '✕'));
 }
+const SEVERAL = 'Read from the logged times. Why calls did not run at the same time is not logged. Without a captured response, the tool calls that name the same request are taken as asked for together.';
 // `cyber`: whether some session shown has its cyber access captured.
 function about(id, i, same, cyber) {
   const st = S.columns.get(id), c = st?.column;
@@ -182,6 +183,11 @@ function about(id, i, same, cyber) {
   // Beside a session that has it, one without says so: a difference in safeguards must not go unseen.
   if (cyber) row('Cyber access', ...(c.cyber.length ? c.cyber.map(t => h('div', {}, t)) : ['not logged. ', h('span', { class: 'dim' }, cyberUnknown(c))]));
   row('Work', `${plural(t.calls, 'request')}, ${plural(t.tools, 'tool call')}, ${plural(t.prompts, 'prompt')}`);
+  // How often its agent ran one after another what was asked for together. The calls whose times don't tell are
+  // said, so that few marks don't read as calls that ran at the same time.
+  const v = t.several, all = v.one + v.partly + v.together + v.unknown;
+  if (all) row('Several tools', h('span', { title: SEVERAL }, `${v.likely ? 'likely ' : ''}asked for together by ${plural(all, 'request')}: `
+    + [[v.one, 'ran them one at a time'], [v.partly, 'partly one at a time'], [v.together, 'at the same time'], [v.unknown, 'not known']].filter(([n]) => n).map(([n, w]) => `${n} ${w}`).join(', ')));
   row('Tokens', `${fmtTok(t.input + t.output)} total: ${fmtTok(t.input)} in (${fmtTok(t.cached)} cached), ${fmtTok(t.output)} out`);
   row('Cost', ...cost(t));
   row('Time', `${new Date(c.started).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}, ${fmtDur(c.last - c.started)}`);
@@ -222,7 +228,7 @@ function cell(id, column, c, z) {
   return button([c.sub && 'sub', c.side && 'side', look === 'bad' && 'o-bad', look === 'warn' && 'o-warn'].filter(Boolean).join(' '), key, i,
     h('div', { class: 'top' }, c.tag && h('span', { class: 'tag' }, '#' + c.tag), c.sub && h('span', { class: 'chip sub', title: c.sub.task || c.sub.name }, c.sub.name),
       c.purpose && h('span', { class: 'dim' }, c.purpose.replace(/_/g, ' ')), h('span', { class: 'model', title: c.model }, (c.model ?? '').replace(/^claude-/, '')),
-      h('span', { class: 'grow' }), word && h('span', { class: `chip ${look}` }, word), c.stop === 'max_tokens' && h('span', { class: 'chip warn' }, 'max tokens'), check(key)),
+      h('span', { class: 'grow' }), c.ran && h('span', { class: 'chip ran', title: c.ran.note }, `⇣ ${c.ran.short}`), word && h('span', { class: `chip ${look}` }, word), c.stop === 'max_tokens' && h('span', { class: 'chip warn' }, 'max tokens'), check(key)),
     n.notes > 0 && h('div', { class: 'in clamp', vars: { n: n.notes } }, notes),
     // Notes without a line of their own follow the text, where its … tells there is more.
     given && h('div', { class: 'in clamp' + (c.prompts.length ? ' you' : ''), vars: { n: n.given } }, notes && !n.notes ? given + '\n' + notes : given),
@@ -234,7 +240,7 @@ function cell(id, column, c, z) {
 function toolLines(tools, { shown, more, inline, results }) {
   const out = tools.slice(0, shown).flatMap((t, i) => {
     const [word, look] = TOOL_OUTCOMES[t.outcome], code = t.exitCode != null && t.exitCode !== 0 ? ` (exit ${t.exitCode})` : '';
-    return [h('div', { class: 'tool', title: t.what }, inline && h('span', { class: 'dim' }, `${plural(tools.length, 'tool call')}, first: `), h('span', { class: look }, word + code), ' ', h('b', {}, t.name), ' ', (t.subagent ? `→ ${t.subagent.name} ` : '') + t.what.replace(/\s+/g, ' ').slice(0, 300)),
+    return [h('div', { class: 'tool', title: t.what }, inline && h('span', { class: 'dim' }, `${plural(tools.length, 'tool call')}, first: `), t.after && h('span', { class: 'ran', title: 'It started only after another tool call of this request had ended' }, '⇣ '), h('span', { class: look }, word + code), ' ', h('b', {}, t.name), ' ', (t.subagent ? `→ ${t.subagent.name} ` : '') + t.what.replace(/\s+/g, ' ').slice(0, 300)),
       results[i] && h('div', { class: 'tool res' + (look === 'bad' ? ' bad' : '') }, resultOf(t).slice(0, 300))];
   });
   if (more && !inline) out.push(h('div', { class: 'tool dim' }, `+ ${plural(more, 'more tool call')}`));
@@ -332,7 +338,7 @@ async function renderDetails(key, name) {
   if (!key || split(key)[1] === ABOUT) { box.replaceChildren(); return; }
   box.replaceChildren(h('p', { class: 'dim' }, 'Reading…'));
   let kids;
-  try { const v = (await api('/api/details', { cells: [request(key)] })).cells[0]; kids = v.requests.length ? detail(v.requests[0], cellOf(key)?.differs) : detailEnd(v); }
+  try { const v = (await api('/api/details', { cells: [request(key)] })).cells[0]; kids = v.requests.length ? detail(v.requests[0], cellOf(key)) : detailEnd(v); }
   catch (e) { kids = [h('p', { class: 'bad' }, e.message)]; }
   if (detailsFor === what) box.replaceChildren(...(name ? [h('h2', {}, name)] : []), ...kids);
 }
@@ -356,7 +362,8 @@ const strayParts = v => toolParts(v.tool_calls_of_missing_requests, '. Its reque
 // The last cell of a session: what came after its last request.
 const detailEnd = v => [...part('Not answered', list(v.prompts_without_a_request), true), ...(v.after_last_request.length ? part('Logged at the end', v.after_last_request) : []), ...strayParts(v)];
 // `differs`: where telemetry and the proxy say different things of the request ({ what, telemetry, proxy }).
-function detail(r, differs = []) {
+// `ran`: how its tool calls ran, when that was one after another (buildColumn in cells.js).
+function detail(r, { differs = [], ran = null } = {}) {
   const facts = [['Outcome', r.outcome], ['Model', r.model], ['Stop reason', r.stop_reason], ['Time', new Date(r.time).toLocaleString()], ['Duration', fmtDur(r.duration_ms)],
     ['Tokens', [['in', r.input_tokens], ['cache read', r.cache_read_tokens ?? r.cached_tokens], ['cache write', r.cache_write_tokens], ['out', r.output_tokens]].filter(([, n]) => n != null).map(([w, n]) => `${n.toLocaleString()} ${w}`).join(', ')],
     ['Cost', r.cost_usd != null ? fmtCost(r.cost_usd) : r.estimated_cost_usd != null ? h('span', { title: ESTIMATE }, `not logged, ${fmtEstimate(r.estimated_cost_usd)} estimated at list prices of ${r.estimated_from_prices_of}`)
@@ -367,6 +374,7 @@ function detail(r, differs = []) {
     ...part('Refusal', r.stop_details), ...part('Errors', list(r.errors), true), ...part('Your prompt', list(r.prompt), true), ...part(r.prompt ? 'Also given' : 'Given', list(r.other_input), true),
     ...(r.tool_results_given ? [h('p', { class: 'dim' }, `Given ${plural(r.tool_results_given, 'tool result')}: see the request that asked for them.`)] : []),
     ...part('Thinking', r.thinking, true), ...part('Answer', r.answer, true),
+    ...(ran ? [h('h3', { class: 'ran' }, ran.title), h('p', {}, ran.note), h('ol', {}, ran.lines.map(l => h('li', {}, h('b', {}, l.name), ' ', l.what, h('div', { class: 'dim' }, l.when)))), h('p', { class: 'dim' }, ran.why)] : []),
     ...toolParts(r.tool_calls), ...strayParts(r)];
 }
 

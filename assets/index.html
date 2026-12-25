@@ -119,11 +119,13 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .row.k-stopped > .r-main { box-shadow: inset 3px 0 0 var(--muted); }
 .s-totals .cutoff b, .s-totals .cutoff { color: var(--red); }
 .callout.cutoff .ct { color: var(--red); } .callout.stopped { border-left-color: var(--muted); } .callout.stopped .ct { color: var(--muted); }
+.s-totals .ran b, .s-totals .ran { color: var(--cyan); }
 .s-totals .refused b, .s-totals .refused { color: var(--red); } .s-totals .fellback b, .s-totals .fellback { color: var(--yellow); }
 .callout.sources { border-left-color: var(--muted); }
 .capture { padding: 5px 12px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--border); } .capture summary { cursor: pointer; }
 .callout { border: 1px solid var(--border); border-left: 4px solid var(--red); border-radius: 6px; padding: 8px 10px; margin: 4px 0 12px; background: var(--panel); }
 .callout.fallback { border-left-color: var(--yellow); }
+.callout.ran { border-left-color: var(--cyan); } .callout.ran .ct { color: var(--cyan); } .callout.ran ol { margin: 4px 0; padding-left: 24px; }
 /* A response stream whose block indices leave a gap: the inspector's finding, not an error the agent logged. */
 .callout.stream-gap { border-left-color: var(--yellow); border-left-style: dashed; } .callout.stream-gap .ct { color: var(--yellow); }
 .callout .ct { font-weight: 600; margin-bottom: 4px; }
@@ -134,6 +136,7 @@ pre { margin: 0; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break:
 .sum .l2 { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pill { display: inline-block; font-size: 10.5px; padding: 0 5px; border-radius: 3px; background: var(--panel2); border: 1px solid var(--border); color: var(--muted); margin-right: 5px; }
 .ok { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--yellow); }
+.pill.ran { color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 55%, var(--border)); }
 .pill.prov { color: var(--yellow); border-color: var(--yellow); background: color-mix(in srgb, var(--yellow) 12%, var(--panel2)); }
 .prov-box { border: 1px solid var(--border); border-left: 4px solid var(--yellow); border-radius: 6px; padding: 8px 10px; margin: 4px 0 12px; background: var(--panel); font-size: 12px; }
 .prov-box.quiet { border-left-color: var(--border); color: var(--muted); }
@@ -292,11 +295,15 @@ body.route-flow #gStage, body.route-flow .graph-only, body:not(.route-flow) #fSt
 .f-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 14px; padding: 8px 24px 0; color: var(--muted); font-size: 11.5px; }
 .f-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; background: var(--k); }
 .f-legend .cl { width: 18px; height: 0; border-radius: 0; background: none; border-top: 2px dashed var(--yellow); vertical-align: 3px; }
+.f-legend .fr { background: none; border: 1.5px dashed var(--cyan); }
 .f-legend .jl { border-radius: 50%; background: var(--panel); border: 2px solid var(--muted); width: 11px; height: 11px; }
 #fCanvas { position: relative; margin: 0 auto; }   /* centred in the view; scrolls from its left edge when wider */
 .f-arrow { fill: var(--muted); } .f-arrow.live { fill: var(--accent); }
 .f-lines { position: absolute; left: 0; top: 0; overflow: visible; }
 .f-lane { fill: color-mix(in srgb, var(--yellow) 6%, transparent); stroke: color-mix(in srgb, var(--yellow) 35%, transparent); stroke-dasharray: 4 4; }
+/* Tool calls that one response asked for together and that ran one after another, a block each. */
+.f-frame { position: absolute; box-sizing: border-box; border: 1.5px dashed color-mix(in srgb, var(--cyan) 65%, var(--border)); border-radius: 10px; background: color-mix(in srgb, var(--cyan) 5%, transparent); }
+.f-frame-t { height: 20px; margin: 5px 10px 0; line-height: 20px; font-size: 11.5px; font-weight: 600; color: var(--cyan); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .f-edge { fill: none; stroke: var(--muted); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .f-edge.f-wait { stroke-dasharray: 2 5; }
 .f-edge.f-copy { stroke: var(--yellow); stroke-width: 1.4; stroke-dasharray: 5 4; }
@@ -440,7 +447,7 @@ body.route-flow #gStage, body.route-flow .graph-only, body:not(.route-flow) #fSt
     <div class="f-legend">
       <span><i style="--k:var(--you)"></i>your prompt</span><span><i style="--k:var(--accent)"></i>thinking (model calls)</span>
       <span><i style="--k:var(--purple)"></i>action (tool calls)</span><span><i style="--k:var(--cyan)"></i>question to you</span>
-      <span><i style="--k:var(--yellow)"></i>subagent and its result</span><span><i class="jl"></i>parallel steps join</span><span><i class="cl"></i>⧉ copied from</span>
+      <span><i style="--k:var(--yellow)"></i>subagent and its result</span><span><i class="jl"></i>parallel steps join</span><span><i class="fr"></i>⇣ asked for together, ran one at a time</span><span><i class="cl"></i>⧉ copied from</span>
       <span>· click a block for its calls · steps in a row that do the same are merged · new steps never scroll the view</span>
     </div>
     <div id="fCanvas"></div>
@@ -765,6 +772,8 @@ function buildSession(s) {
   const discarded = Graph.discardedBodies(evs);
   // Provenance: the call that asked for each tool call, as its call cell names it (see toolProvenance).
   const callOf = toolCallers(rows);
+  // The calls one response asked for together that ran one after another (see ranApart).
+  s.ranByTool = findRanApart(rows, callOf, r => toolsOver.has(r.key) || exited != null);
   // The answers it read before: only a new one is given its
   // owner, and only an id it waits for that is neither asked nor queued is handed to wantProv
   // (s.provNew): one it never waited for, or one whose answer was dropped (outdated, stale or
@@ -772,7 +781,7 @@ function buildSession(s) {
   const prevResps = s.provOwnedGen === provGen ? s.provResps : null;
   s.provNew ??= [];
   s.provByTool = new Map(); s.provPending = new Set(); s.provResps = new Set();
-  let refused = 0, fellBack = 0, nDiscarded = 0, nFailed = 0, nCutOff = 0, nStopped = 0;
+  let refused = 0, fellBack = 0, nDiscarded = 0, nFailed = 0, nCutOff = 0, nStopped = 0, nRanApart = 0;
   for (const r of rows) {
     // The agent of the row ('' for the main session), as whoOf names it from its first event that tells.
     r.who = (r.proposal ? [r.proposal.resp] : r.events).map(e => whoOf(e.attrs || {})).find(Boolean) || '';
@@ -805,6 +814,7 @@ function buildSession(s) {
     if (r.endedEarly === 'failed') nCutOff++;
     else if (r.endedEarly === 'cancelled') nStopped++;
     if (r.view.failed) nFailed++;
+    if (r.type === 'api' && r.ran) nRanApart++;
   }
   // The answers its calls read are this session's: one that arrives draws it alone (flushProv).
   for (const id of s.provResps) if (!prevResps?.has(id) && S.provOwner.get(id) !== s) S.provOwner.set(id, s);
@@ -849,7 +859,7 @@ function buildSession(s) {
   // unknown from the first request on, also when none ended or all failed. With it, a session no call
   // of which ended reads as telemetry alone tells it.
   const noCost = (codex || agentOf(meta.service).cls === 'codex' || (!!s.capture && (!!apis || evs.every(e => e.src === 'proxy')))) && !priced;
-  Object.assign(s, { rows, cost, noCost, tin, tout, tcr, tcw, prompts, apis, title, last, first, exited, models: [...models], meta, refused, fellBack, discarded: nDiscarded, cutOff: nCutOff, stopped: nStopped, failed: nFailed, linked: false, dirty: false });
+  Object.assign(s, { rows, cost, noCost, tin, tout, tcr, tcw, prompts, apis, title, last, first, exited, models: [...models], meta, refused, fellBack, discarded: nDiscarded, cutOff: nCutOff, stopped: nStopped, failed: nFailed, ranApart: nRanApart, linked: false, dirty: false });
 }
 
 function first(row, name, kind = 'log') { return row.events.find(e => e.name === name && e.kind === kind); }
@@ -1147,7 +1157,9 @@ function rowView(row) {
     if (qs.last_user_tool_results) l2.push(`${qs.last_user_tool_results} tool result${qs.last_user_tool_results > 1 ? 's' : ''}`);
     if (ut) l2.push('“' + oneLine(ut, 200) + '”');
     v.l2 = l2.join(' · ');
-    v.search = tools.join(' ') + ' ' + (rs.text || '') + ' ' + (qs.last_user_text || '') + (rf ? ' refusal ' + (rf.asked || '') + ' ' + (rf.served || '') : '')
+    v.ran = row.ran ? { kind: row.ran.ran.kind, n: row.ran.ran.n } : null;
+    v.ranNote = row.ran ? ranNote(row.ran.ran) : null;
+    v.search = (v.ran ? RAN[v.ran.kind] + ' ' : '') + tools.join(' ') + ' ' + (rs.text || '') + ' ' + (qs.last_user_text || '') + (rf ? ' refusal ' + (rf.asked || '') + ' ' + (rf.served || '') : '')
       + (row.endedEarly === 'cancelled' ? ' cancelled' : '') + (gap ? ' stream gap' : '');
   } else if (row.type === 'tool') {
     const d = first(row, 'tool_decision'), r = first(row, 'tool_result');
@@ -1194,7 +1206,9 @@ function rowView(row) {
     v.provRanUnknown = v.provAsked && row.prov.status !== 'no_match' ? (PROV_REASON[row.prov.reason] || row.prov.reason || 'unknown reason') : null;
     v.provRewritten = !!row.prov?.proposed;
     v.provPartial = row.prov?.status === 'copied' && row.prov.completeness === 'partial';
-    v.search = name + (v.failed ? ' failed' : '') + (v.prov || v.provAsked ? ' copied' : '');
+    v.ran = row.ran?.nth ? { kind: row.ran.ran.kind, n: row.ran.ran.n, nth: row.ran.nth, waited: row.ran.call.waited, how: ranWords(row.ran) } : null;
+    v.ranNote = v.ran ? ranNote(row.ran.ran) : null;
+    v.search = name + (v.ran ? ' ' + RAN[v.ran.kind] : '') + (v.failed ? ' failed' : '') + (v.prov || v.provAsked ? ' copied' : '');
   } else if (row.type === 'span') {
     const e = row.events[0];
     v.badge = e.name.replace(/^claude_code\./, '');
@@ -1445,6 +1459,7 @@ function renderSessionHead(s, head) {
       s.cutOff ? el('span', { class: 'cutoff', title: 'Model calls Claude Code reports as cut off: the response stream broke before the response ended (request_status "failed", Claude Code 2.1.349 and later). Type "cut off" in the filter to list them.' }, el('b', { text: s.cutOff }), ' cut off') : null,
       s.stopped ? el('span', { class: 'muted', title: 'Model calls Claude Code stopped reading (request_status "cancelled", Claude Code 2.1.349 and later): you pressed Esc, for example. Type "stopped" in the filter to list them.' }, el('b', { text: s.stopped }), ' stopped') : null,
       s.failed ? el('span', { class: 'failed', title: 'Tool calls that failed (a terminal command that exited non-zero, for example) or were rejected. Type "failed" in the filter to list them.' }, el('b', { text: s.failed }), ' failed') : null,
+      s.ranApart ? el('span', { class: 'ran', title: 'Model calls whose response asked for several tool calls together, which their agent then ran one after another, wholly or partly. Type "one at a time" in the filter to list them.' }, el('b', { text: s.ranApart }), ' one at a time') : null,
       s.fellBack ? el('span', { class: 'fellback', title: 'Model calls that a model refused and another model then answered (server-side fallback). Type "fallback" in the filter to list them.' }, el('b', { text: s.fellBack }), ' fallback') : null,
       el('a', { class: 'btn', href: visualHref(s.id), title: 'Show this session as a diagram: a graph of its agents, models and tools, or a flow of its steps in time, whichever you viewed last (Cmd/Ctrl-click: new tab)',
         onclick: ev => ev.stopPropagation() }, '◎ Visual')));
@@ -1457,7 +1472,7 @@ function renderSessionHead(s, head) {
 // So its view is part of it, not only its events. Open, its provenance links to its sources' rows
 // (`provSource`): a source's row can arrive after the answer, and its call tag can change, while
 // the answer stays the same.
-const rowSig = (r, open, s) => r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '') + (r.discardedBy ? 'd' : '') + '|' + JSON.stringify(r.view) + JSON.stringify(r.link || null) + (open ? JSON.stringify(r.prov || null) + provSourcesSig(s, r.prov) : '');
+const rowSig = (r, open, s) => r.events.map(e => e.id).join(',') + (open ? '|o' : '|c') + (r.exited ? 'x' : '') + (r.discardedBy ? 'd' : '') + '|' + JSON.stringify(r.view) + JSON.stringify(r.link || null) + (open ? JSON.stringify(r.prov || null) + JSON.stringify(r.type === 'api' && r.ran || null) + provSourcesSig(s, r.prov) : '');
 // What `provSource` draws of the source rows of provenance `p`: for each tool call source, whether
 // its row is in session `s`, and the tag of the call that asked for it.
 // A source that is a message from another agent, by its kind (src/provenance.rs names it so),
@@ -1608,6 +1623,8 @@ function buildRowEl(s, r, open) {
     + (v.provPartial ? ' The check was partial: part of what it compares could not be read, so other copies may be missing.' : '') }));
   else if (v.provAsked) l1.append(el('span', { class: 'pill prov', text: '⧉ copied, rewritten', title: `The input its model asked for holds ${v.provAsked === 1 ? 'a fragment that also appears' : v.provAsked + ' fragments that also appear'} in untrusted content it had, but a hook or a permission decision rewrote that input before it ran, `
     + (v.provRanUnknown ? `and whether what ran holds them is unknown: it was not checked (${v.provRanUnknown})` : 'and what ran holds none of them') + ': open the row for where. Evidence of copying, not of cause.' }));
+  if (v.ran) l1.append(el('span', { class: 'pill ran', text: r.type === 'tool' ? `⇣ ${v.ran.nth} of ${v.ran.n}` : ranTitle(r.ran.ran),
+    title: v.ranNote + (r.type === 'tool' ? ` This one ${v.ran.how}.` : ' Open the row for when each ran.') }));
   if (v.maybe) l1.append(el('span', { class: 'pill warn', text: 'possibly the same call', title: 'The proxy recorded this call, and telemetry logged one that may be the same: nothing tells for sure. It counts in no total and is left out of the diagrams.' }));
   if (v.src) l1.append(el('span', { class: 'pill', text: v.src, title: v.src === 'proxy only' ? 'Recorded by the proxy; no telemetry logged this call.' : 'Logged by the agent\'s telemetry; the proxy did not see this call.' }));
   if (v.diff) l1.append(el('span', { class: 'pill warn', text: '≠ sources disagree', title: v.diff.join('\n') }));
@@ -1770,6 +1787,134 @@ function toolCallers(rows) {
   callOf.asked = (call, tid) => listed.get(tid)?.get(call) || null;
   return callOf;
 }
+
+// ------------------------------------------------------------------ calls asked for together
+// One response can ask for several tool calls, and its agent may still run them one after another
+// (seen in Claude Code 2.1.358 with terminal commands). Only what the logged times show is said, never
+// why: Claude Code logs no reason.
+// When the logged start and duration of a call differ by more than this, neither is relied on (a
+// Codex decision can be logged long after its call started, seen in Codex 0.179.0).
+const RUN_SLACK = 50;
+// A call that ended at most this long (ms) after its response had does not show that the next one was
+// held back: calls that ran at the same time mostly started up to 47 ms after the response's logged end
+// (seen in Claude Code sessions of December 2026), so the next one may only just have been on its way.
+const ASK_SLACK = 50;
+const RAN = { one: 'ran one at a time', partly: 'ran partly one at a time' };
+// When a tool call ran, as the flow reads it: { start, stop, dur }, `stop` Infinity while it runs, null
+// when that is not known or it never ran. `open`: it goes on after its call returned (a background
+// task), or may do so (a subagent: nothing in its call's events tells), so nothing is said to
+// have started after it ended.
+function runOf(r, launched, over) {
+  if (r.proposal || r.reported || rowRejected(r)) return null;
+  const d = first(r, 'tool_decision'), res = first(r, 'tool_result'), sp = first(r, 'claude_code.tool', 'span');
+  const a = { ...sp?.attrs, ...d?.attrs, ...res?.attrs }, dur = num(res?.attrs.duration_ms), from = dur != null ? res.ts_ms - dur : null;
+  if (d && from != null && from < d.ts_ms - RUN_SLACK) return null;
+  const start = d?.ts_ms ?? (res ? from : sp?.ts_ms), stop = res?.ts_ms ?? sp?.end_ts_ms ?? (over ? null : Infinity);
+  if (start == null || stop == null) return null;
+  return { start, stop: Math.max(start, stop), dur: dur ?? (stop < Infinity ? stop - start : null), open: Graph.AGENT_TOOLS.has(a.tool_name) || a.tool_name === 'Monitor' || launched.has(r.key.slice(5))
+    || Graph.launchedInBackground({ name: a.tool_name, result: [res, d, sp].find(e => e?.attrs.tool_input != null) }) };
+}
+// How the tool calls that call row `call` asked for together ran: null when it asked for fewer than two,
+// else { kind, likely }, 'together' when some ran at the same time and none is shown to have waited,
+// 'unknown' when the times show neither. When they show that one waited, also { n, rejected, calls }, with
+// `kind` 'one' when no two of them ran at the same time, 'partly' when some did or may have. `n`: how
+// many the response asked for, `rejected` of which never ran. `likely`: that one response asked for them
+// is inferred (Codex logs no such link: assets/codex.js goes by the order of events). `calls`: in the
+// order they ran, then those that never ran or whose run is not known: { id, name, start, dur, after,
+// waited, approved }. `after`: how long after all calls before it had ended it started. `waited`: while
+// another one ran, the response had already ended (ASK_SLACK), so this one was asked for and did not run.
+// A call that ended while the response still streamed shows nothing: the next one may not have been
+// asked for yet.
+// The response body lists what was asked for. Without one, the calls that name its request are
+// taken for it, unless one ran inside another: code that a call runs can make calls of its own, which
+// name the same request (Claude Code's Code Mode, and Codex's scripts, whose calls are named exec-…).
+function ranApart(call, tools, launched, isOver) {
+  const end = (first(call, 'api_request') || first(call, 'api_response_body'))?.ts_ms;
+  const sum = first(call, 'api_response_body')?.summary, uses = sum?.tool_uses;
+  // The API runs its server tools itself, within the response: the agent runs none of them. The summary
+  // lists them among the others, and tells them by the types of the blocks, in the same order.
+  const types = (sum?.block_types || []).filter(t => t === 'tool_use' || t === 'server_tool_use');
+  const body = Array.isArray(uses) ? uses.filter((_, i) => types[i] !== 'server_tool_use') : null;
+  const rows = new Map(tools.map(r => [r.key.slice(5), r]));
+  const ids = [...new Set(Array.isArray(body) ? body.map(t => t?.id).filter(id => typeof id === 'string' && id) : [...rows.keys()].filter(id => !id.startsWith('exec-')))];
+  if (ids.length < 2) return null;
+  const likely = !Array.isArray(body) && call.events.some(e => e.rawName);
+  if (end == null) return { kind: 'unknown', likely };
+  const all = ids.map(id => { const r = rows.get(id); return { id, r, run: r ? runOf(r, launched, isOver(r)) : null }; });
+  const ran = all.filter(c => c.run).sort((x, y) => x.run.start - y.run.start || x.run.stop - y.run.stop);
+  let hi = -Infinity, done = Infinity, open = false, overlap = false, beside = false, inside = false;
+  for (const c of ran) {
+    const { start, stop } = c.run;
+    c.waited = done <= start;
+    c.after = !open && hi > -Infinity && hi <= start ? start - hi : null;
+    if (start < hi) beside = true;
+    if (open || start < hi) overlap = true;
+    if (start < hi && stop <= hi) inside = true;
+    if (c.run.open) { open = true; continue; }
+    hi = Math.max(hi, stop);
+    if (stop > end + ASK_SLACK) done = Math.min(done, stop);
+  }
+  if (inside && !Array.isArray(body)) return { kind: 'unknown', likely };
+  if (!ran.some(c => c.waited)) return { kind: beside ? 'together' : 'unknown', likely };
+  // While one still runs, those with no start logged can still come: they contradict nothing so far. Such
+  // a call has no row, or one that only says it was asked for (a response body, or the proxy).
+  const running = ran.some(c => c.run.stop === Infinity), toCome = c => running && (!c.r || !!c.r.proposal || (c.r.reported && !first(c.r, 'tool_result')));
+  const rejected = c => !!c.r && rowRejected(c.r), unknown = all.some(c => !c.run && !rejected(c) && !toCome(c));
+  const nameOf = c => c.r?.events.map(e => e.attrs?.tool_name).find(Boolean) ?? body?.find(t => t?.id === c.id)?.name ?? 'tool';
+  const facts = c => ({ id: c.id, name: nameOf(c), start: c.run?.start ?? null,
+    dur: c.run?.dur ?? null, after: c.after ?? null, waited: !!c.waited,
+    state: c.run ? (c.run.open ? 'open' : c.run.stop === Infinity ? 'running' : 'ran') : rejected(c) ? 'rejected' : toCome(c) ? 'to_come' : 'unknown',
+    approved: !!c.r && /^user/i.test(String(first(c.r, 'tool_decision')?.attrs.source ?? '')) });
+  return { kind: overlap || unknown ? 'partly' : 'one', n: ids.length, rejected: all.filter(rejected).length,
+    likely, calls: [...ran, ...all.filter(c => !c.run)].map(facts) };
+}
+// Sets on each call row that asked for several tool calls together how they ran (`several`: the `kind`
+// and `likely` of ranApart). Where they ran one after another, sets `ran` on it, and on their rows with their place in it
+// (`nth`, from 1; 0 for one whose run is not known). Returns those by tool_use_id.
+function findRanApart(rows, callOf, isOver) {
+  const byCall = new Map(), launched = new Set(), out = new Map();
+  for (const r of rows) {
+    r.ran = r.several = null;
+    if (r.type === 'api') for (const e of r.events) for (const l of Graph.bodyLaunches(e)) launched.add(l.toolUseId);
+    if (r.type !== 'tool' || r.maybe || !r.key.startsWith('tool:')) continue;
+    const call = callOf(r);
+    if (!call || call.maybe) continue;
+    if (!byCall.has(call)) byCall.set(call, []);
+    byCall.get(call).push(r);
+  }
+  for (const call of rows) {
+    if (call.type !== 'api' || call.maybe) continue;
+    const tools = byCall.get(call) ?? [], ran = ranApart(call, tools, launched, isOver);
+    call.several = ran && { kind: ran.kind, likely: ran.likely };
+    if (!ran?.calls) continue;
+    call.ran = { ran };
+    const row = new Map(tools.map(r => [r.key.slice(5), r]));
+    ran.calls.forEach((c, i) => { const it = { ran, call: c, nth: c.start == null ? 0 : i + 1 }; out.set(c.id, it); if (row.has(c.id)) row.get(c.id).ran = it; });
+  }
+  return out;
+}
+// What one of those calls did, in words.
+function ranWords({ ran, call, nth }) {
+  if (call.state === 'rejected') return 'rejected: it never ran';
+  if (call.state === 'to_come') return 'no start logged yet';
+  if (!nth) return 'when it ran is not known';
+  const how = call.after != null ? `started ${fmtDur(call.after) || '0ms'} after ${nth === 2 ? 'the one' : 'those'} before it had ended` : nth === 1 ? 'ran first' : 'started while another one ran, or may have';
+  return how + (call.approved ? ', once you approved it' : '') + (call.state === 'open' ? '; what it started can go on after the call' : '');
+}
+
+// What the page says of all of them, everywhere it does: as a title, and in a sentence or two.
+const ranTitle = ran => `⇣ ${ran.n} ${ran.likely ? 'likely ' : ''}asked for together · ${RAN[ran.kind]}`;
+const ranNote = ran => `One response ${ran.likely ? 'likely ' : ''}asked for ${ran.n} tool calls together. ${ran.rejected ? `${ran.rejected} ${ran.rejected === 1 ? 'was' : 'were'} rejected and never ran, the others` : 'They'} ${RAN[ran.kind]}.`
+  + (ran.likely ? ' Codex does not log which response asked for a tool call: this goes by the order of events.' : '');
+// Each of them, in the order they ran: its name, its input on one line, and when and how it ran.
+function ranLines(s, ran) {
+  if (!s.linked) linkRows(s);
+  return ran.calls.map((c, i) => ({ name: c.name, what: oneLine(s.rowIndex.get('tool:' + c.id)?.view.l1, 120),
+    when: [c.start != null && fmtTime(c.start), c.dur != null && `took ${fmtDur(c.dur) || '0ms'}`, c.state === 'running' && 'running…', ranWords({ ran, call: c, nth: c.start == null ? 0 : i + 1 })].filter(Boolean).join(' · ') }));
+}
+// What the times do not tell.
+const ranWhy = s => 'Read from when each call was logged to start and end. Why they did not run at the same time is not logged.'
+  + (agentOf(s.meta?.service).cls === 'claude' ? ' Claude Code can run calls at the same time when they only read, and runs those that can change something one after another, to avoid conflicts; it does not log which it took a call for. A hook, a permission check or your approval can also hold a call back.' : '');
 
 // `callOf` names the call that asked for a tool row (toolCallers); `used` collects the response
 // bodies whose answers the session reads (see staleProv).
@@ -2058,6 +2203,7 @@ function overviewTab(r, evs, s) {
   const box = el('div');
   const prov = r.prov && provSection(s, r);
   if (prov) box.append(prov);
+  if (r.type === 'api' && r.ran) box.append(ranCallout(s, r.ran.ran));
   const rf = r.view.refusal;
   if (rf?.hops) box.append(refusalCallout(rf, evs));
   if (r.discardedBy) box.append(discardCallout(r));
@@ -2211,6 +2357,15 @@ function streamGapCallout(si) {
     el('div', { class: 'ct', text: '⚠ Incomplete response stream' }),
     kvGrid({ found: streamGapText(si), blocks: `${si.observed_blocks} observed, highest index ${si.highest_index}`,
       'noted by': 'the inspector, from the stream\'s block indices: neither the API nor Claude Code logged this. The Response tab shows the stream as it was logged.' }));
+}
+
+// When each tool call of a response ran that asked for several, which ran one after another.
+function ranCallout(s, ran) {
+  return el('div', { class: 'callout ran' },
+    el('div', { class: 'ct', text: ranTitle(ran) }),
+    el('p', { text: ranNote(ran) }),
+    el('ol', null, ranLines(s, ran).map(l => el('li', null, el('b', { text: l.name }), ' ', l.what, el('div', { class: 'muted', text: l.when })))),
+    el('p', { class: 'muted', text: ranWhy(s) }));
 }
 
 // Why the row says the call was likely cancelled.

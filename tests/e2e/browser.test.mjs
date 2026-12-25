@@ -1272,8 +1272,9 @@ test('a Codex session shows like a Claude Code one: rows, details and diagram, w
   assert.match(head.totals, /no cost/);
   const sums = await page.evaluate(`[...${rows(R)}.querySelectorAll('.row .sum')].map(s => s.textContent)`);
   // The spawn_agent call follows the first call's end: that response asked for it too.
-  assert.equal(sums[1], '→ exec_command, spawn_agent');
-  assert.match(sums[2], /^exec_command wc -w a\.txtapproved \(Config\) · ✓ success/);
+  // It started once the first tool had ended.
+  assert.equal(sums[1], '⇣ 2 likely asked for together · ran one at a time→ exec_command, spawn_agent');
+  assert.match(sums[2], /^⇣ 1 of 2exec_command wc -w a\.txtapproved \(Config\) · ✓ success/);
   assert.equal(sums[4], 'It has 2 words.');
 
   // A model call opens on its own, with no Request or Response tab (Codex logs no bodies).
@@ -2073,5 +2074,45 @@ test('telemetry that arrives after the proxy recorded a call joins its row, live
   assert.deepEqual(await page.evaluate(rowInfo(sid)), ['prompt', 'api:open']);
   await waitFor(`${rows(sid)}.querySelector('.row.open .callout.sources')?.textContent.includes('6 (telemetry) · 5 (proxy)')`, 'where the two disagree');
   assert.match(await page.evaluate(`${rows(sid)}.querySelector('.row.open .callout.sources').textContent`), /bodiesproxyhow/, 'the body was kept');
+  assert.deepEqual(page.errors, []);
+});
+
+test('tool calls asked for together that run one after another are marked live in the list, the filter and the flow', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  // Later than every other session the tests sent, so the list, which shows 20, has it on top.
+  const sid = 'sess-ran-apart', now = Date.now() + 600000, at = { 'prompt.id': 'rap1', query_source: 'repl_main_thread', model: 'claude-opus-5-6' };
+  const tool = (id, from, to) => [rec(sid, 'tool_decision', now + from, { ...at, tool_use_id: id, request_id: 'raq1', tool_name: 'Bash', decision: 'accept', source: 'config', tool_parameters: JSON.stringify({ full_command: 'echo ' + id }) }),
+    rec(sid, 'tool_result', now + to, { ...at, tool_use_id: id, request_id: 'raq1', tool_name: 'Bash', success: 'true', duration_ms: to - from })];
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'do three things', 'prompt.id': 'rap1' }),
+    rec(sid, 'api_request', now - 20000, { ...at, request_id: 'raq1', cost_usd: '0.01', input_tokens: 5, output_tokens: 5, duration_ms: 900 }), ...tool('rat1', -19990, -19000));
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await waitFor(`!!${rows(sid)}`, 'the session');
+  if (!await page.evaluate(`${rows(sid)}.querySelectorAll('.row').length > 0`)) await page.evaluate(`${rows(sid)}.querySelector('.s-head').click()`);
+  await waitFor(`${rows(sid)}.querySelectorAll('.row').length === 3`, 'the prompt, its call and the first tool');
+  const marks = `[...${rows(sid)}.querySelectorAll('.pill.ran')].map(p => p.textContent).join('|')`;
+  assert.equal(await page.evaluate(marks), '', 'one call alone shows no order');
+
+  // Live: the next call starts once the first one ended, and marks the rows already shown too.
+  await post(...tool('rat2', -18990, -18000));
+  await waitFor(`${marks} === '⇣ 2 asked for together · ran one at a time|⇣ 1 of 2|⇣ 2 of 2'`, 'the marks');
+  await page.evaluate(`${rows(sid)}.querySelector('.pill.ran').closest('.r-main').click()`);
+  await waitFor(`/echo rat2.*started 10ms after the one before it had ended/.test(${rows(sid)}.querySelector('.callout.ran')?.textContent ?? '')`, 'when each ran, in the details');
+  assert.equal(await page.evaluate(`${rows(sid)}.querySelector('.s-totals .ran').textContent`), '1 one at a time');
+  const filter = q => page.evaluate(`(() => { const q = document.getElementById('q'); q.value = ${JSON.stringify(q)}; q.dispatchEvent(new Event('input')); })()`);
+  await filter('one at a time');
+  await waitFor(`${rows(sid)}?.querySelectorAll('.row').length === 3 && !${rows(sid)}.querySelector('.badge.b-prompt')`, 'the call and its tools alone');
+  await filter('');
+
+  // The flow frames them, each block inside the frame and below its title.
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/flow/${sid}` });
+  await waitFor(`document.querySelector('.f-frame-t')?.textContent === '⇣ 2 asked for together · ran one at a time'`, 'the frame');
+  assert.deepEqual(await page.evaluate(`(() => { const f = document.querySelector('.f-frame').getBoundingClientRect(), t = document.querySelector('.f-frame-t').getBoundingClientRect();
+    const inside = b => b.left > f.left && b.right < f.right && b.top >= t.bottom && b.bottom < f.bottom;
+    return [...document.querySelectorAll('#fCanvas .fb')].map(e => [e.dataset.id.slice(0, 2), inside(e.getBoundingClientRect())]); })()`), [['p:', false], ['m:', false], ['t:', true], ['t:', true]]);
+  // A third one joins the frame; an open block in it stays open.
+  await page.evaluate(`document.querySelector('.fb[data-id="t:rat1"]').click()`);
+  await waitFor(`document.querySelector('.fb[data-id="t:rat1"]').classList.contains('open')`, 'the block open');
+  await post(...tool('rat3', -17990, -17000));
+  await waitFor(`document.querySelector('.f-frame-t')?.textContent === '⇣ 3 asked for together · ran one at a time'`, 'the frame grown');
+  assert.equal(await page.evaluate(`document.querySelector('.fb[data-id="t:rat1"]').classList.contains('open')`), true);
   assert.deepEqual(page.errors, []);
 });

@@ -706,6 +706,15 @@ test('a Codex call is the one its request says started at the same time', () => 
   assert.ok(both.rows.filter(r => r.type === 'api').every(r => r.events.some(e => e.name === 'api_request_body' && e.has_payload)));
 });
 
+test('a response body the proxy recorded says which tool calls Codex was asked for together: nothing is inferred', () => {
+  const tool = (id, at, end) => [cx('codex.tool_decision', { call_id: id, tool_name: 'shell', decision: 'approved' }, { ts: T(at) }),
+    cx('codex.tool_result', { call_id: id, tool_name: 'shell', arguments: '{}', output: 'ok', success: 'true', duration_ms: String((end - at) * 100) }, { ts: T(end) })];
+  const tel = () => [start(T(1)), done(T(6)), ...tool('c1', 7, 9), ...tool('c2', 10, 12)];
+  const several = evs => plain(codex(load({ now: NOW }), evs).rows.find(r => r.type === 'api').several);
+  eq(several(tel()), { kind: 'one', likely: true });
+  eq(several([...tel(), ...codexCall(0, T(1) + 3, { own: T(1), tools: ['c1', 'c2'] })]), { kind: 'one', likely: false });
+});
+
 test('without its start, a Codex call is told by its tokens or tools, or as the only one there', () => {
   const near = [start(T(1)), done(T(4)), start(T(5)), done(T(9), { output_token_count: '8' })];
   const got = (evs, more) => cap(codex(load({ now: NOW }), [...evs, ...more]));

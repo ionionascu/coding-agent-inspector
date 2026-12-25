@@ -8,10 +8,11 @@ By **Ion Ionascu** · [GitHub](https://github.com/ionionascu) · [LinkedIn](http
 **An open-source observability and security research tool for coding agents.** It reads the OpenTelemetry that **Claude Code** and **Codex** already export and puts each session back together, live in your browser: every prompt, model call, tool call and subagent, with tokens and cost. An optional local proxy also records the model calls themselves, for these two and for agents of your own. It runs entirely on your own computer.
 
 - **For developers:** see what your coding agent is doing while it does it, and what it costs.
-- **For researchers:** reconstruct each model interaction whole, follow delegation across parallel subagents, see which actions were approved, rejected or blocked by auto mode's reviewer, trace where the URLs, paths and tokens an action used came from, investigate unexpected behavior such as refusals, fallbacks and dropped responses, and export sessions as JSON timelines to review or compare runs.
+- **For researchers:** see each model call whole, which actions were approved, rejected or blocked by auto mode's reviewer, and where an action's URLs, paths and tokens may have been copied from. Export sessions as JSON to review or compare runs.
+
 Give it an Anthropic API key, and it can also ask Claude what a terminal command the agent ran does, and whether it looks harmful.
 
-Every download also holds [**Session Compare**](#compare-sessions), which puts two to four captured sessions side by side and answers your questions about them.
+The same download holds [**Session Compare**](#compare-sessions), for two to four sessions side by side.
 
 ![Demo: a Claude Code session that starts two subagents in parallel streams into the inspector live and builds a graph of the agent, its model, tools and subagents. Then its flow, from top to bottom, where Claude Haiku explains the command that ran the tests, and its list of rows.](docs/images/demo.gif)
 
@@ -50,7 +51,7 @@ The [UI guide](docs/ui-guide.md) explains each view.
 
 ## Compare sessions
 
-Which model or agent handled a task better, and where did they part ways? `session-compare` shows two to four captured sessions side by side: a column per session, a row per model request.
+Which model or agent handled a task better, and where did they part ways? `session-compare` shows two to four captured sessions side by side: a column per session, a row per model request. Compare the same prompt with another model or another agent, or two prompts with the same one. Where no cost was logged, as with Codex, it shows an estimate from public list prices, marked `≈`.
 
 <a href="docs/images/session-compare.png"><img src="docs/images/session-compare.png" width="820" alt="Session Compare with three sessions given the same prompt, side by side: Claude Code with Opus 5.6, Claude Code with Haiku 5.5 and Codex with gpt-6-sol. The first cell of each column sums up its requests, tool calls, tokens, cost, time and failures, and each row below holds one model request of each, with its tool calls and their results."></a>
 
@@ -70,15 +71,14 @@ To ask questions, start it with your key: `INSPECTOR_ANTHROPIC_API_KEY=... ./ses
 
 The agents already export OpenTelemetry, and a collector with Grafana can chart it. The inspector reads the same events and puts each session back together:
 
-- **Every model call, whole.** The request (system prompt, tools, messages), the response, tokens, cost and duration are merged into one row you can open, next to the tool calls it asked for. A tag on every row shows which model call it belongs to: the call that asked for a tool, and the one its result went back in.
-- **Who talks to whom, and when.** A graph of the agent, its models, tools and subagents, with tokens and calls on each arrow, and a flow diagram of the session top to bottom, with parallel tool calls and subagent lanes side by side.
-- **What the telemetry doesn't say outright.** Refusals and model fallbacks, responses cut off mid-stream or silently discarded, interrupted calls, failed tool calls (with a terminal command's exit code), and the files a command read or wrote.
-- **Who decided what.** Each tool call shows whether it was approved or rejected, and a call that Claude Code's auto-mode reviewer refused says so, with the rule it cited. When a hook or permission decision rewrote a call's input, the inspector shows what ran beside what the model asked for.
-- **Where an action may have been copied from.** For prompt-injection research in Claude Code sessions: when a command, file write, fetch or MCP call uses a URL, path or token that appeared word for word in a web page, an MCP result or another agent's message its model had, and in none of your prompts, the row is marked **copied** and names that source, and the flow draws an arrow back to it. Fixed rules, no model, and evidence of copying, not of cause: a paraphrase leaves no match, and a literal overlap can be harmless. A check that could not read all it needed (a body not captured, a response stream with a gap in its block indices) says so instead of finding nothing, and copies past what a list shows are still counted by origin. See [Provenance](docs/ui-guide.md#provenance).
-- **Ask what a command did.** Optional: start the inspector with an Anthropic API key, and the flow's **Explain** button asks Claude Haiku what a terminal command (or a run of them) does, and whether the agent looks to be up to something harmful, such as escaping a sandbox. See [Explain terminal commands](docs/configuration.md#explain-terminal-commands).
-- **Compare sessions side by side.** A second program in the same download, `session-compare`, shows two to four sessions as columns with a row per model request: the same prompt with another model or another agent, or two prompts with the same one. Where no cost was logged, as with Codex, it estimates one from public list prices. With an Anthropic API key you can ask Claude Haiku what differs. See [Compare sessions](#compare-sessions).
-- **Take a session elsewhere.** A script exports a captured session as a JSON timeline of its model calls, with each tool call's provenance (with its counts by origin and how complete the check was), for example to have another model review how the agent behaved or to compare two runs. See [Export a session](docs/ui-guide.md#export-a-session).
-- **Record the calls themselves.** Optional: with `--proxy`, an agent sends its model calls through the inspector, which passes them on unchanged and keeps a copy. That shows Codex's request and response bodies, how a stream really ended, and agents that have no telemetry (Anthropic Messages, OpenAI Responses and Chat Completions). Where telemetry has the same call, the two are joined into one row. See [Proxy mode](docs/proxy.md).
+- **Every model call, whole.** The request, the response, tokens, cost and duration in one row you can open, beside the tool calls it asked for. A tag on each row names the model call it belongs to.
+- **Who talks to whom, and when.** A graph of the agent, its models, tools and subagents, and a flow of the session from top to bottom, with parallel calls and subagents side by side.
+- **What the telemetry doesn't say outright.** Refusals, model fallbacks, responses cut off or silently discarded, interrupted calls, failed tool calls, and the files a command read or wrote.
+- **Who decided what.** Whether each tool call was approved or rejected, and the rule Claude Code's auto-mode reviewer cited when it refused one. When a hook or permission decision rewrote a call's input, what ran is shown beside what the model asked for.
+- **Where an action may have been copied from.** For prompt-injection research: a tool call that uses a URL, path or token found word for word in a web page, an MCP result or another agent's message, and in none of your prompts, is marked **copied** and points back to that source. Fixed rules, no model: evidence of copying, not of cause. It needs request bodies: Claude Code logs them, and Codex is checked only through [proxy mode](docs/proxy.md). See [Provenance](docs/ui-guide.md#provenance).
+- **Ask what a command did.** Optional: with an Anthropic API key, the flow's **Explain** button asks Claude Haiku what a terminal command did and whether it looks harmful. See [Explain terminal commands](docs/configuration.md#explain-terminal-commands).
+- **Take a session elsewhere.** A script exports a session as a JSON timeline of its model calls, with each tool call's provenance, for another model to review or to compare runs. See [Export a session](docs/ui-guide.md#export-a-session).
+- **Record the calls themselves.** Optional: with `--proxy`, an agent sends its model calls through the inspector, which passes them on unchanged and keeps a copy. That adds Codex's request and response bodies, how a stream really ended, and agents with no telemetry. See [Proxy mode](docs/proxy.md).
 - **Nothing to set up.** An executable, a launcher script and a browser tab. No collector, database or dashboards.
 
 ## Supported agents

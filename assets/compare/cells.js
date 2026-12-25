@@ -96,9 +96,15 @@ export function buildColumn(app, id, events) {
     const tid = r.key.startsWith('tool:') ? r.key.slice(5) : '', o = toolOutcome(r, told.get(tid), results.has(tid)), call = callOf(r);
     const d = r.events.find(e => e.name === 'tool_decision' || e.name === 'tool_result');
     const t = { id: tid, name: r.view.tool, what: r.view.l1, outcome: o, why: whyOf(r, o), result: results.get(tid) ?? '', dur: r.view.dur, exitCode: r.view.exitCode,
-      subagent: subByCall.get(tid) ?? null, who: r.who, at: at(r.events), ts: d?.ts_ms ?? r.ts };
+      subagent: subByCall.get(tid) ?? null, who: r.who, at: at(r.events), ts: d?.ts_ms ?? r.ts, after: !!r.ran?.call.waited };
     if (call) { if (!tools.has(call)) tools.set(call, []); tools.get(call).push(t); } else strayOf.set(r, t);
   }
+
+  // Whether the tool calls a request asked for together ran one after another (ranApart in index.html), in
+  // the inspector's words: `short` for its cell, the others for its details, with a line for each call in
+  // the order they ran.
+  const ranOf = ({ ran }) => ran && { n: ran.ran.n, kind: ran.ran.kind, likely: ran.ran.likely, short: app.RAN[ran.ran.kind].replace(/^ran /, ''),
+    title: app.ranTitle(ran.ran), note: app.ranNote(ran.ran), lines: app.ranLines(s, ran.ran), why: app.ranWhy(s) };
 
   // A call that only the response names: its agent logs no tool events (one of your own, say), or they
   // were lost. A later request that holds its result tells that it ran, and how it ended.
@@ -202,7 +208,7 @@ export function buildColumn(app, id, events) {
       // task, say).
       cells.push({ kind: 'call', key: keyOf(r), tag: r.link.tag, ts: r.ts, side, purpose: side || v.qsrc === 'compact' ? v.qsrc : '', who: r.who, sub,
         model: v.model.replace(/^↪ /, ''), prompts, promptKey: w.prompts[0] ? w.prompts[0].key ?? req?.cell?.input_key ?? null : null, notes: w.notes, input: prompts.length && (read || !lost.length) ? '' : given.join('\n'),
-        fed, thinking: clean(resp?.cell?.thinking), text: clean(text), outcome, why: callWhy(r, outcome), stop: v.stop ?? '', tools: tools.get(r) ?? [], strays: w.strays, differs: r.diff,
+        fed, thinking: clean(resp?.cell?.thinking), text: clean(text), outcome, why: callWhy(r, outcome), stop: v.stop ?? '', tools: tools.get(r) ?? [], ran: ranOf(r), several: r.several, strays: w.strays, differs: r.diff,
         tin, tout: tok.out ?? null, cost: v.cost, resent: resent(r), dur: v.dur, at: [...w.prompts.flatMap(p => p.at), ...w.at, ...at(r.events)] });
     } else if (strayOf.has(r)) {
       // A tool call whose own request was not captured is no request: a cell of its own would shift every
@@ -237,7 +243,9 @@ export function buildColumn(app, id, events) {
     id: s.id, asked: id, apart: s.rows.filter(r => r.maybe).flatMap(r => at(r.events)), agent, service: s.meta.service ?? '', source: s.source, gaps, version: s.meta.version ?? '', title, prompt: first?.prompts[0] ?? clean(s.title), promptKey: first ? first.promptKey : unanswered[0]?.key ?? null,
     models: s.models, cyber: cyberFacts(cyber), subagents: subs, started: s.first, last: s.last, exited: s.exited != null, cells,
     totals: { calls: calls.length, tools: all.length, prompts: cells.reduce((n, c) => n + c.prompts.length, 0), input: s.tin + s.tcr + s.tcw, cached: s.tcr, output: s.tout, cost: s.noCost ? null : s.cost,
-      refused: count(calls, 'refused'), errors: count(calls, 'error'), rejected: count(all, 'rejected') + count(all, 'blocked'), failed: count(all, 'failed') },
+      refused: count(calls, 'refused'), errors: count(calls, 'error'), rejected: count(all, 'rejected') + count(all, 'blocked'), failed: count(all, 'failed'),
+      // Requests that asked for several tool calls together, by how those ran (ranApart in index.html).
+      several: calls.reduce((n, c) => { if (c.several) { n[c.several.kind]++; n.likely ||= c.several.likely; } return n; }, { one: 0, partly: 0, together: 0, unknown: 0, likely: false }) },
   };
 }
 
@@ -349,7 +357,7 @@ export function addEstimates(column, { checked, cells: [list] }) {
 // evidence: the calls that are possibly ones telemetry logged, whose bodies the server must not read.
 export function asked(column, index, cells, whole = false) {
   if (whole) cells = column.cells;
-  const tools = list => list.map(t => ({ id: t.id, at: t.at, outcome: t.outcome })), end = cells.find(c => c.kind === 'end');
-  const call = c => ({ tag: c.tag, at: c.at, outcome: c.outcome, ...(c.resent && { resent: true }), tools: tools(c.tools), strays: tools(c.strays) });
+  const tools = list => list.map(t => ({ id: t.id, at: t.at, outcome: t.outcome, ...(t.after && { waited: true }) })), end = cells.find(c => c.kind === 'end');
+  const call = c => ({ tag: c.tag, at: c.at, outcome: c.outcome, ...(c.resent && { resent: true }), ...(c.ran && { ran: (c.ran.likely ? 'likely_' : '') + c.ran.kind }), tools: tools(c.tools), strays: tools(c.strays) });
   return { column: index, session: column.id, whole, calls: cells.filter(c => c.kind !== 'end').map(call), after: end?.at ?? [], strays: tools(end?.strays ?? []), apart: column.apart };
 }

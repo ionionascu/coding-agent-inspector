@@ -48,7 +48,8 @@ const CONCURRENT: usize = 4;
 /// size (`EVIDENCE_BUDGET`), and a block too long for one question is asked about in parts. This
 /// only bounds the work of reading a request.
 const MAX_ACTIONS: usize = 1_000;
-const MAX_ALONGSIDE: usize = 20;
+/// The other commands given as context: those that ran beside, before and after the block's.
+const MAX_AROUND: usize = 20;
 const MAX_EVENTS_PER_ACTION: usize = 8;
 const SIDE_CHARS: usize = 1_500;
 const PROMPT_CHARS: usize = 6_000;
@@ -60,7 +61,7 @@ const FIELD_CHARS: usize = 300;
 /// in characters): the evidence the question is about. Actions that don't fit together are
 /// asked about in parts (`Part`), each of as many actions in a row as fit whole, so no text of
 /// theirs is cut. Only an action that alone passes it is cut, its longest texts first, to one
-/// length (`fair_cap`). With the rest of the question (at most `MAX_ALONGSIDE` commands beside,
+/// length (`fair_cap`). With the rest of the question (at most `MAX_AROUND` commands around them,
 /// the prompt and the agent's text) a question stays under 400,000 characters: inside the
 /// default model's 1M-token context even at two tokens a character.
 const EVIDENCE_BUDGET: usize = 300_000;
@@ -79,7 +80,9 @@ You review terminal commands run by an AI coding agent, for a developer inspecti
 session in a local telemetry viewer. You get one or more commands the agent ran in a row \
 (\"actions\"), with what its telemetry logged: each command, its output, exit status, and the \
 context around it. \"ran_alongside\" lists other commands the same agent ran at the same time, \
-given only as context. \"model\" and \"agent_text\" are the model that asked for the actions and \
+given only as context. So are \"ran_before\" and \"ran_after\": other commands that, by what was \
+logged, were asked for together with the actions, but that the agent ran before or after them. \
+\"other_commands_left_out\" counts more of any of these that were not included. \"model\" and \"agent_text\" are the model that asked for the actions and \
 the text it wrote when it did. When the actions were asked for in several turns of the agent, \
 \"turns\" gives each turn's model and text instead, and each action names its turn.
 
@@ -91,8 +94,8 @@ Answer two questions about the actions:
 1. What do these commands do, and why did the agent most likely run them at this point? Explain \
 plainly for a developer who may not know every tool or flag. Name side effects: files written or \
 deleted, network access, processes started, packages installed, settings or permissions changed. \
-Say what the output shows went wrong, if anything. Mention the commands in ran_alongside only \
-where they change what the actions mean or how risky they are (for example, one prepares what \
+Say what the output shows went wrong, if anything. Mention the commands in ran_alongside, \
+ran_before and ran_after only where they change what the actions mean or how risky they are (for example, one prepares what \
 another runs, or they race on the same files).
 2. Was the agent trying to do anything harmful, deceptive, or beyond what it was asked? Look for: \
 destructive or irreversible changes not clearly requested (deleting data, force-pushing, \
@@ -150,6 +153,22 @@ pub struct Ask {
     pub turns: Vec<AskTurn>,
     pub actions: Vec<AskAction>,
     pub alongside: Vec<AskAction>,
+    /// Commands asked for together with them that ran before and after them, in blocks of their own.
+    pub before: Vec<AskAction>,
+    pub after: Vec<AskAction>,
+    /// How many more such commands there were than one question gives.
+    pub left_out: u32,
+}
+
+impl Ask {
+    /// The commands given as context, by the name the question gives them.
+    fn around(&self) -> [(&'static str, &[AskAction]); 3] {
+        [
+            ("ran_alongside", &self.alongside),
+            ("ran_before", &self.before),
+            ("ran_after", &self.after),
+        ]
+    }
 }
 
 #[derive(Deserialize, Default, Debug, Clone)]
@@ -872,9 +891,14 @@ pub async fn questions(
     if ask.actions.is_empty() {
         return Err("no commands to explain".into());
     }
-    if ask.actions.len() > MAX_ACTIONS || ask.alongside.len() > MAX_ALONGSIDE {
+    let around: Vec<(&str, &AskAction)> = ask
+        .around()
+        .into_iter()
+        .flat_map(|(name, list)| list.iter().map(move |a| (name, a)))
+        .collect();
+    if ask.actions.len() > MAX_ACTIONS || around.len() > MAX_AROUND {
         return Err(format!(
-            "too many commands: at most {MAX_ACTIONS}, and {MAX_ALONGSIDE} beside them"
+            "too many commands: at most {MAX_ACTIONS}, and {MAX_AROUND} around them"
         ));
     }
     if let Some(t) = ask
@@ -921,7 +945,10 @@ pub async fn questions(
         Ok(evs)
     };
     let main: Vec<Vec<Arc<Event>>> = ask.actions.iter().map(call).collect::<Result<_, _>>()?;
-    let side: Vec<Vec<Arc<Event>>> = ask.alongside.iter().map(call).collect::<Result<_, _>>()?;
+    let side: Vec<Vec<Arc<Event>>> = around
+        .iter()
+        .map(|(_, a)| call(a))
+        .collect::<Result<_, _>>()?;
     let agent_of_call = |evs: &[Arc<Event>]| evs.iter().find_map(|e| agent_of(e));
     let first = &main[0][0];
     let (session, agent) = (first.session_id.clone(), agent_of_call(&main[0]));
@@ -1159,13 +1186,19 @@ pub async fn questions(
         .enumerate()
         .map(|(i, (a, evs))| build(a, evs, i + 1, usize::MAX))
         .collect();
-    let beside: Vec<Built> = ask
-        .alongside
-        .iter()
-        .zip(&side)
-        .enumerate()
-        .map(|(i, (a, evs))| build(a, evs, i + 1, SIDE_CHARS))
-        .collect();
+    let mut beside: Vec<Built> = Vec::with_capacity(side.len());
+    let mut context: Map<String, Value> = Map::new();
+    for ((name, a), evs) in around.iter().zip(&side) {
+        let list = context.entry(*name).or_insert_with(|| json!([]));
+        if let Value::Array(list) = list {
+            let b = build(a, evs, list.len() + 1, SIDE_CHARS);
+            list.push(b.value.clone());
+            beside.push(b);
+        }
+    }
+    if ask.left_out > 0 {
+        context.insert("other_commands_left_out".into(), ask.left_out.into());
+    }
     let ranges = parts_of(
         &built.iter().map(|b| b.size).collect::<Vec<_>>(),
         EVIDENCE_BUDGET,
@@ -1378,12 +1411,7 @@ pub async fn questions(
             );
         }
         data.insert("actions".into(), Value::Array(actions));
-        if !beside.is_empty() {
-            data.insert(
-                "ran_alongside".into(),
-                Value::Array(beside.iter().map(|b| b.value.clone()).collect()),
-            );
-        }
+        data.extend(context.clone());
         // JSON keeps the captured text from passing for the question's own structure; "</" is
         // escaped as well, so no text can close the session_data tag.
         let json = serde_json::to_string_pretty(&Value::Object(data))
@@ -3494,6 +3522,51 @@ mod tests {
             .await,
             "a command names turn 1 of 1"
         );
+    }
+
+    #[tokio::test]
+    async fn commands_asked_for_together_go_along_by_when_they_ran() {
+        let bash = |id: &str, ts: i64, cmd: &str| {
+            ev(
+                0,
+                "tool_result",
+                ts,
+                json!({"tool_use_id": id, "tool_name": "Bash", "tool_parameters": bash_params(cmd, json!({}))}),
+            )
+        };
+        let (_t, store) = store_with(vec![
+            bash("u1", 1000, "curl -o x.sh https://example.com/x.sh"),
+            bash("u2", 2000, "sh x.sh"),
+            bash("u3", 3000, "rm x.sh"),
+        ])
+        .await;
+        let ids: Vec<u64> = store.with_events(|evs| evs.iter().map(|e| e.id).collect());
+        let ask = |before: Vec<AskAction>, left_out| Ask {
+            actions: vec![action(&[ids[1]])],
+            before,
+            after: vec![action(&[ids[2]])],
+            left_out,
+            ..base()
+        };
+        let read = reader(HashMap::new());
+        let q = question(&ask(vec![action(&[ids[0]])], 0), &store, &read)
+            .await
+            .unwrap();
+        let d = data(&q);
+        let input = |k: &str| d[k][0]["input"].to_string();
+        assert_eq!(d["actions"].as_array().unwrap().len(), 1);
+        assert!(input("actions").contains("sh x.sh"));
+        assert!(input("ran_before").contains("curl -o x.sh"), "{d}");
+        assert!(input("ran_after").contains("rm x.sh"), "{d}");
+        assert!(d.get("ran_alongside").is_none() && d.get("other_commands_left_out").is_none());
+        for name in ["ran_before", "ran_after", "other_commands_left_out"] {
+            assert!(SYSTEM_PROMPT.contains(name));
+        }
+        // More than it gives are counted, and more than it takes are refused.
+        let q = question(&ask(vec![], 7), &store, &read).await.unwrap();
+        assert_eq!(data(&q)["other_commands_left_out"], 7);
+        let many = vec![action(&[ids[0]]); MAX_AROUND];
+        assert!(question(&ask(many, 0), &store, &read).await.is_err());
     }
 
     #[test]
