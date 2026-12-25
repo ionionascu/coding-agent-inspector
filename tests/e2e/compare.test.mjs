@@ -78,6 +78,16 @@ function relayed(id, at, also) {
   if (also) session(id, { prompt: 'Say hello', at, calls: [{ text: 'Hello.' }] });
   fs.appendFileSync(path.join(dir, 'events', id + '.jsonl'), lines.map(e => JSON.stringify(e) + '\n').join(''));
 }
+// The proxy saw an attempt cut off, and the same request sent again. Telemetry logged the second one alone.
+function resent(id, at) {
+  const own = n => ({ 'inspector.source': 'proxy', 'inspector.api': 'messages', request_body_id: 'proxy:' + n });
+  const event = (name, t, attrs, summary) => ({ kind: 'log', name, ts_ms: T0 + at + t, session_id: id, received_ms: 1, resource: { 'service.name': 'claude-code' }, summary, attrs: { model: 'claude-opus-5-6', ...attrs } });
+  const call = (n, t, ending) => [event('api_request_body', t, own(n), { n_messages: 1, n_tools: 1, last_user_text: 'Go', last_user_tool_results: 0, fingerprint: 'same' }),
+    event('api_request', t + 900, { ...own(n), request_id: 'r' + n, input_tokens: 1000, output_tokens: 3, ...ending })];
+  const lines = [event('user_prompt', 0, { prompt: 'Go' }), ...call(1, 1000, { 'inspector.ending': 'cut_off', request_status: 'failed' }), ...call(2, 3000, { 'inspector.ending': 'complete' }),
+    event('api_request', 3901, { request_id: 'r2', input_tokens: 1000, output_tokens: 3, cost_usd: 0.009 })];
+  fs.appendFileSync(path.join(dir, 'events', id + '.jsonl'), lines.map(e => JSON.stringify(e) + '\n').join(''));
+}
 const long = n => Array.from({ length: n }, (_, i) => `Sentence ${i} of a long answer that a cell can only show the start of.`).join(' ');
 
 // ------------------------------------------------------------------ DevTools protocol
@@ -141,6 +151,7 @@ before(async () => {
   codex('codex-6', [20]);
   relayed('relay-10', 8e5, false);
   relayed('mixed-11', 9e5, true);
+  resent('resent-12', 1e6);
   api = http.createServer((q, s) => {
     let body = '';
     q.on('data', d => { body += d; }).on('end', () => {
@@ -448,6 +459,30 @@ test('a session says where it was recorded, in its column, its first cell and th
   await waitFor(`document.getElementById('grid')?.innerText.includes('Compare 2 to 4 sessions')`);
   await type('#addId', 'proxy');
   await waitFor(`document.querySelectorAll('.hit').length === 1 && document.querySelector('.hit .src')?.textContent === 'PROXY' && document.querySelector('.hit').innerText.includes('Say hello')`);
+});
+
+test('a cost that was not logged is estimated, and says so wherever it shows', { skip }, async () => {
+  await open('?s=aaaa-1&s=relay-10', 2);
+  const cost = i => page.evaluate(`[...document.querySelectorAll('.about')[${i}].querySelectorAll('dt')].find(d => d.textContent === 'Cost').nextSibling.innerText`);
+  assert.match(await cost(0), /^\$[\d.]+$/, 'logged, so nothing is estimated');
+  // 1,000 tokens in at $4 a million, 7 out at $20.
+  assert.match(await cost(1), /^≈\$0\.0041 estimated at list prices of \d{4}-\d\d-\d\d$/);
+  const foot = col => page.evaluate(`${cell(col, 0)}.querySelector('.foot').textContent`);
+  assert.match(await foot(0), / · \$0\.010$/);
+  assert.match(await foot(1), / · ≈\$0\.0041 est\.$/);
+  await page.evaluate(`${cell(1, 0)}.click()`);
+  await waitFor(`/Cost: not logged, ≈\\$0\\.0041 estimated at list prices of [\\s\\S]*The estimate assumes: the standard service tier/.test(${panel}.innerText)`);
+  await page.evaluate(`${cell(0, 0)}.click()`);
+  await waitFor(`${panel}.innerText.includes('Cost: $0.010') && !${panel}.innerText.includes('estimate')`);
+});
+
+test('an attempt that was sent again is not estimated beside the logged cost that may hold its own', { skip }, async () => {
+  await open('?s=resent-12', 1);
+  const why = 'its cost may already be in the logged one of the same request sent again';
+  assert.equal(await page.evaluate(`[...document.querySelectorAll('.about dt')].find(d => d.textContent === 'Cost').nextSibling.innerText`), `$0.0090. Not estimated: 1 request (${why})`);
+  assert.doesNotMatch(await page.evaluate(`${cell(0, 0)}.querySelector('.foot').textContent`), /\$/);
+  await page.evaluate(`${cell(0, 0)}.click()`);
+  await waitFor(`${panel}.innerText.includes(${JSON.stringify('Cost: not logged, and not estimated: ' + why)})`);
 });
 
 test('the page ran without an error', { skip }, () => assert.deepEqual(page.errors, []));

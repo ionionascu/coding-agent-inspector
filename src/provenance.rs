@@ -2371,9 +2371,15 @@ impl Gaps {
 /// as a body file must be (`Limits::body_bytes`); None when the event holds none. Inline bodies
 /// arrive inside OTLP batches, which may be far larger.
 pub fn inline_body(e: &Event, max: u64) -> Option<Result<Value, Reason>> {
+    let sent = inline_sent(e, max)?;
+    Some(sent.map(|p| crate::proxy::canonical(e, p)))
+}
+
+/// The same body as it was sent, in its own API's format.
+pub fn inline_sent(e: &Event, max: u64) -> Option<Result<Value, Reason>> {
     let p = e.payload.as_ref()?;
     Some(if json_fits(p, max) {
-        Ok(crate::proxy::canonical(e, p.clone()))
+        Ok(p.clone())
     } else {
         Err(Reason::TooLarge)
     })

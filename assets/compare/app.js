@@ -1,7 +1,7 @@
 // The page: which sessions are shown (named in the address, so a comparison can be bookmarked), the
 // grid, the details panel and the questions. Everything captured is shown as text, never as HTML.
 import { createInspector } from './logic.js';
-import { MAX_SESSIONS, OUTCOMES, TOOL_OUTCOMES, align, asked, buildColumn, letter, notesOf, resultOf, samePrompt } from './cells.js';
+import { MAX_SESSIONS, OUTCOMES, TOOL_OUTCOMES, addEstimates, align, asked, buildColumn, letter, needsEstimate, notesOf, resultOf, samePrompt } from './cells.js';
 import { DENSITY, plan, sizes } from './sizes.js';
 
 const $ = id => document.getElementById(id);
@@ -29,6 +29,16 @@ function h(tag, props = {}, ...kids) {
 const fmtTok = n => (n == null ? '–' : n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + 'M' : n >= 1e4 ? Math.round(n / 1e3) + 'k' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n));
 const fmtCost = c => (c == null ? '' : c === 0 ? '$0' : '$' + c.toFixed(c < 0.01 ? 4 : c < 1 ? 3 : 2));
 const fmtDur = ms => (ms == null ? '' : ms < 1000 ? Math.round(ms) + 'ms' : ms < 6e4 ? (ms / 1000).toFixed(1) + 's' : ms < 36e5 ? `${Math.floor(ms / 6e4)}m ${Math.round(ms % 6e4 / 1000)}s` : `${Math.floor(ms / 36e5)}h ${Math.round(ms % 36e5 / 6e4)}m`);
+const fmtEstimate = c => '≈' + fmtCost(c);
+const ESTIMATE = 'Worked out from the tokens, at the providers\' public list prices. A subscription or a discount costs something else.';
+// What a session cost: what was logged, and apart from it what was estimated.
+function cost({ cost: logged, estimate: e }) {
+  if (e?.error) return [logged == null ? 'not logged' : fmtCost(logged), h('span', { class: 'warn' }, ` (could not estimate the rest: ${e.error})`)];
+  if (!e) return [logged == null ? 'not logged' : fmtCost(logged)];
+  const left = e.without.map(([why, n]) => `${plural(n, 'request')} (${why})`).join(', ');
+  return [e.calls === 0 ? (logged == null ? 'not logged' : fmtCost(logged)) : h('span', { title: ESTIMATE }, (logged ? `${fmtCost(logged)} logged + ` : '') + `${fmtEstimate(e.usd)} estimated`),
+    h('span', { class: 'dim' }, e.calls > 0 && ` at list prices of ${e.checked}`, left && `. Not estimated: ${left}`)];
+}
 const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? '' : 's'}`;
 const hue = i => Math.round((i * 137.5 + 200) % 360);
 const badge = a => h('span', { class: `agent a-${a.cls}`, title: a.name, role: 'img', 'aria-label': a.name }, a.glyph);
@@ -78,6 +88,10 @@ async function load(id, again = false) {
   let now;
   try { const v = await api('/api/sessions/' + encodeURIComponent(id)); now = { column: buildColumn(createInspector(), v.id, v.events) }; }
   catch (e) { now = { error: e.message }; }
+  if (now.column && needsEstimate(now.column)) {
+    try { addEstimates(now.column, await api('/api/estimates', { cells: [asked(now.column, 0, [], true)] })); }
+    catch (e) { now.column.totals.estimate = { error: e.message }; }
+  }
   S.columns.set(id, now);
   settle(id);
 }
@@ -166,7 +180,7 @@ function about(id, i, same) {
   row(c.models.length === 1 ? 'Model' : 'Models', c.models.join(', ') || '–');
   row('Work', `${plural(t.calls, 'request')}, ${plural(t.tools, 'tool call')}, ${plural(t.prompts, 'prompt')}`);
   row('Tokens', `${fmtTok(t.input + t.output)} total: ${fmtTok(t.input)} in (${fmtTok(t.cached)} cached), ${fmtTok(t.output)} out`);
-  row('Cost', t.cost == null ? 'not logged' : fmtCost(t.cost));
+  row('Cost', ...cost(t));
   row('Time', `${new Date(c.started).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}, ${fmtDur(c.last - c.started)}`);
   const wrong = [[t.refused, 'refused'], [t.errors, 'API error'], [t.rejected, 'rejected'], [t.failed, 'failed']].filter(([n]) => n);
   if (wrong.length) row('Trouble', h('span', { class: 'bad' }, wrong.map(([n, w]) => (w === 'API error' ? plural(n, w) : w === 'refused' ? `${n} refused` : `${plural(n, 'tool call')} ${w}`)).join(', ')));
@@ -201,7 +215,7 @@ function cell(id, column, c, z) {
   const said = c.why || c.text, thought = !said && !c.tools.length ? c.thinking : '';
   const n = plan(z, { notes: need(notes), given: need(given), answer: need(said || thought), tools: c.tools.map(t => !!resultOf(t)) });
   const tools = toolLines(c.tools, n);
-  const foot = [since, c.dur != null && fmtDur(c.dur), c.tin != null && `${fmtTok(c.tin)} in`, c.tout != null && `${fmtTok(c.tout)} out`, c.cost != null && fmtCost(c.cost)];
+  const foot = [since, c.dur != null && fmtDur(c.dur), c.tin != null && `${fmtTok(c.tin)} in`, c.tout != null && `${fmtTok(c.tout)} out`, c.cost != null ? fmtCost(c.cost) : c.estimate != null && `${fmtEstimate(c.estimate)} est.`];
   return button([c.sub && 'sub', c.side && 'side', look === 'bad' && 'o-bad', look === 'warn' && 'o-warn'].filter(Boolean).join(' '), key, i,
     h('div', { class: 'top' }, c.tag && h('span', { class: 'tag' }, '#' + c.tag), c.sub && h('span', { class: 'chip sub', title: c.sub.task || c.sub.name }, c.sub.name),
       c.purpose && h('span', { class: 'dim' }, c.purpose.replace(/_/g, ' ')), h('span', { class: 'model', title: c.model }, (c.model ?? '').replace(/^claude-/, '')),
@@ -342,7 +356,9 @@ const detailEnd = v => [...part('Not answered', list(v.prompts_without_a_request
 function detail(r, differs = []) {
   const facts = [['Outcome', r.outcome], ['Model', r.model], ['Stop reason', r.stop_reason], ['Time', new Date(r.time).toLocaleString()], ['Duration', fmtDur(r.duration_ms)],
     ['Tokens', [['in', r.input_tokens], ['cache read', r.cache_read_tokens ?? r.cached_tokens], ['cache write', r.cache_write_tokens], ['out', r.output_tokens]].filter(([, n]) => n != null).map(([w, n]) => `${n.toLocaleString()} ${w}`).join(', ')],
-    ['Cost', fmtCost(r.cost_usd)]].filter(([, v]) => v);
+    ['Cost', r.cost_usd != null ? fmtCost(r.cost_usd) : r.estimated_cost_usd != null ? h('span', { title: ESTIMATE }, `not logged, ${fmtEstimate(r.estimated_cost_usd)} estimated at list prices of ${r.estimated_from_prices_of}`)
+      : r.cost_not_estimated && `not logged, and not estimated: ${r.cost_not_estimated}`],
+    ['The estimate assumes', r.estimate_assumes?.join(', ')]].filter(([, v]) => v);
   return [h('div', {}, facts.map(([k, v]) => h('div', {}, h('span', { class: 'dim' }, k + ': '), v))),
     ...differs.map(d => h('p', { class: 'warn' }, `≠ ${d.what}: ${d.telemetry} (telemetry), ${d.proxy} (proxy)`)),
     ...part('Refusal', r.stop_details), ...part('Errors', list(r.errors), true), ...part('Your prompt', list(r.prompt), true), ...part(r.prompt ? 'Also given' : 'Given', list(r.other_input), true),

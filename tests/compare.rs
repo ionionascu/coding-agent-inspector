@@ -647,6 +647,119 @@ async fn a_codex_subagents_call_has_its_name_duration_and_cost() {
 }
 
 #[tokio::test]
+async fn a_cost_that_was_not_logged_is_estimated_and_never_passed_off_as_logged() {
+    let reply = json!({"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "model": "m", "usage": {}});
+    let (base, seen) = fake_api(vec![(200, reply)]).await;
+    let dir = Dir::new();
+    let relayed = |name: &str, seq: i64, attrs: Value| {
+        let mut e = event("s", name, seq, attrs);
+        for (k, v) in [("source", "proxy"), ("api", "responses")] {
+            e["attrs"][format!("inspector.{k}")] = v.into();
+        }
+        e
+    };
+    std::fs::create_dir_all(dir.0.join("proxy-bodies")).unwrap();
+    // OpenAI's own format tells the tier: reading it as the inspector does would lose it.
+    let body = json!({"id": "x", "model": "gpt-6.3-astra", "output": [], "service_tier": "priority",
+        "usage": {"input_tokens": 1000, "output_tokens": 100}});
+    std::fs::write(dir.0.join("proxy-bodies/p.json"), body.to_string()).unwrap();
+    let tokens = |model: &str| json!({"model": model, "input_tokens": 1000, "output_tokens": 100, "inspector.ending": "complete"});
+    dir.session(
+        "s",
+        &[
+            event(
+                "s",
+                "api_request",
+                1,
+                json!({"model": "claude-opus-5-6", "input_tokens": 1000, "cost_usd": "0.5"}),
+            ),
+            with_body(
+                relayed("api_response_body", 2, json!({"model": "gpt-6.3-astra"})),
+                "p.json",
+            ),
+            relayed("api_request", 3, tokens("gpt-6.3-astra")),
+            relayed("api_request", 4, tokens("codex-auto-review")),
+            relayed("api_request_body", 5, json!({"model": "gpt-6.3-astra"})),
+        ],
+    );
+    let srv = Server::start(
+        &dir,
+        &[],
+        &[
+            ("INSPECTOR_ANTHROPIC_API_KEY", KEY),
+            ("INSPECTOR_ANTHROPIC_BASE_URL", &base),
+        ],
+    );
+    let e = srv.json("/api/sessions/s").await["events"].clone();
+    let at = |list: &[usize]| list.iter().map(|i| e[i]["at"].clone()).collect::<Vec<_>>();
+    let calls: Vec<Value> = [at(&[0]), at(&[1, 2]), at(&[3]), at(&[4])]
+        .iter()
+        .enumerate()
+        .map(|(i, at)| json!({"tag": i + 1, "at": at, "outcome": "completed"}))
+        .collect();
+    let asked = json!({"cells": [{"column": 0, "session": "s", "whole": true, "calls": calls}]});
+    let (status, v) = srv.post("/api/estimates", &asked).await;
+    assert_eq!(status, 200, "{v}");
+    let list = &v["cells"][0];
+    // 1,000 in at $8 a million and 100 out at $40, twice for the faster tier.
+    assert!(
+        (list[1]["usd"].as_f64().unwrap() - 0.024).abs() < 1e-9,
+        "{v}"
+    );
+    assert_eq!(list[1]["assumes"], json!([]));
+    assert_eq!(
+        list[2],
+        json!({"why": "no list price for codex-auto-review"})
+    );
+    assert_eq!((&list[0], &list[3]), (&Value::Null, &Value::Null));
+    // A question's evidence says the same, under a name of its own.
+    let (status, v) = srv.post("/api/ask", &asked).await;
+    assert_eq!(status, 200, "{v}");
+    let (_, sent) = seen.lock().unwrap()[0].clone();
+    let text = sent["messages"][0]["content"][0]["text"].as_str().unwrap();
+    let data = text
+        .trim_start_matches("<session_data>\n")
+        .trim_end_matches("\n</session_data>");
+    let data: Value = serde_json::from_str(data).unwrap();
+    let r = &data[0]["requests"];
+    assert_eq!(r[0]["cost_usd"], json!(0.5));
+    assert!(r[0].get("estimated_cost_usd").is_none());
+    assert_eq!(r[1]["estimated_cost_usd"], list[1]["usd"]);
+    assert!(r[1].get("cost_usd").is_none());
+    assert_eq!(r[2]["cost_not_estimated"], list[2]["why"]);
+    assert!(
+        sent["system"]
+            .as_str()
+            .unwrap()
+            .contains("estimated_cost_usd")
+    );
+    // One sent again, whose cost the logged one may hold, has no estimate of its own, wherever it shows.
+    let mut resent = asked.clone();
+    resent["cells"][0]["calls"][1]["resent"] = true.into();
+    let why = json!("its cost may already be in the logged one of the same request sent again");
+    let (status, v) = srv.post("/api/estimates", &resent).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["cells"][0][1], json!({"why": why}));
+    let (status, v) = srv.post("/api/details", &resent).await;
+    assert_eq!(status, 200, "{v}");
+    let text = v.to_string();
+    assert!(
+        text.contains(&format!("\"cost_not_estimated\":{why}")),
+        "{text}"
+    );
+    assert!(!text.contains("estimated_cost_usd"), "{text}");
+    // Only its own page may ask, and only about what is captured.
+    let from = |o| srv.post_from("/api/estimates", asked.to_string(), o, "application/json");
+    assert_eq!(from(Some("http://evil.example")).await.0, 403);
+    let gone = json!({"cells": [{"column": 0, "session": "gone", "calls": []}]});
+    assert_eq!(srv.post("/api/estimates", &gone).await.0, 400);
+    assert_eq!(
+        srv.post("/api/estimates", &json!({"cells": []})).await.0,
+        400
+    );
+}
+
+#[tokio::test]
 async fn a_prompt_no_request_answered_is_told_and_one_that_waited_sets_no_time() {
     let dir = Dir::new();
     dir.session(

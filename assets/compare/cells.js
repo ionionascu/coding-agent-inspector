@@ -144,6 +144,18 @@ export function buildColumn(app, id, events) {
     return { text: given.join('\n'), key, at: [] };
   };
 
+  // An attempt without a logged cost whose agent sent the same request again, at a cost it logged: that
+  // cost includes the failed attempts' (Claude Code before 2.1.349, see Graph.retriedCalls), so nothing
+  // is estimated for it. Without the query source: the proxy's record of an attempt may name none.
+  const paid = new Map(), yours = Graph.userPromptTimes(s.cevents);
+  const sentAs = r => ({ id: r.key, ...r.req, qsrc: '', main: !r.req.who, ended: r.view.cost != null });
+  for (const r of s.rows) {
+    if (r.type !== 'api' || r.view.cost == null || !r.req?.fp) continue;
+    if (!paid.has(r.req.fp)) paid.set(r.req.fp, []);
+    paid.get(r.req.fp).push(sentAs(r));
+  }
+  const resent = r => paid.has(r.req?.fp) && Graph.retriedCalls([sentAs(r), ...paid.get(r.req.fp)], yours).has(r.key);
+
   const cells = [], waiting = new Map();   // agent -> what its next request answers to
   const pending = who => { if (!waiting.has(who)) waiting.set(who, { prompts: [], notes: [], strays: [], at: [] }); return waiting.get(who); };
   let ended = null, title = null, gaps = 0;
@@ -190,7 +202,7 @@ export function buildColumn(app, id, events) {
       cells.push({ kind: 'call', key: keyOf(r), tag: r.link.tag, ts: r.ts, side, purpose: side || v.qsrc === 'compact' ? v.qsrc : '', who: r.who, sub,
         model: v.model.replace(/^↪ /, ''), prompts, promptKey: w.prompts[0] ? w.prompts[0].key ?? req?.cell?.input_key ?? null : null, notes: w.notes, input: prompts.length && (read || !lost.length) ? '' : given.join('\n'),
         fed, thinking: clean(resp?.cell?.thinking), text: clean(text), outcome, why: callWhy(r, outcome), stop: v.stop ?? '', tools: tools.get(r) ?? [], strays: w.strays, differs: r.diff,
-        tin, tout: tok.out ?? null, cost: v.cost, dur: v.dur, at: [...w.prompts.flatMap(p => p.at), ...w.at, ...at(r.events)] });
+        tin, tout: tok.out ?? null, cost: v.cost, resent: resent(r), dur: v.dur, at: [...w.prompts.flatMap(p => p.at), ...w.at, ...at(r.events)] });
     } else if (strayOf.has(r)) {
       // A tool call whose own request was not captured is no request: a cell of its own would shift every
       // request after it off the row it is compared on. It goes with the next request of its agent.
@@ -286,12 +298,30 @@ export function samePrompt(columns) {
   return columns.map((c, i) => columns.flatMap((o, j) => (j !== i && c?.promptKey && c.promptKey === o?.promptKey ? [letter(j)] : [])));
 }
 
+// Whether some request has tokens and no logged cost, which the server may estimate (src/compare/prices.rs).
+const uncosted = c => c.kind === 'call' && c.cost == null && (c.tin != null || c.tout != null);
+export const needsEstimate = column => column.cells.some(uncosted);
+// Puts the server's answer about the whole column (`asked`) into it: `estimate` of each cell, and in the
+// totals their sum, apart from what was logged, with what it leaves out: [[why, how many requests], …].
+export function addEstimates(column, { checked, cells: [list] }) {
+  const out = { usd: 0, calls: 0, checked, without: [] }, without = new Map();
+  column.cells.filter(c => c.kind !== 'end').forEach((c, i) => {
+    if (c.cost != null) return;
+    c.estimate = list[i]?.usd ?? null;
+    if (c.estimate != null) { out.usd += c.estimate; out.calls++; return; }
+    const why = list[i]?.why ?? 'no tokens logged';
+    without.set(why, (without.get(why) ?? 0) + 1);
+  });
+  out.without = [...without];
+  column.totals.estimate = out;
+}
+
 // A cell as the server is asked about it. The first cell of a column stands for the whole session: all its
 // requests, as in its totals, also those the grid hides (side calls, subagents). `apart` names what is no
 // evidence: the calls that are possibly ones telemetry logged, whose bodies the server must not read.
 export function asked(column, index, cells, whole = false) {
   if (whole) cells = column.cells;
   const tools = list => list.map(t => ({ id: t.id, at: t.at, outcome: t.outcome })), end = cells.find(c => c.kind === 'end');
-  const call = c => ({ tag: c.tag, at: c.at, outcome: c.outcome, tools: tools(c.tools), strays: tools(c.strays) });
+  const call = c => ({ tag: c.tag, at: c.at, outcome: c.outcome, ...(c.resent && { resent: true }), tools: tools(c.tools), strays: tools(c.strays) });
   return { column: index, session: column.id, whole, calls: cells.filter(c => c.kind !== 'end').map(call), after: end?.at ?? [], strays: tools(end?.strays ?? []), apart: column.apart };
 }

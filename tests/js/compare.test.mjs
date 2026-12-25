@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { log, span, reset } from './harness.mjs';
-import { align, asked, buildColumn, notesOf, samePrompt, shown, OUTCOMES, TOOL_OUTCOMES } from '../../assets/compare/cells.js';
+import { addEstimates, align, asked, buildColumn, needsEstimate, notesOf, samePrompt, shown, OUTCOMES, TOOL_OUTCOMES } from '../../assets/compare/cells.js';
 import { DENSITY, plan, share, sizes } from '../../assets/compare/sizes.js';
 
 const asset = f => fs.readFileSync(new URL(`../../assets/${f}`, import.meta.url), 'utf8');
@@ -570,6 +570,48 @@ test('a session telemetry and the proxy both hold has the cells and totals of te
   reset();
   const cut = column(prox().map(e => e.name === 'api_request_body' ? { ...e, cell: null } : e));
   assert.deepEqual(calls(cut)[0].prompts, ['Fix i']);
+});
+
+test('an estimate goes to the request it is for, and is summed apart from logged costs', () => {
+  reset();
+  // The first request's cost is logged, the last one's end is not.
+  const mixed = column([prompt(1, 'Go'), ...call(1, 1), ...[2, 3, 4, 5].flatMap(n => relayed(n, n * 2)), ...relayed(6, 12).slice(0, 1)]);
+  assert.equal(needsEstimate(mixed), true);
+  const sent = asked(mixed, 0, [], true).calls;
+  assert.equal(sent.length, 6);
+  addEstimates(mixed, { checked: '2026-01-02', cells: [[null, { usd: 0.25, assumes: [] }, { usd: 0, assumes: [] }, { why: 'no list price for x' }, { why: 'no list price for x' }, null]] });
+  assert.deepEqual(calls(mixed).map(c => [c.cost, c.estimate]), [[0.01, undefined], [null, 0.25], [null, 0], [null, null], [null, null], [null, null]]);
+  assert.equal(mixed.totals.cost, 0.01, 'what was logged stays what it was');
+  assert.deepEqual(mixed.totals.estimate, { usd: 0.25, calls: 2, checked: '2026-01-02', without: [['no list price for x', 2], ['no tokens logged', 1]] });
+  // Nothing to estimate: every cost was logged, or no tokens were.
+  reset();
+  assert.equal(needsEstimate(column([prompt(1, 'Go'), ...call(1, 1)])), false);
+  reset();
+  assert.equal(needsEstimate(column(relayed(1, 1).slice(0, 1))), false);
+});
+
+test('an attempt whose cost may be in that of the same request sent again is named to the server', () => {
+  // The proxy alone saw the first attempt end (Claude Code before 2.1.349 logs nothing for it). `whole`: what the request holds.
+  const attempt = (n, t, { whole = 'same', ending = 'cut_off', ...a } = {}) => relayed(n, t, a).map(e => ({ ...e,
+    ...(e.name === 'api_request_body' && { summary: { ...e.summary, fingerprint: whole } }),
+    ...(e.name === 'api_request' && { attrs: { ...e.attrs, 'inspector.ending': ending } }) }));
+  const resent = events => { reset(); return asked(column(events()), 0, [], true).calls.map(c => c.resent ?? false); };
+  const cost = (n, t) => call(n, t).filter(e => e.name === 'api_request');
+  const start = (n, t) => call(n, t).filter(e => e.name === 'api_request_body').map(e => ({ ...e, summary: { fingerprint: 'same' } }));
+  const again = (n, t) => attempt(n, t, { ending: 'complete' });
+  assert.deepEqual(resent(() => [prompt(1, 'Go'), ...attempt(1, 1), ...again(2, 4), ...cost(2, 4)]), [true, false]);
+  assert.deepEqual(resent(() => [prompt(1, 'Go'), ...attempt(1, 1), ...attempt(2, 4), ...again(3, 8), ...cost(3, 8)]), [true, true, false], 'each failed attempt');
+  assert.deepEqual(resent(() => [prompt(1, 'Go'), ...start(1, 1), ...attempt(1, 1), ...start(2, 4), ...again(2, 4), ...cost(2, 4)]), [true, false], 'telemetry logged the requests too');
+  // Only the attempt telemetry knows nothing of is named by what it asks for (Relay.purposeOf).
+  const title = events => claude(events).map(e => e.name === 'api_request_body' ? { ...e, summary: { ...e.summary, n_tools: 0, last_user_text: '<session>Go</session>' } } : e);
+  assert.deepEqual(resent(() => [prompt(1, 'Go'), ...title([...attempt(1, 1), ...again(2, 4)]), ...cost(2, 4)]), [true, false], 'a side call');
+  // Nothing says that the later cost holds this one: another request, another agent's, one you sent
+  // again yourself, one before it, or one without a logged cost.
+  assert.deepEqual(resent(() => [prompt(1, 'Go'), ...attempt(1, 1, { whole: 'other' }), ...again(2, 4), ...cost(2, 4)]), [false, false]);
+  assert.deepEqual(resent(() => [prompt(1, 'Go'), ...attempt(1, 1, { agent_id: 'a1111111111111111' }), ...again(2, 4), ...cost(2, 4)]), [false, false]);
+  assert.deepEqual(resent(() => [prompt(1, 'Go'), ...attempt(1, 1, { ending: 'cancelled' }), prompt(4, 'Go'), ...again(2, 4), ...cost(2, 4)]), [false, false]);
+  assert.deepEqual(resent(() => [prompt(1, 'Go'), ...again(1, 1), ...cost(1, 1), ...attempt(2, 4)]), [false, false]);
+  assert.deepEqual(resent(() => [prompt(1, 'Go'), ...attempt(1, 1), ...again(2, 4)]), [false, false]);
 });
 
 test('a tool call known from bodies alone returned or failed, and never succeeded', () => {

@@ -24,7 +24,7 @@ Also keep reading what a few earlier Claude Code and Codex releases log. When a 
 
 Prioritize the model, request data and prompt on requests, and content, tool calls, tokens and cost on responses. Data that neither telemetry nor the proxy holds is out of scope, including redacted extended thinking and calls made while the inspector was stopped. See [docs/limitations.md](docs/limitations.md) for capture gaps.
 
-Never show an inference as a fact, anywhere: show what was not logged as unknown, label what is inferred (*likely cancelled*, *possibly the same call*), tell a check that could not read all it needs from one that found nothing, and never estimate tokens or cost.
+Never show an inference as a fact, anywhere: show what was not logged as unknown, label what is inferred (*likely cancelled*, *possibly the same call*), tell a check that could not read all it needs from one that found nothing, and never estimate tokens or cost. The one exception is a cost in `session-compare`, marked as an estimate ([Session compare](#session-compare)).
 
 ## Storage and ingestion
 
@@ -72,11 +72,13 @@ Never show an inference as a fact, anywhere: show what was not logged as unknown
 - Tell a tool call's input as the inspector does (`executed_input` in `src/provenance.rs`, `Inputs` in `src/explain.rs`): when it was rewritten before it ran, both what was asked for and what ran. Read a Codex call's subagent, duration and cost as `assets/codex.js` does (`src/codex.rs`).
 - Read a prompt under either name (`prompt`, `prompt_text`). One logged hidden, or not at all, is what its request adds: without a prompt event, only for a main-agent request that adds text and no tool result, before any prompt was logged.
 - When a tool call's end was not logged, the result a later request gave the model says how it ended. An output only its span or event holds makes it *returned*, never a call without a result.
+- Estimate a request's cost only when it has logged tokens and no logged cost (`src/compare/prices.rs`, the one place that works a cost out: the page, the details and a question's evidence take it from there). Mark it `≈` and *estimated* wherever it shows, keep it apart from logged costs, also in sums (`estimated_cost_usd` in the evidence, never `cost_usd`), and say what it assumes, the day of the prices, and which requests have none and why. Never estimate tokens. What is known to be priced in a way the table doesn't hold (a tier, a region, a fallback, any other step `usage.iterations` lists beside its messages) gets no estimate. Nor does an attempt whose identical request was sent again at a logged cost (`resent`, judged by `Graph.retriedCalls`): that cost may include it.
+- Prices are list prices in `rules/prices.toml`, copied from the providers' own pages with the day they were `checked`: never fetched, and never written from memory. When a change touches them, compare the whole file with both pages.
 - Closing the panel keeps the selection, with a bar to open it again. Where the panel covers the grid, selecting doesn't open it. Forget what is selected or open in a session no longer shown, also after Back.
 - Mark two prompts as the same only by the hash of their whole texts, spacing included (but for blank ends, line-end style and reminders). A question about a whole session has all its requests, whatever the grid hides.
 - Only a model request, and the session's end, takes a row. A tool call whose own request was not captured goes with the next captured request of its agent, else the session's end, as a `stray`: apart from the tools that request asked for, in the cell, the details and a question's evidence. It counts in the totals.
 - Mark each request of a subagent as its own. A session's end, and what an agent of your own logged there, has a cell too.
-- Questions go to the Anthropic API only when you ask, from the page itself (`Origin`), with evidence the server reads from the capture. The page sends only where events are stored (also those of calls that are *possibly the same*, `apart`, which the server must not read tool results from), outcomes as fixed words and what you typed. Leave out account attributes.
+- Questions go to the Anthropic API only when you ask, from the page itself (`Origin`), with evidence the server reads from the capture. The page sends only where events are stored (also those of calls that are *possibly the same*, `apart`, which the server must not read tool results from), outcomes as fixed words, whether a request was `resent`, and what you typed. Leave out account attributes.
 
 ## Call correlation
 
@@ -163,7 +165,7 @@ Every change ships with tests. Cover each product requirement and invariant, inc
 | Test location | What to exercise |
 | --- | --- |
 | End of each Rust file under `src/`, `src/proxy/` and `src/compare/`, in `#[cfg(test)] mod tests` | Decoding, summaries, storage, paths and header checks, shell syntax, provenance, and the prompts of Explain and compare's questions. Use `src/test_util.rs` for scratch folders. |
-| `examples` in `rules/*.toml` | What a command names, per program, cmdlet or language, and what provenance reads: one example at least for each entry, checked by `cargo test`. |
+| `examples` in `rules/*.toml` | What a command names, per program, cmdlet or language, and what provenance reads: one example at least for each entry, checked by `cargo test`. In `prices.toml`, one for each kind of price. |
 | `tests/server.rs` | Reproduce reported backend scenarios with real OTLP POSTs. Use the binary and real WebSockets for HTTP, disk and process behavior, including retries, restarts and shutdown. |
 | `tests/proxy.rs` | The proxy of the real binary, over HTTP and WebSocket, with a stand-in provider that decides every byte it answers. |
 | `tests/compare.rs` | The `session-compare` binary over HTTP, with a stand-in for the Messages API. |
