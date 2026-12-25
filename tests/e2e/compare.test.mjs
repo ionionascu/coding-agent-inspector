@@ -88,6 +88,17 @@ function resent(id, at) {
     event('api_request', 3901, { request_id: 'r2', input_tokens: 1000, output_tokens: 3, cost_usd: 0.009 })];
   fs.appendFileSync(path.join(dir, 'events', id + '.jsonl'), lines.map(e => JSON.stringify(e) + '\n').join(''));
 }
+// The proxy's record of one Codex request sent with Daybreak on.
+function daybreak(id, at) {
+  const access_programs = { cyber: 'daybreak_blue' };
+  const event = (name, t, attrs, body) => ({ kind: 'log', name, ts_ms: T0 + at + t, session_id: id, received_ms: 1, resource: { 'service.name': 'codex_cli_rs' }, summary: { n_messages: 1 }, payload: body,
+    attrs: { 'inspector.source': 'proxy', 'inspector.api': 'responses', request_body_id: 'proxy:1', model: 'gpt-6', 'conversation.id': id, ...attrs } });
+  const lines = [event('api_request_body', 0, {}, { model: 'gpt-6', access_programs, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Check this' }] }] }),
+    event('api_request', 900, { request_id: 'resp_1', 'inspector.ending': 'complete' }),
+    event('api_response_body', 901, { request_id: 'resp_1' }, [{ type: 'response.metadata', metadata: { openai_chatgpt_moderation_metadata: { final_answer: { daybreakBlueApplied: true } } } },
+      { type: 'response.completed', response: { id: 'resp_1', model: 'gpt-6', status: 'completed', access_programs, output: [] } }])];
+  fs.writeFileSync(path.join(dir, 'events', id + '.jsonl'), lines.map(e => JSON.stringify(e) + '\n').join(''));
+}
 const long = n => Array.from({ length: n }, (_, i) => `Sentence ${i} of a long answer that a cell can only show the start of.`).join(' ');
 
 // ------------------------------------------------------------------ DevTools protocol
@@ -459,6 +470,17 @@ test('a session says where it was recorded, in its column, its first cell and th
   await waitFor(`document.getElementById('grid')?.innerText.includes('Compare 2 to 4 sessions')`);
   await type('#addId', 'proxy');
   await waitFor(`document.querySelectorAll('.hit').length === 1 && document.querySelector('.hit .src')?.textContent === 'PROXY' && document.querySelector('.hit').innerText.includes('Say hello')`);
+});
+
+test('the first cells tell the cyber access, once one of the sessions has it', { skip }, async t => {
+  daybreak('daybreak-14', 12e5);
+  t.after(() => fs.rmSync(path.join(dir, 'events', 'daybreak-14.jsonl')));
+  const access = `[...document.querySelectorAll('.about')].map(a => [...a.querySelectorAll('dt')].find(d => d.textContent === 'Cyber access')?.nextElementSibling.innerText ?? null)`;
+  await open('?s=daybreak-14&s=codex-6&s=mixed-11', 3);
+  assert.deepEqual(await page.evaluate(access), ['Daybreak Blue: asked for by 1 request, named in 1 answer\nDaybreak Blue applied, says the moderation record of 1 answer',
+    'not logged. Codex\'s telemetry leaves it out: only the proxy records it.', 'not logged. Claude\'s API tells it only when it refuses a request.']);
+  await open('?s=codex-6&s=mixed-11', 2);
+  assert.deepEqual(await page.evaluate(access), [null, null], 'none has it: nothing to compare');
 });
 
 test('a cost that was not logged is estimated, and says so wherever it shows', { skip }, async () => {

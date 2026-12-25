@@ -156,7 +156,7 @@ export function buildColumn(app, id, events) {
   }
   const resent = r => paid.has(r.req?.fp) && Graph.retriedCalls([sentAs(r), ...paid.get(r.req.fp)], yours).has(r.key);
 
-  const cells = [], waiting = new Map();   // agent -> what its next request answers to
+  const cells = [], cyber = [], waiting = new Map();   // agent -> what its next request answers to
   const pending = who => { if (!waiting.has(who)) waiting.set(who, { prompts: [], notes: [], strays: [], at: [] }); return waiting.get(who); };
   let ended = null, title = null, gaps = 0;
   for (const r of s.rows) {
@@ -194,6 +194,7 @@ export function buildColumn(app, id, events) {
       const lost = w.prompts.filter(p => p.lost), read = lost.length > 0 && lost.length === w.prompts.length && (lost.length === 1 ? given.length > 0 : lost.length === given.length);
       if (read) lost.forEach((p, i) => { p.text = lost.length === 1 ? given.join('\n') : given[i]; });
       const prompts = w.prompts.map(p => p.text);
+      cyber.push(cyberOf(r.events));
       const sub = r.who ? subById.get(r.who) ?? { id: r.who, index: subs.length, name: r.who.replace(/^name:/, '') } : null;
       const tok = v.tokens ?? {}, parts = [tok.in, tok.cr, tok.cw].filter(n => n), tin = parts.length || tok.out ? parts.reduce((a, b) => a + b, 0) : null, outcome = callOutcome(r);
       if (sub && subById.has(sub.id)) { sub.calls++; sub.tokens += (tin ?? 0) + (tok.out ?? 0); }
@@ -234,7 +235,7 @@ export function buildColumn(app, id, events) {
   const calls = cells.filter(c => c.kind === 'call'), all = cells.flatMap(c => [...c.tools, ...c.strays]), count = (list, k) => list.filter(x => x.outcome === k).length;
   return {
     id: s.id, asked: id, apart: s.rows.filter(r => r.maybe).flatMap(r => at(r.events)), agent, service: s.meta.service ?? '', source: s.source, gaps, version: s.meta.version ?? '', title, prompt: first?.prompts[0] ?? clean(s.title), promptKey: first ? first.promptKey : unanswered[0]?.key ?? null,
-    models: s.models, subagents: subs, started: s.first, last: s.last, exited: s.exited != null, cells,
+    models: s.models, cyber: cyberFacts(cyber), subagents: subs, started: s.first, last: s.last, exited: s.exited != null, cells,
     totals: { calls: calls.length, tools: all.length, prompts: cells.reduce((n, c) => n + c.prompts.length, 0), input: s.tin + s.tcr + s.tcw, cached: s.tcr, output: s.tout, cost: s.noCost ? null : s.cost,
       refused: count(calls, 'refused'), errors: count(calls, 'error'), rejected: count(all, 'rejected') + count(all, 'blocked'), failed: count(all, 'failed') },
   };
@@ -264,6 +265,33 @@ function callWhy(r, o) {
   if (o === 'error') return v.l1.split('  ')[0];
   return '';
 }
+// What the records of one call tell of its cyber access. OpenAI's bodies name a program (Cyber in
+// src/compare/capture.rs). Anthropic's API says it only in words, where it refuses a request: the tier the
+// account has, or that one can apply for the Cyber Verification Program (seen in December 2026).
+function cyberOf(events) {
+  const of = name => events.filter(e => e.name === name), program = list => list.map(e => e.cell?.cyber_program).find(Boolean) ?? null;
+  const asked = of('api_request_body'), answers = of('api_response_body');
+  const said = answers.map(e => e.summary?.stop_details).filter(d => d?.category === 'cyber').map(d => String(d.explanation ?? '')).join('\n');
+  return { read: asked.some(e => e.cell), asked: program(asked), named: program(answers), applied: answers.some(e => e.cell?.daybreak_blue_applied),
+    tier: said.match(/\bYou have ([A-Z][A-Za-z ]{0,40}? Access)\b/)?.[1] ?? null, apply: /\bapply for the Cyber Verification Program\b/.test(said) };
+}
+const PROGRAMS = { daybreak_blue: 'Daybreak Blue', daybreak_red: 'Daybreak Red', standard: 'Standard safeguards' };
+// The same of a whole session, a line per fact, each with whose word it is. Empty when nothing was captured.
+function cyberFacts(calls) {
+  const n = (k, v = true) => calls.filter(c => c[k] === v).length, some = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`, names = k => calls.map(c => c[k]).filter(Boolean);
+  const programs = [...new Set([...names('asked'), ...names('named')])].sort(), out = programs.map(p => {
+    const asked = n('asked', p), named = n('named', p);
+    return `${PROGRAMS[p] ?? p}: ${[asked && `asked for by ${some(asked, 'request')}`, named && `named in ${some(named, 'answer')}`].filter(Boolean).join(', ')}`;
+  });
+  if (n('applied')) out.push(`Daybreak Blue applied, says the moderation record of ${some(n('applied'), 'answer')}`);
+  const silent = calls.filter(c => c.read && !c.asked && !c.named).length;
+  if (programs.length && silent) out.push(`No program named: ${some(silent, 'request')}`);
+  for (const t of [...new Set(names('tier'))].sort()) out.push(`${t}, says the API in ${some(n('tier', t), 'refusal')}`);
+  if (n('apply')) out.push(`${some(n('apply'), 'refusal')} suggest${n('apply') === 1 ? 's' : ''} applying for the Cyber Verification Program`);
+  return out;
+}
+// Why a column has none of it, beside one that has: known only for the providers that tell it in one place.
+export const cyberUnknown = c => (c.models.some(m => /^claude-/.test(m)) ? 'Claude\'s API tells it only when it refuses a request.' : c.agent.cls === 'codex' && c.source === 'telemetry' ? 'Codex\'s telemetry leaves it out: only the proxy records it.' : '');
 // Claude Code asks for a session title as JSON: {"title": "…"}.
 function titleOf(text) {
   try { const t = JSON.parse(text)?.title; return typeof t === 'string' && t.trim() ? t.trim() : null; } catch { return null; }

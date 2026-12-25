@@ -1,7 +1,7 @@
 // The page: which sessions are shown (named in the address, so a comparison can be bookmarked), the
 // grid, the details panel and the questions. Everything captured is shown as text, never as HTML.
 import { createInspector } from './logic.js';
-import { MAX_SESSIONS, OUTCOMES, TOOL_OUTCOMES, addEstimates, align, asked, buildColumn, letter, needsEstimate, notesOf, resultOf, samePrompt } from './cells.js';
+import { MAX_SESSIONS, OUTCOMES, TOOL_OUTCOMES, addEstimates, align, asked, buildColumn, cyberUnknown, letter, needsEstimate, notesOf, resultOf, samePrompt } from './cells.js';
 import { DENSITY, plan, sizes } from './sizes.js';
 
 const $ = id => document.getElementById(id);
@@ -142,7 +142,7 @@ function render() {
   sheet.append(h('div', { class: 'corner' }));
   S.ids.forEach((id, i) => sheet.append(nameBar(id, i)));
   sheet.append(h('div', { class: 'no' }));
-  S.ids.forEach((id, i) => sheet.append(about(id, i, same[i])));
+  S.ids.forEach((id, i) => sheet.append(about(id, i, same[i], columns.some(c => c?.cyber.length))));
   align(columns, S).forEach((row, n) => {
     if (row.turn) sheet.append(h('div', { class: 'turn' }, `Prompt ${row.turn}`));
     const calls = row.cells.map((c, i) => (c && c.kind !== 'end' ? cellId(S.ids[i], c.key) : null)).filter(Boolean);
@@ -171,13 +171,16 @@ function nameBar(id, i) {
   return h('div', { class: 'name' }, h('b', {}, letter(i)), c && badge(c.agent), c && sourceLabel(c.source), h('span', { class: 't', title: c?.id ?? id }, c ? c.title || c.prompt || c.id : id),
     h('button', { title: 'Remove this session', 'aria-label': `Remove session ${letter(i)}`, onclick: () => remove(id) }, '✕'));
 }
-function about(id, i, same) {
+// `cyber`: whether some session shown has its cyber access captured.
+function about(id, i, same, cyber) {
   const st = S.columns.get(id), c = st?.column;
   if (!c) return h('div', { class: 'cell about', 'data-column': i }, st?.error ? h('span', { class: 'bad' }, st.error) : h('span', { class: 'dim' }, 'Reading the session…'));
   const t = c.totals, dl = h('dl'), row = (k, ...v) => dl.append(h('dt', {}, k), h('dd', {}, ...v.filter(Boolean)));
   row('Agent', badge(c.agent), ` ${c.agent.name}${c.version ? ' ' + c.version : ''}`);
   row('Recorded', RECORDED[c.source][0], h('span', { class: 'dim' }, RECORDED[c.source][1] ?? ''), c.gaps > 0 && h('span', { class: 'warn' }, ` ⚠ ${plural(c.gaps, 'gap')}: some model calls could not be saved.`));
   row(c.models.length === 1 ? 'Model' : 'Models', c.models.join(', ') || '–');
+  // Beside a session that has it, one without says so: a difference in safeguards must not go unseen.
+  if (cyber) row('Cyber access', ...(c.cyber.length ? c.cyber.map(t => h('div', {}, t)) : ['not logged. ', h('span', { class: 'dim' }, cyberUnknown(c))]));
   row('Work', `${plural(t.calls, 'request')}, ${plural(t.tools, 'tool call')}, ${plural(t.prompts, 'prompt')}`);
   row('Tokens', `${fmtTok(t.input + t.output)} total: ${fmtTok(t.input)} in (${fmtTok(t.cached)} cached), ${fmtTok(t.output)} out`);
   row('Cost', ...cost(t));
