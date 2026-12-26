@@ -365,6 +365,19 @@ body.route-flow #gStage, body.route-flow .graph-only, body:not(.route-flow) #fSt
 .fn-c { margin: 4px 0 0; padding-left: 16px; color: var(--red); }
 .fn-c li { word-break: break-word; }
 .fn.changed { border-left-color: var(--yellow); }
+/* Notes of model calls, in the same column: captured content, so in the colour of the thinking blocks and with a solid edge. */
+.fn.call { --note: var(--accent); border-style: solid; background: var(--panel); }
+.fn-link.call { stroke: var(--accent); stroke-dasharray: none; }
+.fn-band.calls { fill: color-mix(in srgb, var(--accent) 4%, transparent); stroke: color-mix(in srgb, var(--accent) 30%, transparent); }
+.fn-title.calls { color: var(--accent); }
+.fn-nav { flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--muted); }
+.fn-sec { margin-top: 6px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.fn-ph { display: flex; align-items: center; gap: 6px; margin-top: 4px; min-height: 18px; font-size: 11px; color: var(--muted); }
+.fn-ph > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fn-ph.bad > span, .fn-line.bad { color: var(--red); }
+.fn-p { padding-left: 6px; border-left: 2px solid var(--border); white-space: pre-wrap; word-break: break-word; }
+.fn-p.mono { font: 11px/17px var(--mono); }
+.fn-line { margin-top: 2px; font-size: 11px; color: var(--muted); word-break: break-word; }
 .fn-chg { margin-top: 2px; padding: 3px 6px; border-radius: 6px; font-size: 11px; color: var(--yellow); background: color-mix(in srgb, var(--yellow) 12%, transparent); word-break: break-word; }
 .fn-risk.was { opacity: .65; }
 .fn-busy { color: var(--muted); margin-top: 2px; }
@@ -441,7 +454,7 @@ body.route-flow #gStage, body.route-flow .graph-only, body:not(.route-flow) #fSt
       <span><i style="--k:var(--you)"></i>your prompt</span><span><i style="--k:var(--accent)"></i>thinking (model calls)</span>
       <span><i style="--k:var(--purple)"></i>action (tool calls)</span><span><i style="--k:var(--cyan)"></i>question to you</span>
       <span><i style="--k:var(--yellow)"></i>subagent and its result</span><span><i class="jl"></i>parallel steps join</span><span><i class="cl"></i>⧉ copied from</span>
-      <span>· click a block for its calls · steps in a row that do the same are merged · new steps never scroll the view</span>
+      <span>· click a block for its calls, a thinking block also for what was sent and answered · steps in a row that do the same are merged · new steps never scroll the view</span>
     </div>
     <div id="fCanvas"></div>
     <div id="fEmpty" class="empty" hidden></div>
@@ -462,6 +475,7 @@ const S = {
   openRows: new Set(),        // row alias keys that are open
   tabs: new Map(),            // row key -> active tab
   full: new Map(),            // id -> full event (promise or value)
+  said: new Map(),            // body event id -> { busy } | { data } | { error }: what its body says, from /api/digest (see flow.js)
   q: '', showSpans: false, showAll: false, live: false,
   revealed: new Set(),        // sid|row key: rows a click on a tag showed though the filter hides them (see jumpToRow)
   limit: 20,                  // the list shows at most this many sessions (newest first); "Show more" raises it
@@ -1127,6 +1141,7 @@ function rowView(row) {
       : ending === 'cut_off' || ending === 'cancelled' ? ENDED_EARLY_RELAYED[row.endedEarly]
       : { ...ENDED_EARLY_RELAYED.failed, line: `✂ response cut off: ${ENDING[ending] ?? ending}` };
     v.endedEarly = early ? early.cls : null;
+    v.ending = early ? early.line : null;   // the flow's note of the call says it too
     if (early && v.badge === 'api') { v.cls = 'b-' + early.cls; v.badge = early.badge; l1.push(early.line); }
     v.discarded = !!row.discardedBy;
     if (v.discarded && v.badge === 'api') { v.cls = 'b-discarded'; v.badge = 'discarded'; l1.push(DISCARDED_LINE); }
@@ -2409,7 +2424,7 @@ function connect() {
     const msg = JSON.parse(m.data);
     if (msg.type === 'snapshot') {
       S.live = false; S.loaded = true;
-      S.events.clear(); S.sessions.clear(); S.full.clear(); S.threadParent.clear(); S.msgThread.clear(); S.strayReceives.clear(); rowEls.clear();
+      S.events.clear(); S.sessions.clear(); S.full.clear(); S.said.clear(); S.threadParent.clear(); S.msgThread.clear(); S.strayReceives.clear(); rowEls.clear();
       S.toolSpans.clear(); S.blockedSpans.clear();
       forgetProv();
       for (const se of sessEls.values()) se.el.remove();

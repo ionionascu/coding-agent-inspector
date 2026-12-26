@@ -23,6 +23,10 @@
 // block's commands do and whether the agent was up to something harmful (POST /api/explain, see
 // src/explain.rs). The answer shows as a note in a column right of the diagram, level with its
 // block, so the diagram itself never moves. Notes live in this page only, per session.
+//
+// Model calls: an open block of model calls has a note in the same column, with what one of its
+// calls sent and what came back (see `callNote`), read from the bodies by the server
+// (GET /api/digest/<event id>, see src/digest.rs). It closes with its block.
 
 const Flow = (() => {
   const MAIN = 'main';
@@ -114,10 +118,11 @@ const Flow = (() => {
     // keeps its id from when it is sent to when it ends: its request body's id when there is one,
     // else its request id (Codex logs no body id; its start already carries the request id).
     const rq2rb = new Map([...f.rb2rq].map(([rb, rq]) => [rq, rb]));
-    const resp = new Map(), rqEnd = new Map(), asked = new Map();
+    const resp = new Map(), rqEnd = new Map(), asked = new Map(), askedIds = new Map();
     for (const e of f.evs) if (e.name === 'api_response_body' && e.attrs?.request_id) resp.set(e.attrs.request_id, e.summary || {});
     // The tools a response asked for: from its body, or else the tool calls that name its request.
     for (const c of f.calls) { const rq = c.a.request_id; if (rq) { if (!asked.has(rq)) asked.set(rq, []); asked.get(rq).push(c.label || c.name); } }
+    for (const c of f.calls) { const rq = c.a.request_id; if (rq && !Codex.scripted(c.id)) { if (!askedIds.has(rq)) askedIds.set(rq, []); askedIds.get(rq).push(c.id); } }
     const model = (e, who, running, id, lost = null) => {
       const a = e.attrs || {}, q = a.query_source;
       if (isSide(q) && q !== 'compact' && !side) return;
@@ -132,6 +137,8 @@ const Flow = (() => {
         failed: e.name === 'api_error', error: e.name === 'api_error' ? `${a.status_code ?? ''} ${a.error ?? ''}`.trim() || 'error' : null,
         tin: (num(a.input_tokens) || 0) + (num(a.cache_read_tokens) || 0) + (num(a.cache_creation_tokens) || 0), tout: num(a.output_tokens) || 0,
         cost: num(a.cost_usd), dur: running || lost ? null : end - start, text: rs.text || '', tools: rs.tool_uses ? rs.tool_uses.map(t => t.name) : asked.get(a.request_id) || [],
+        // The calls its agent was to run. What the provider ran itself (srvtoolu_…) had its result within the response.
+        asks: rs.tool_uses ? rs.tool_uses.map(t => t.id).filter(id => id && !String(id).startsWith('srvtoolu_')) : askedIds.get(a.request_id) || [],
         cut: early === 'failed', stopped: early === 'cancelled', unseen: e.name === 'api_request' && Graph.endUnknown(a), discarded: !early && f.discarded.has(a.request_id),
         refused: rf?.kind === 'refused', fallback: rf?.kind === 'fallback', refusal: rf,
         // The inspector found the block indices of its saved stream discontinuous.
@@ -212,10 +219,45 @@ const Flow = (() => {
     const exitTs = Graph.exitedAt(s.cevents ?? s.events);
     if (exitTs != null) add({ kind: 'end', lane: MAIN, id: 'end', start: exitTs, end: exitTs, sort: Infinity, command: exit?.attrs?.command_name });
 
+    // Which calls one response asked for together, and how its agent ran them.
+    const stepOf = new Map();
+    for (const list of lanes.values()) for (const it of list) if (it.kind === 'tool' || it.kind === 'ask' || it.kind === 'spawn') stepOf.set(it.id.slice(2), it);
+    for (const list of lanes.values()) for (const it of list) if (it.asks?.length > 1) {
+      const its = it.asks.map(id => stepOf.get(id)).filter(Boolean);
+      for (const x of its) x.askedBy = it.id;
+      it.ran = ranHow(its);
+    }
+
     // At the same time, a prompt goes before the thinking it starts, and thinking before its actions.
     for (const list of lanes.values()) list.sort((x, y) => x.sort - y.sort || RANK[x.kind] - RANK[y.kind] || x.start - y.start);
     return { s, g, f, lanes, agents, noCost: !!s.noCost, callPreview };
   }
+
+  // How the steps of tool calls ran, by their logged run times: { how, n }, `how` being 'together'
+  // (all at one moment), 'apart' (no two at once) or 'some', of the `n` whose run is known. Null for
+  // fewer than two: a call that was rejected never ran, one with no result logged or known from
+  // bodies alone tells no run time, and one in the background returned before its task ended.
+  function ranHow(its) {
+    const runs = its.filter(i => i.kind === 'spawn' ? !i.stopped : !i.rejected && !i.noResult && !i.reported && !i.bg)
+      .map(i => i.run ?? [i.start, i.join]).sort((x, y) => x[0] - y[0]);
+    if (runs.length < 2) return null;
+    let end = -Infinity, overlap = false;
+    for (const [from, to] of runs) { overlap ||= from < end; end = Math.max(end, to); }
+    const together = runs[runs.length - 1][0] < Math.min(...runs.map(r => r[1]));
+    return { how: together ? 'together' : overlap ? 'some' : 'apart', n: runs.length };
+  }
+  // The same in the few words a block has room for: whether one response asked for several of its
+  // calls, and how those ran. Calls asked for one response at a time say nothing, unless they overlapped.
+  const RAN = { together: 'ran at the same time', some: 'ran partly at the same time', apart: 'ran one after another' };
+  function ranNote(its) {
+    if (its.length < 2) return '';
+    const by = its.map(i => i.askedBy).filter(Boolean), kinds = new Set(by).size;
+    const asked = by.length === its.length && kinds === 1 ? 'asked together' : kinds < by.length ? 'some asked together' : '';
+    const ran = ranHow(its);
+    return [asked, ran && (asked || ran.how !== 'apart') ? (ran.n < its.length ? `${ran.n} ` : '') + RAN[ran.how] : ''].filter(Boolean).join(', ');
+  }
+  // The tools a model call asked for, and whether together.
+  const askedFor = i => `→ ${counted(i.tools)}` + (i.asks.length > 1 ? ` · asked together${i.ran && i.ran.n === i.asks.length ? `, ${RAN[i.ran.how]}` : ''}` : '');
 
   // The question an AskUserQuestion (or a plan an ExitPlanMode) put to you.
   function question(c) {
@@ -397,19 +439,19 @@ const Flow = (() => {
         const title = b.kind === 'compact' ? `Compact conversation · ${models.join(' + ')}` : `${who} · ${models.join(' + ')}`;
         const text = last.running ? '⏳ waiting for the response…' : last.noResult ? `∅ no response logged (${last.why})` : last.failed ? `✗ ${last.error}`
           : last.refusal ? Graph.refusalText(last.refusal, 600) + (last.text ? ' · ' + oneLine(last.text, 300) : '')
-          : last.text ? oneLine(last.text, 600) : tools.length ? '→ ' + counted(tools) : last.unseen ? '? how it ended is not known' : '';
+          : last.text ? oneLine(last.text, 600) : tools.length ? (n === 1 ? askedFor(last) : `→ ${counted(tools)} · over ${plural(its.filter(i => i.tools.length).length, 'response')}`) : last.unseen ? '? how it ended is not known' : '';
         // Calls without a response logged have no tokens or cost: a block of only those shows none.
         const lost = its.filter(i => i.noResult).length, known = lost < n;
         const cost = known ? money(sum(its, i => i.cost), ctx) : '', dur = sum(its, i => i.dur), discarded = its.filter(i => i.discarded).length;
         const cut = its.filter(i => i.cut).length, stopped = its.filter(i => i.stopped).length, unseen = its.filter(i => i.unseen).length, gaps = its.filter(i => i.gap).length;
         const foot = [plural(n, 'call'), known ? `${fmtTok(sum(its, i => i.tin))} in / ${fmtTok(sum(its, i => i.tout))} out` : '', cost,
-          dur ? fmtDur(dur) : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', cut ? `${cut} cut off` : '', stopped ? `${stopped} stopped` : '', unseen ? `${unseen} end unknown` : '', discarded ? `${discarded} discarded` : '',
+          dur ? fmtDur(dur) : '', n === 1 && last.text && last.asks.length > 1 ? `${last.asks.length} tools asked together` : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', cut ? `${cut} cut off` : '', stopped ? `${stopped} stopped` : '', unseen ? `${unseen} end unknown` : '', discarded ? `${discarded} discarded` : '',
           refused ? `🚫 ${refused} refused` : '', fellBack ? `↪ ${fellBack} to fallback` : '', gaps ? plural(gaps, 'incomplete stream') : '',
           lost ? (known ? `${lost} without response` : 'no response logged') : ''].filter(Boolean).join(' · ');
         const detail = its.map(i => `${fmtTime(i.start)} ${mark(i)} ${Graph.modelShort(i.model)} · `
           + (i.noResult ? `no response logged (${i.why})` : `${fmtTok(i.tin)} in / ${fmtTok(i.tout)} out`)
           + (i.dur != null ? ` · ${fmtDur(i.dur)}` : '') + (i.failed ? ` · ${i.error}` : i.refusal ? ` · ${Graph.refusalText(i.refusal, 200)}`
-            : i.text ? ` · ${oneLine(i.text, 100)}` : i.tools.length ? ` · → ${counted(i.tools)}` : '')
+            : i.text ? ` · ${oneLine(i.text, 100)}` : i.tools.length ? ` · ${askedFor(i)}` : '')
           + (i.gap ? ' · ⚠ incomplete response stream (block indices discontinuous)' : ''));
         v = { chip, title, text, foot, detail, refused };
         break;
@@ -488,7 +530,7 @@ const Flow = (() => {
           foot: [plural(n, 'call'), running - bg ? `${running - bg} running` : '', bg ? `${bg} in background` : '', rejected - blocked ? `${rejected - blocked} rejected` : '',
             blocked ? `${blocked} blocked by auto-mode reviewer` : '', nFailed - rejected ? `${nFailed - rejected} failed` : '',
             unknown ? `${unknown} with no tool event logged (run unknown)` : '',
-            reported ? `${reported === n ? '' : reported + ' '}reported by the agent` : '', dur ? fmtDur(dur) : ''].filter(Boolean).join(' · '),
+            reported ? `${reported === n ? '' : reported + ' '}reported by the agent` : '', dur ? fmtDur(dur) : '', ranNote(its)].filter(Boolean).join(' · '),
           detail: fitDetail(groups, MAX_DETAIL), fitted: true };
         if (copied) {
           v.prov = copied; v.foot = [v.foot, `${copied} copied from untrusted content`].join(' · ');
@@ -1054,6 +1096,7 @@ const Flow = (() => {
   // How tall a note is, before the browser measures it (and in the tests, which have no layout).
   // now: the ids of its block's commands now; ev: the evidence for them now.
   function noteHeight(n, now, ev) {
+    if (n.call) return callHeight(n);
     const lines = noteLines, L1 = NOTE.LINE;
     let h = 16 + 20 + 18;   // padding, header, footer
     if (n.state === 'busy') return h + L1;
@@ -1068,6 +1111,7 @@ const Flow = (() => {
   // Where the notes go: in a column right of the diagram, each level with its block, pushed down
   // only as far as needed to clear the note above. heights: id -> measured height. Returns
   // { x, w, h, notes: [{id, x, y, h, link}] }, or null without notes for blocks in view.
+  // `notes`: explanations and notes of model calls alike, by the id of their block.
   function placeNotes(lay, notes, heights = new Map()) {
     const shown = lay.blocks.filter(b => notes.has(b.id)).sort((a, b) => a.y - b.y || a.x - b.x);
     if (!shown.length) return null;
@@ -1135,8 +1179,190 @@ const Flow = (() => {
     return e;
   }
 
+  // ------------------------------------------------------------ notes of model calls
+  const isModel = b => b.kind === 'model' || b.kind === 'compact';
+  // Why a body's part can't be shown, by the code the server gives (`Reason` in src/provenance.rs).
+  const UNREAD = { body_missing: 'its body is no longer in the data folder', too_large: 'its body is too large to read here',
+    unparsed: 'its body could not be read (it was logged cut short, for example)' };
+  // What the body of event `e` says: { busy }, { error } or { data } (`for_page` in src/digest.rs),
+  // asked once. Null when no record of it holds a body. Of a call with two records, the one whose
+  // body the page shows elsewhere too.
+  function saidOf(e) {
+    const from = e && Relay.bodySource(e);
+    if (!from) return null;
+    const id = ((from === 'proxy' ? e.relayed : e.logged) ?? e).id;
+    let r = S.said.get(id);
+    if (!r) {
+      r = { busy: true };
+      S.said.set(id, r);
+      const done = v => { delete r.busy; Object.assign(r, v); scheduleRender(); };
+      fetch('/api/digest/' + id).then(async res => {
+        if (!res.ok) throw new Error(`the inspector answered HTTP ${res.status}`);
+        const data = await res.json();
+        done(data.error ? { error: UNREAD[data.error] || data.error } : { data });
+      }).catch(err => done({ error: `it could not be fetched: ${err.message}`, retry: true }));
+    }
+    return r;
+  }
+  // A failed fetch is tried again at the next click on a note or its block.
+  function retrySaid() { for (const [id, r] of S.said) if (r.retry) S.said.delete(id); }
+  // One text of a note: `more` counts the characters left out at its end.
+  const PART_CHARS = 4000;   // of a text the page has whole; the server cuts its own alike
+  const part = (key, label, t, o = {}) => ({ key, label, text: t.text, more: t.chars - [...t.text].length, ...o });
+  const logged = s => { const c = [...String(s)]; return { text: c.slice(0, PART_CHARS).join(''), chars: c.length }; };
+  // Why no body of a call was captured, and what would capture it.
+  const noBody = (e, row, codex) => row?.events.some(x => Relay.isRelayed(x.relayed ?? x)) ? 'the proxy recorded no body of it'
+    : codex ? "Codex's telemetry holds no request or response bodies: the proxy (--proxy) can record them"
+    : e ? 'its body did not arrive with it' : 'needs OTEL_LOG_RAW_API_BODIES (see Setup)';
+
+  // What a call's request added to the conversation since its model's last answer, and what else it
+  // sent along, by its row in the list: { parts, lines }.
+  function sentOf(row, codex, names) {
+    const e = row && first(row, 'api_request_body'), r = saidOf(e);
+    if (!r) return { parts: [], lines: [`Not logged: ${noBody(e, row, codex)}.`] };
+    if (r.busy) return { parts: [], lines: ['Loading…'] };
+    if (r.error) return { parts: [], lines: [`Not shown: ${r.error}.`] };
+    const d = r.data, sum = e.summary || {};
+    const parts = [...d.texts.map((t, i) => part('s' + i, 'text', t)),
+      ...d.results.map((t, i) => part('r' + i, `${t.error ? '✗ failed: ' : ''}result of ${names(t.id)}`, t, { mono: true, bad: t.error }))];
+    const lines = [];
+    const left = (d.more_texts || 0) + (d.more_results || 0);
+    if (left) lines.push(`… and ${plural(left, 'more text or result', 'more texts or results')}`);
+    if (d.others.length) lines.push(`Also new, not shown: ${counted(d.others)}${d.more_others ? ` and ${d.more_others} more` : ''}`);
+    if (!parts.length && !d.others.length) lines.push('No new text or tool result.');
+    const along = [sum.system_chars ? 'the system prompt' : '', sum.n_tools ? plural(sum.n_tools, 'tool definition') : '',
+      d.before ? plural(d.before, 'earlier message') : '', d.left_out ? `${plural(d.left_out, 'note')} of the agent's own` : ''].filter(Boolean);
+    if (along.length) lines.push(`Sent along: ${along.join(', ')}.`);
+    if (sum.thread === 'continue') lines.push('It goes on from an earlier response, without sending the conversation before it.');
+    return { parts, lines };
+  }
+  // Said above the calls one response asked for together: the model asked without waiting for a
+  // result; whether they then overlapped is its agent's doing.
+  function askedTogether(it) {
+    const n = it.asks.length;
+    if (n < 2) return null;
+    const some = it.ran && it.ran.n < n;
+    return `Asked for ${n.toLocaleString()} tool calls together, in one response, without waiting for a result.`
+      + (it.ran ? ` The agent ${RAN[it.ran.how].replace('ran', `ran ${some ? `${it.ran.n} of them` : 'them'}`)}.` : '');
+  }
+  // What came back: { parts, lines }, how the call ended first (`state`). Without a body, the text
+  // its agent logged and the tool calls that name its request.
+  function gotOf(it, row, codex, calls) {
+    const state = [it.running ? '⏳ waiting for the response…' : it.noResult ? `∅ no response logged (${it.why})` : it.failed ? `✗ ${it.error}` : '',
+      it.refusal ? Graph.refusalText(it.refusal, 600) : '', row?.view.ending, it.discarded ? DISCARDED_LINE : '',
+      it.gap ? '⚠ incomplete response stream (block indices discontinuous)' : ''].filter(Boolean);
+    const e = row && first(row, 'api_response_body'), r = saidOf(e);
+    if (r?.busy) return { state, parts: [], lines: ['Loading…'] };
+    if (r?.data) {
+      const d = r.data;
+      const parts = [d.thinking.chars ? part('think', 'thinking', d.thinking) : null, d.text.chars ? part('text', 'text', d.text) : null,
+        ...d.tools.map((t, i) => part('t' + i, `→ ${t.name}`, t, { mono: true, ...(i === 0 && { head: askedTogether(it) }) }))].filter(Boolean);
+      const lines = [];
+      if (d.more_tools) lines.push(`… and ${plural(d.more_tools, 'more tool call')}`);
+      if (d.others.length) lines.push(`Not shown: ${counted(d.others)}${d.more_others ? ` and ${d.more_others} more` : ''}`);
+      if (d.thinking_hidden) lines.push('It holds thinking whose text was not logged.');
+      if (d.stop_reason && !['end_turn', 'tool_use'].includes(d.stop_reason)) lines.push(`Stop reason: ${d.stop_reason}`);
+      if (!parts.length && !lines.length) lines.push('An empty response.');
+      return { state, parts, lines };
+    }
+    const evs = row?.events ?? [];
+    const texts = evs.filter(x => x.name === 'assistant_response' && x.kind === 'log')
+      .map(x => ((x.truncated && Graph.fullAttrs(x)) || x.attrs).response).filter(t => t && t !== '<REDACTED>');
+    const rqs = new Set(evs.map(x => x.attrs?.request_id).filter(Boolean));
+    const asked = calls.filter(c => rqs.has(c.a.request_id));
+    const parts = [...texts.map((t, i) => part('text' + i, 'text', logged(t))),
+      ...asked.slice(0, MAX_DETAIL).map((c, i) => part('c:' + c.id, `→ ${c.label || c.name}`, logged(toolParamsPreview(c.a)), { mono: true, ...(i === 0 && { head: askedTogether(it) }) }))];
+    const lines = asked.length > MAX_DETAIL ? [`… and ${plural(asked.length - MAX_DETAIL, 'more tool call')}`] : [];
+    const why = r?.error || noBody(e, row, codex);
+    if (parts.length) lines.push(`From the agent's logs, which may hold less than the response: ${why}.`);
+    else if (r?.error) lines.push(`Not shown: ${why}.`);
+    else if (!(it.running || it.noResult || it.failed)) lines.push(`Not logged: ${why}.`);
+    return { state, parts, lines };
+  }
+
+  // The notes of the open blocks of model calls of flow model `m`, by block id. Each shows one call
+  // of its block: the latest when the block was opened, then the one stepped to (F.calls), also
+  // while more calls join the block. Plain data, so that a note is drawn again when it changes.
+  function callNotes(m) {
+    const out = new Map(), blocks = [];
+    walk(m.root, b => { if (isModel(b) && F.open.has(b.id)) blocks.push(b); });
+    if (!blocks.length) return out;
+    const rows = new Map(), calls = m.ctx.f.calls, byId = new Map(calls.map(c => [c.id, c]));
+    for (const r of m.ctx.s.rows) if (r.type === 'api' && !r.maybe) {
+      for (const k of r.aliases) rows.set(k, r);
+      for (const e of r.events) rows.set('ev' + e.id, r);
+    }
+    const names = id => { const c = byId.get(id), what = c && oneLine(toolParamsPreview(c.a), 80); return c ? `${c.label || c.name}${what ? ` · ${what}` : ''}` : id || 'a tool call'; };
+    for (const b of blocks) {
+      if (!F.calls.has(b.id)) F.calls.set(b.id, { at: null, open: new Set() });
+      const st = F.calls.get(b.id), n = b.items.length;
+      let i = b.items.findIndex(x => x.id === st.at);
+      if (i < 0) { i = n - 1; st.at = b.items[i].id; }
+      const it = b.items[i], id = it.id.slice(2);
+      const row = rows.get('api:rb:' + id) ?? rows.get('api:rq:' + id) ?? rows.get(id) ?? null;
+      const codex = !!row?.events.some(e => e.rawName);
+      const known = !it.running && !it.noResult;
+      out.set(b.id, { call: true, i, n, chip: b.view.chip, model: Graph.modelShort(it.model), sent: sentOf(row, codex, names), got: gotOf(it, row, codex, calls), open: [...st.open],
+        prev: b.items[i - 1]?.id ?? null, next: b.items[i + 1]?.id ?? null,
+        foot: [fmtTime(it.start), known ? `${fmtTok(it.tin)} in / ${fmtTok(it.tout)} out` : '', known && it.cost != null ? fmtCost(it.cost) : '', it.dur != null ? fmtDur(it.dur) : ''].filter(Boolean).join(' · ') });
+    }
+    return out;
+  }
+  // Shows call `item` of block `id` in its note, its texts closed.
+  function showCall(id, item) { retrySaid(); F.calls.set(id, { at: item, open: new Set() }); scheduleRender(); }
+  // Shows all of a note's text, or its first lines again.
+  function togglePart(id, key) { const o = F.calls.get(id)?.open; if (o && !o.delete(key)) o.add(key); scheduleRender(); }
+
+  const PART_CLIP = NOTE.LINES * NOTE.LINE;
+  const beyond = p => p.more ? `… ${plural(p.more, 'more character')}: the call's row in the session list has it all` : '';
+  const partHeight = (p, open) => noteLines(p.text, true) * NOTE.LINE + (p.more ? noteLines(beyond(p)) * NOTE.LINE : 0) > PART_CLIP && !open
+    ? PART_CLIP : (noteLines(p.text, true) + (p.more ? noteLines(beyond(p)) : 0)) * NOTE.LINE;
+  // How tall a call's note is, before the browser measures it.
+  function callHeight(n) {
+    const lines = l => l.reduce((h, t) => h + 2 + noteLines(t) * NOTE.LINE, 0);
+    const parts = l => l.reduce((h, p) => h + 22 + (p.head ? lines([p.head]) : 0) + partHeight(p, n.open.includes(p.key)), 0);
+    return 16 + 20 + 23 + 2 * 23 + parts(n.sent.parts) + lines(n.sent.lines) + lines(n.got.state) + parts(n.got.parts) + lines(n.got.lines);
+  }
+  function callNoteEl(id, n) {
+    const fits = [];
+    const button = (text, label, props, fn) => {
+      const b = el('button', { text, 'aria-label': label, title: label, ...props });
+      b.addEventListener('click', ev => { ev.stopPropagation(); fn(); });
+      return b;
+    };
+    const lineEl = t => el('div', { class: 'fn-line' + (/^[✗🚫✂⚠]/u.test(t) ? ' bad' : ''), text: t });
+    const partEl = p => {
+      const open = n.open.includes(p.key);
+      const t = el('div', { class: 'fn-t' + (open ? '' : ' clip'), style: open ? null : `max-height:${PART_CLIP}px` },
+        el('div', { class: 'fn-p' + (p.mono ? ' mono' : ''), text: p.text }), p.more ? el('div', { class: 'fn-line', text: beyond(p) }) : null);
+      const more = button(open ? 'less' : 'more…', open ? 'Show less' : 'Show more', { class: 'fn-more', 'aria-expanded': String(open), hidden: !open && partHeight(p, true) <= PART_CLIP }, () => togglePart(id, p.key));
+      // Once laid out, what overflows decides, not the estimate.
+      if (!open) fits.push(() => {
+        if (!(t.scrollHeight > 0)) return;   // not laid out: the estimate stands
+        const over = t.scrollHeight > t.clientHeight + 1;
+        t.classList.toggle('over', over);
+        more.hidden = !over;
+      });
+      return [p.head ? lineEl(p.head) : null, el('div', { class: 'fn-ph' + (p.bad ? ' bad' : '') }, el('span', { text: p.label, title: p.label }), more), t];
+    };
+    const nav = n.n > 1 ? el('span', { class: 'fn-nav' },
+      button('‹', 'Previous call', { class: 'fn-prev', disabled: !n.prev }, () => showCall(id, n.prev)),
+      `${(n.i + 1).toLocaleString()} of ${n.n.toLocaleString()}`,
+      button('›', 'Next call', { class: 'fn-next', disabled: !n.next }, () => showCall(id, n.next))) : null;
+    const e = el('div', { class: 'fn call', 'data-note': id, role: 'note' },
+      el('div', { class: 'fn-h' }, el('span', { class: 'fn-chip', text: n.chip }), el('span', { class: 'fn-m', text: n.model, title: n.model }), nav,
+        button('✕', 'Close, with its block', { class: 'fn-close' }, () => toggle(id))),
+      el('div', { class: 'fn-sec', text: 'Request: what is new' }), n.sent.parts.map(partEl), n.sent.lines.map(lineEl),
+      el('div', { class: 'fn-sec', text: 'Response' }), n.got.state.map(lineEl), n.got.parts.map(partEl), n.got.lines.map(lineEl),
+      el('div', { class: 'fn-f' }, el('span', { class: 'fn-meta', text: n.foot, title: n.foot })));
+    e.fit = () => fits.forEach(f => f());
+    return e;
+  }
+
   // ------------------------------------------------------------ drawing
-  const F = { sid: null, open: new Set(), provOpen: new Set(), sig: '', bound: false, side: false, model: null, notes: new Map(), info: null };
+  // calls: block id -> which of its calls its note shows, and which of that call's texts are open;
+  // callNotes: those notes as last read (`callNotes`).
+  const F = { calls: new Map(), callNotes: new Map(), sid: null, open: new Set(), provOpen: new Set(), sig: '', bound: false, side: false, model: null, notes: new Map(), info: null };
   try { F.side = localStorage.getItem(SIDE_KEY) === '1'; } catch { /* storage disabled: off */ }
 
   function sv(tag, attrs) {
@@ -1147,6 +1373,7 @@ const Flow = (() => {
 
   // A block opened from its mark closes on a click anywhere on it.
   function toggle(id) {
+    retrySaid(); F.calls.delete(id);
     if (F.provOpen.delete(id)) F.open.delete(id);
     else if (F.open.has(id)) F.open.delete(id); else F.open.add(id);
     scheduleRender();
@@ -1241,13 +1468,15 @@ const Flow = (() => {
   // Placed twice: first with the notes' estimated heights, then with the heights the browser
   // measured, so long notes push the ones below them down.
   function drawNotes(lay, canvas, svg) {
-    const notes = notesOf(F.sid), first = placeNotes(lay, notes);
+    const asked = notesOf(F.sid), notes = new Map([...asked, ...F.callNotes]), first = placeNotes(lay, notes);
     if (!first) return;
     const views = new Map(lay.blocks.map(b => [b.id, b.view]));
-    const els = new Map(first.notes.map(p => [p.id, noteEl(p.id, notes.get(p.id), views.get(p.id)?.acts, views.get(p.id)?.ev)]));
-    const band = sv('rect', { class: 'fn-band', x: first.x - NOTE.BAND, y: 0, width: NOTE.W + 2 * NOTE.BAND, height: first.h, rx: 10 });
-    const label = el('div', { class: 'fn-title', style: `left:${first.x}px;top:4px;width:${NOTE.W}px`, text: 'Explanations' });
-    const links = first.notes.map(p => sv('path', { class: 'fn-link', d: p.link }));
+    const els = new Map(first.notes.map(p => [p.id, F.callNotes.has(p.id) ? callNoteEl(p.id, notes.get(p.id)) : noteEl(p.id, notes.get(p.id), views.get(p.id)?.acts, views.get(p.id)?.ev)]));
+    // Explanations are a model's word, a call's note what was captured: the column says which it holds.
+    const nCalls = first.notes.filter(p => F.callNotes.has(p.id)).length, only = nCalls === first.notes.length;
+    const band = sv('rect', { class: 'fn-band' + (only ? ' calls' : ''), x: first.x - NOTE.BAND, y: 0, width: NOTE.W + 2 * NOTE.BAND, height: first.h, rx: 10 });
+    const label = el('div', { class: 'fn-title' + (only ? ' calls' : ''), style: `left:${first.x}px;top:4px;width:${NOTE.W}px`, text: only ? 'Model calls' : nCalls ? 'Model calls · Explanations' : 'Explanations' });
+    const links = first.notes.map(p => sv('path', { class: 'fn-link' + (F.callNotes.has(p.id) ? ' call' : ''), d: p.link }));
     svg.insertBefore(band, svg.firstChild.nextSibling);   // after the arrowheads' defs, under all lines
     svg.append(...links);
     for (const p of first.notes) els.get(p.id).setAttribute('style', `left:${p.x}px;top:${p.y}px;width:${NOTE.W}px`);
@@ -1302,7 +1531,7 @@ const Flow = (() => {
     const shown = S.sessions.get(sid);
     if (shown) wantProv(shown);
     if (sid !== F.sid) {
-      F.sid = sid; F.open.clear(); F.provOpen.clear(); F.sig = '';
+      F.sid = sid; F.open.clear(); F.provOpen.clear(); F.calls.clear(); F.sig = '';
       const stage = $('fStage'); stage.scrollTop = 0; stage.scrollLeft = 0;
     }
     Graph.updateSessionSelect(list, sid);
@@ -1325,12 +1554,13 @@ const Flow = (() => {
     for (const id of notesOf(sid).keys()) { const b = findBlock(model.root, id); if (b?.view) b.view.ev = evidence(model, id); }
     const lay = layout(model.root, F.open, F.provOpen);
     const notes = [...notesOf(sid)].map(([id, n]) => [id, n.state, n.open, n.error, n.data, n.acts, n.ev]);
-    const sig = JSON.stringify([lay, notes, S.explain]);
+    F.callNotes = callNotes(model);
+    const sig = JSON.stringify([lay, notes, S.explain, [...F.callNotes]]);
     if (sig === F.sig) return;
     F.sig = sig;
     draw(lay);
   }
 
   return { L, NOTE, COPY, MAX_BRANCHES, isSide, counted, steps, build, cluster, parallel, mergeUnits, layout, elbow, blockHeight, textLines, render, leave, toggle, toggleProv, fitDetail, askInfo,
-    isTerminal, peers, statusOf, askFor, explain, dismiss, toggleNote, placeNotes, noteHeight, needsMore, coverage, evidence, outputSources, fnv64, F };
+    isTerminal, peers, statusOf, askFor, explain, dismiss, toggleNote, placeNotes, noteHeight, needsMore, coverage, evidence, outputSources, fnv64, callNotes, showCall, togglePart, F };
 })();

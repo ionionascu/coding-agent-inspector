@@ -1454,6 +1454,50 @@ test('a subagent\'s hand-back shows as its result, not as your prompt or an acti
   assert.deepEqual(page.errors, []);
 });
 
+test('a click on a thinking block shows what its calls sent and got in a note beside the flow, live', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now() - 60000, sid = 'sess-call-note', opus = { model: 'claude-opus-5-5', query_source: 'repl_main_thread' };
+  const long = 'A line of the file the tool read, long enough to wrap. '.repeat(120), messages = [{ role: 'user', content: 'Read <b>it</b>' }];
+  const ask = (i, ts) => rec(sid, 'api_request_body', ts, { ...opus, request_body_id: 'nb' + i, body: JSON.stringify({ model: opus.model, system: 'Be brief', messages }) });
+  const got = (i, ts, content) => {
+    messages.push({ role: 'assistant', content });
+    return [rec(sid, 'api_response_body', ts, { ...opus, request_body_id: 'nb' + i, request_id: 'nr' + i, body: JSON.stringify({ model: opus.model, stop_reason: 'end_turn', content }) }),
+      rec(sid, 'api_request', ts + 1, { ...opus, request_id: 'nr' + i, duration_ms: 900 })];
+  };
+  const read = (i, ts) => [rec(sid, 'tool_decision', ts, { tool_use_id: 'nt' + i, request_id: 'nr' + i, tool_name: 'Read', decision: 'accept', tool_parameters: '{"file_path":"/a.txt"}' }),
+    rec(sid, 'tool_result', ts + 100, { tool_use_id: 'nt' + i, request_id: 'nr' + i, tool_name: 'Read', success: 'true' })];
+  const use = i => [{ type: 'tool_use', id: 'nt' + i, name: 'Read', input: { file_path: '/a.txt' } }], back = i => messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'nt' + i, content: long }] });
+  const sent = [rec(sid, 'user_prompt', now, { prompt: 'Read <b>it</b>' }), ask(1, now + 1000), ...got(1, now + 2000, use(1)), ...read(1, now + 2100)];
+  back(1);
+  await post(...sent, ask(2, now + 5000), ...got(2, now + 6000, use(2)), ...read(2, now + 6100));
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 1300, height: 900, deviceScaleFactor: 1, mobile: false });
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/flow/${sid}` });
+  const block = `document.querySelector('#fCanvas .fb[data-id="m:nb1"]')`, note = `document.querySelector('#fCanvas .fn.call')`;
+  await waitFor(`${block}?.querySelector('.fb-n')?.textContent === '×2'`, 'the merged block');
+  await page.evaluate(`${block}.click()`);
+  await waitFor(`${note}?.textContent.includes('2 of 2') && ${note}.textContent.includes('→ Read') && ${note}.textContent.includes('result of Read')`, 'the latest call');
+  const geo = await page.evaluate(`(() => { const n = ${note}.getBoundingClientRect(), b = ${block}.getBoundingClientRect(), t = ${note}.querySelector('.fn-t');
+    return [n.left > b.right, n.top === b.top, n.right <= document.getElementById('fStage').clientWidth, t.scrollHeight > t.clientHeight + 1, t.clientHeight, ${note}.querySelector('.fn-more').hidden, ${note}.scrollWidth <= ${note}.clientWidth]; })()`);
+  assert.deepEqual(geo, [true, true, true, true, 85, false, true], 'beside its block, in view, its long text trimmed');
+  await page.evaluate(`${note}.querySelector('.fn-more').click()`);
+  await waitFor(`${note}.querySelector('.fn-t').clientHeight > 500 && /more characters/.test(${note}.querySelector('.fn-t').textContent)`, 'all the page has of it');
+
+  // Step back: your prompt, as text, never as markup.
+  await page.evaluate(`${note}.querySelector('.fn-prev').click()`);
+  await waitFor(`${note}.textContent.includes('1 of 2') && ${note}.querySelector('.fn-p')?.textContent === 'Read <b>it</b>'`, 'the first call');
+  assert.equal(await page.evaluate(`${note}.querySelector('.fn-p b')`), null);
+  // A new call joins the block: the note stays on its own, and the view where it was.
+  const scrolled = await page.evaluate(`(() => { const s = document.getElementById('fStage'); s.scrollTop = 40; return s.scrollTop; })()`);
+  back(2);
+  await post(ask(3, now + 9000), ...got(3, now + 10000, use(3)), ...read(3, now + 10100));
+  await waitFor(`${note}.textContent.includes('1 of 3')`, 'the third call');
+  assert.equal(await page.evaluate(`${note}.querySelector('.fn-p').textContent`), 'Read <b>it</b>');
+  assert.equal(await page.evaluate(`document.getElementById('fStage').scrollTop`), scrolled);
+  await page.evaluate(`${note}.querySelector('.fn-close').click()`);
+  await waitFor(`!${note} && !${block}.classList.contains('open')`, 'both closed');
+  await page.send('Emulation.clearDeviceMetricsOverride');
+  assert.deepEqual(page.errors, []);
+});
+
 test('Explain asks the model about terminal commands and shows its answer in a note beside the flow', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   // A stand-in for the Messages API that answers each request only when the test says so.
   const asked = [], held = [];

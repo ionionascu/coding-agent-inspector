@@ -23,7 +23,7 @@ use coding_agent_inspector::proxy::record::Recorder;
 use coding_agent_inspector::proxy::relay::{self, Relay, Upstreams};
 use coding_agent_inspector::store::Store;
 use coding_agent_inspector::web::{self, check_host};
-use coding_agent_inspector::{codex, explain, model, otlp, provenance, proxy};
+use coding_agent_inspector::{codex, digest, explain, model, otlp, provenance, proxy};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -248,6 +248,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route("/ws", get(ws_handler))
         .route("/api/events/{id}", get(get_event))
+        .route("/api/digest/{id}", get(digest_handler))
         .route("/api/info", get(info))
         .route("/api/provenance", get(provenance_handler))
         .route("/api/explain", post(explain_handler))
@@ -499,6 +500,23 @@ async fn info(State(st): St) -> Json<Value> {
             "sinks": provenance::RULES.sink_names(),
         },
     }))
+}
+
+/// What a stored request body adds to its conversation, or what a response body says, for the flow's
+/// note of its call (see digest.rs): `{"error": …}`, a reason's code, when it can't be read.
+async fn digest_handler(State(st): St, AxPath(id): AxPath<u64>) -> Response {
+    let Some(e) = st.store.get(id).filter(|e| e.is_body_event()) else {
+        return (StatusCode::NOT_FOUND, "no such body").into_response();
+    };
+    let v = tokio::task::spawn_blocking(move || {
+        let max = provenance::Limits::default().body_bytes;
+        let body = load_body(&e, st.dirs.of(&e), max)?;
+        digest::for_page(e.name == "api_request_body", &body).ok_or(provenance::Reason::Unparsed)
+    })
+    .await;
+    // Reading that panicked read nothing.
+    let v = v.unwrap_or(Err(provenance::Reason::Unparsed));
+    Json(v.unwrap_or_else(|why| json!({"error": why.code()}))).into_response()
 }
 
 /// Most response bodies one /api/provenance request asks about.

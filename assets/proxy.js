@@ -134,9 +134,8 @@ const Relay = (() => {
       if (!o) byRq.set(rq, o = { rq, spans: [], tools: new Set() });
       if (c.role === 'start') o.req = e;
       else if (c.role) o.end = e;
-      // What a code-mode script ran has ids of Codex's own (exec-<uuid>, seen in 0.179.0), which no
-      // response lists.
-      else if (e.attrs.tool_use_id && !/^exec-[0-9a-f]{8}-/.test(e.attrs.tool_use_id)) o.tools.add(e.attrs.tool_use_id);
+      // No response lists what a code-mode script ran.
+      else if (e.attrs.tool_use_id && !Codex.scripted(e.attrs.tool_use_id)) o.tools.add(e.attrs.tool_use_id);
     }
     const out = [];
     for (const o of byRq.values()) {
