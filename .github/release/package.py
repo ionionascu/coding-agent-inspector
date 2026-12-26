@@ -138,6 +138,11 @@ def smoke_test(folder, project, version, windows):
 
     env = os.environ.copy()
     env["PATH"] = str(stub.parent) + os.pathsep + env["PATH"]
+    # The data folder is in the home folder, not in the download.
+    home = project.parent / "home"
+    home.mkdir()
+    env["USERPROFILE" if windows else "HOME"] = str(home)
+    data = home / ".coding-agent-inspector"
     env.pop("INSPECTOR_OTLP", None)
     env.pop("INSPECTOR_DATA_DIR", None)
     env.pop("INSPECTOR_PROXY", None)
@@ -146,7 +151,7 @@ def smoke_test(folder, project, version, windows):
     args = [launcher, "--resume", "two words"]
     if windows:
         args = ["cmd.exe", "/d", "/c", "call", *args]
-    raw = folder / "data" / "raw-bodies"
+    raw = data / "raw-bodies"
     for base in [None, "http://127.0.0.1:14419/collector", "http://127.0.0.1:14419/collector/"]:
         if base is not None:
             env["INSPECTOR_OTLP"] = base
@@ -161,7 +166,7 @@ def smoke_test(folder, project, version, windows):
     assert subprocess.run(args, env=taken, cwd=project, capture_output=True).returncode == 1
     assert raw.is_dir()
     smoke_test_codex(codex_launcher, project, env, windows)
-    smoke_test_compare(binaries[1], folder)
+    smoke_test_compare(binaries[1], project, data, env)
 
 
 def smoke_test_codex(launcher, project, env, windows):
@@ -198,9 +203,9 @@ def smoke_test_codex(launcher, project, env, windows):
     assert (f'"openai_base_url=\\"{url}\\""' if windows else f'openai_base_url="{url}"') in out, out
 
 
-def smoke_test_compare(binary, folder):
-    """session-compare serves its page, and the sessions under `data` in the folder it is started from."""
-    events = folder / "data" / "events"
+def smoke_test_compare(binary, project, data, env):
+    """session-compare serves its page, and the sessions in the inspector's data folder, from any folder."""
+    events = data / "events"
     events.mkdir(parents=True, exist_ok=True)
     call = {"kind": "log", "name": "api_request", "ts_ms": 1_800_000_000_000, "received_ms": 1, "session_id": "smoke-test",
             "attrs": {"model": "claude-test", "request_id": "r1"}, "resource": {"service.name": "claude-code"}}
@@ -213,7 +218,7 @@ def smoke_test_compare(binary, folder):
         with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as response:
             return response.read().decode("utf-8")
 
-    server = subprocess.Popen([binary, "--port", str(port)], cwd=folder)
+    server = subprocess.Popen([binary, "--port", str(port)], cwd=project, env=env)
     try:
         deadline = time.monotonic() + 30
         while True:

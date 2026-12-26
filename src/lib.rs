@@ -4,6 +4,7 @@
 
 pub mod bodies;
 pub mod codex;
+pub mod data_dir;
 pub mod digest;
 pub mod effects;
 pub mod explain;

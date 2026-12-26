@@ -11,11 +11,11 @@ Each release archive and source checkout has two launchers, next to the executab
 | Claude Code | `claude-with-inspector.sh` | `claude-with-inspector.cmd` |
 | Codex CLI | `codex-with-inspector.sh` | `codex-with-inspector.cmd` |
 
-A launcher applies the settings below to that one agent process only, then starts the agent in the current directory and passes your arguments on to it. Your Claude Code and Codex configuration files are left as they are. The Claude Code launcher has Claude write raw API bodies to `data/raw-bodies` next to the launcher, which is where the inspector reads them when started from that folder. Three environment variables override the defaults:
+A launcher applies the settings below to that one agent process only, then starts the agent in the current directory and passes your arguments on to it. Your Claude Code and Codex configuration files are left as they are. The Claude Code launcher has Claude write raw API bodies to `raw-bodies` in the inspector's [data folder](#data-folder). Three environment variables override the defaults:
 
 - `INSPECTOR_OTLP` (both launchers): the inspector's OTLP endpoint (default `http://127.0.0.1:4318`).
 - `INSPECTOR_PROXY` (both launchers): `1` also sends the model calls through the inspector's proxy, started with `--proxy`; any other value is the base URL to use. Off by default. See [Proxy mode](proxy.md).
-- `INSPECTOR_DATA_DIR` (Claude Code launcher): the data folder (default `data` next to the launcher). Start the inspector with the same `--data-dir`.
+- `INSPECTOR_DATA_DIR` (Claude Code launcher): the data folder (default: the inspector's own, `.coding-agent-inspector` in your home folder). Start the inspector with the same folder as `--data-dir`.
 
 ## Configure Claude Code manually
 
@@ -31,7 +31,7 @@ export OTEL_LOGS_EXPORT_INTERVAL=1000
 export OTEL_LOG_USER_PROMPTS=1
 export OTEL_LOG_ASSISTANT_RESPONSES=1
 export OTEL_LOG_TOOL_DETAILS=1
-export OTEL_LOG_RAW_API_BODIES=file:/absolute/path/to/data/raw-bodies
+export OTEL_LOG_RAW_API_BODIES=file:$HOME/.coding-agent-inspector/raw-bodies
 ```
 
 `OTEL_LOG_RAW_API_BODIES=file:<dir>` writes complete request and response bodies to files. `=1` sends them inside the events instead, but cuts each one off at 60 KB, and full requests are usually larger than that.
@@ -49,7 +49,7 @@ The launcher and the `export` lines above affect only one Claude process. To sen
 
 If you set `CLAUDE_CONFIG_DIR`, the file is `settings.json` in that folder instead. Use user settings, not project settings (`.claude/settings.json` in a repository): Claude Code ignores `OTEL_LOG_RAW_API_BODIES` in project settings.
 
-Create the file if it doesn't exist. If it already has an `env` block, add these keys to it rather than adding a second block. Settings files don't expand `~`, `$HOME` or `%USERPROFILE%`, so write the raw-bodies folder as an absolute path. It must be the folder the inspector reads, which is `data/raw-bodies` under the folder you start the inspector from (the server prints the exact line at startup). For a release install (for a [source build](install.md#build-from-source), use `coding-agent-inspector-src` in place of `coding-agent-inspector`):
+Create the file if it doesn't exist. If it already has an `env` block, add these keys to it rather than adding a second block. Settings files don't expand `~`, `$HOME` or `%USERPROFILE%`, so write the raw-bodies folder as an absolute path. It must be the folder the inspector reads, which is `raw-bodies` in its [data folder](#data-folder) (the server prints the exact line at startup):
 
 **macOS / Linux** (replace `/Users/you` with your home folder, for example `/home/you` on Linux):
 
@@ -65,7 +65,7 @@ Create the file if it doesn't exist. If it already has an `env` block, add these
     "OTEL_LOG_USER_PROMPTS": "1",
     "OTEL_LOG_ASSISTANT_RESPONSES": "1",
     "OTEL_LOG_TOOL_DETAILS": "1",
-    "OTEL_LOG_RAW_API_BODIES": "file:/Users/you/coding-agent-inspector/data/raw-bodies"
+    "OTEL_LOG_RAW_API_BODIES": "file:/Users/you/.coding-agent-inspector/raw-bodies"
   }
 }
 ```
@@ -73,7 +73,7 @@ Create the file if it doesn't exist. If it already has an `env` block, add these
 **Windows** (same keys; in JSON each backslash is written twice):
 
 ```json
-    "OTEL_LOG_RAW_API_BODIES": "file:C:\\Users\\you\\coding-agent-inspector\\data\\raw-bodies"
+    "OTEL_LOG_RAW_API_BODIES": "file:C:\\Users\\you\\.coding-agent-inspector\\raw-bodies"
 ```
 
 The settings apply to Claude processes started after you save the file. Run plain `claude`; the launcher is no longer needed. Keep in mind:
@@ -110,12 +110,40 @@ Run the executable with `--help` for the full list.
 | `--otlp-port` | `4318` | The OTLP/HTTP receiver the agents send to. |
 | `--host` | `127.0.0.1` | The address both servers bind to. The proxy stays on `127.0.0.1`. |
 | `--allow-host` | | An extra `Host` name to accept (`name` or `name:port`, repeatable), for example when binding to a LAN address. |
-| `--data-dir` | `./data` | Where received events are stored, and loaded from on start. |
+| `--data-dir` | `.coding-agent-inspector` in your home folder | Where received events are stored, and loaded from on start. See [Data folder](#data-folder). |
 | `--raw-bodies-dir` | `<data-dir>/raw-bodies` | The folder Claude Code writes raw API bodies to. |
 | `--proxy` | off | Record model calls themselves through a local proxy. See [Proxy mode](proxy.md), also for `--proxy-port`, `--proxy-upstream` and `--proxy-no-bodies`. |
 | `--explain-model` | `claude-haiku-5-5` | The model that explains terminal commands (see below). Also read from `INSPECTOR_EXPLAIN_MODEL`. |
 
 Binding to anything but loopback exposes your sessions to the network: read [SECURITY.md](../SECURITY.md) first.
+
+## Data folder
+
+Your sessions are kept in `.coding-agent-inspector` in your home folder, on every system:
+
+| OS | Data folder |
+| --- | --- |
+| macOS | `/Users/you/.coding-agent-inspector` |
+| Linux | `/home/you/.coding-agent-inspector` |
+| Windows | `C:\Users\you\.coding-agent-inspector` |
+
+Installing another version doesn't touch it. The inspector, `session-compare`, the Claude Code launcher and the session export all use it, whatever folder you start them from.
+
+To keep the sessions elsewhere, start the inspector with `--data-dir <folder>`. It then uses that folder and does nothing else. Give `session-compare` and the export the same `--data-dir`, and the Claude Code launcher the same folder in `INSPECTOR_DATA_DIR`.
+
+### Sessions from earlier versions
+
+Up to 0.1.0-alpha.9, sessions were kept in `data`, in the folder you started the inspector from. When you start the inspector without `--data-dir` and `--raw-bodies-dir`, it looks for such a folder where you start it and next to the program. It moves the sessions to the new folder and deletes the old one:
+
+- A session that both folders hold gets the records of both.
+- A `data` folder that holds nothing of the inspector's is left alone. Files in it that aren't the inspector's stay, and so does the folder then.
+- A `data` that is a link to another folder is left alone too, with a warning. To use it, name it with `--data-dir`.
+- What can't be moved stays where it is, with a warning, and is tried again at the next start.
+- When another inspector already runs on the same ports, the new one stops before it moves anything.
+
+If your sessions are in another folder, start the inspector once from the folder that holds `data`.
+
+**If you set up Claude Code yourself, change its settings after the move.** `OTEL_LOG_RAW_API_BODIES` in your user settings or shell still names the old folder. The inspector doesn't read or change Claude Code's settings: when it has moved a folder, its startup text ends with **ACTION NEEDED**, the old folder and the line to put in its place. Until you change it and restart Claude Code, new requests show without their content. Claude Code also makes the old folder again, so the inspector moves it and shows the notice again at the next start.
 
 ## Explain terminal commands
 

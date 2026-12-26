@@ -38,6 +38,17 @@ test('INSPECTOR_PROXY sends them through the proxy, or the base URL it names', {
   assert.ok(run('codex', { INSPECTOR_PROXY: named }).lines.includes(`arg=openai_base_url="${named}"`));
 });
 
+test('Claude Code writes its bodies where the inspector looks for them, or where you say', { skip }, () => {
+  const home = path.join(dir, 'home'), bin = path.join(dir, 'bin');
+  for (const d of [home, bin]) fs.mkdirSync(d);
+  fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\necho "bodies=$OTEL_LOG_RAW_API_BODIES"\n', { mode: 0o755 });
+  const bodies = env => run('claude', { PATH: `${bin}:${process.env.PATH}`, HOME: home, INSPECTOR_DATA_DIR: '', ...env }).lines.at(-1);
+  const real = fs.realpathSync(dir);
+  assert.equal(bodies({}), `bodies=file:${path.join(home, '.coding-agent-inspector', 'raw-bodies')}`);
+  assert.ok(fs.statSync(path.join(home, '.coding-agent-inspector', 'raw-bodies')).isDirectory());
+  assert.equal(bodies({ INSPECTOR_DATA_DIR: path.join(real, 'mine') }), `bodies=file:${path.join(real, 'mine', 'raw-bodies')}`);
+});
+
 test('a gateway you already use is not replaced by Anthropic, which its key is not for', { skip }, () => {
   const r = run('claude', { INSPECTOR_PROXY: '1', ANTHROPIC_BASE_URL: 'https://gw.example' });
   assert.equal(r.status, 1);

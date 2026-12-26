@@ -141,10 +141,10 @@ Bedrock, Vertex AI and Foundry have endpoints and signatures of their own, and a
 
 ## What is stored
 
-Events go to `data/events/` with the others, and bodies to `data/proxy-bodies/`, decompressed.
+Events go to `events/` in the [data folder](configuration.md#data-folder) with the others, and bodies to `proxy-bodies/`, decompressed.
 
 - **Credentials are never stored.** Only the headers on a fixed list are kept, and none that carries a key, a cookie or an account id. Values in a URL's query are left out, except `beta` and `api-version`.
-- **Bodies can still contain secrets**: whatever the agent read or was told. Treat `data/` as private, or use `--proxy-no-bodies`.
+- **Bodies can still contain secrets**: whatever the agent read or was told. Treat the data folder as private, or use `--proxy-no-bodies`.
 - A body over 64 MiB is passed on in full but not kept, and so is one that arrives while 256 MiB wait to be written. The call says so.
 - If saving fails, for example on a full disk, the inspector prints a warning, calls go on, and the session shows a gap once saving works again.
 

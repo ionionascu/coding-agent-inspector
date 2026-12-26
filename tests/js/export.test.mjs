@@ -734,6 +734,18 @@ test('command-line options', () => {
   assert.throws(() => parseArgs(['a', 'b']), /one session id/);
 });
 
+test('without --data-dir the sessions are read from the inspector\'s folder in the home folder', () => {
+  const { events, bodies } = claudeSession();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cai-home-'));
+  try {
+    assert.equal(parseArgs(['s']).dataDir, path.join(os.homedir(), '.coding-agent-inspector'));
+    fs.cpSync(dataDir({ 'cc-1': events }, bodies), path.join(home, '.coding-agent-inspector'), { recursive: true });
+    const r = spawnSync(process.execPath, [SCRIPT, 'cc-1', '--compact'], { encoding: 'utf8', cwd: home, env: { ...process.env, HOME: home, USERPROFILE: home } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).session.id, 'cc-1');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test('main writes the export, or says what went wrong', () => {
   const { events, bodies } = claudeSession();
   const dir = dataDir({ 'cc-1': events }, bodies);

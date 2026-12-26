@@ -3,7 +3,7 @@ setlocal
 rem Run Claude Code with telemetry sent to Coding Agent Inspector.
 rem INSPECTOR_PROXY=1 also sends the model calls through the inspector's proxy (started with --proxy,
 rem see docs/proxy.md), at http://127.0.0.1:4320/anthropic; any other value is the base URL to use.
-if not defined INSPECTOR_DATA_DIR set "INSPECTOR_DATA_DIR=%~dp0data"
+if not defined INSPECTOR_DATA_DIR set "INSPECTOR_DATA_DIR=%USERPROFILE%\.coding-agent-inspector"
 if not defined INSPECTOR_OTLP set "INSPECTOR_OTLP=http://127.0.0.1:4318"
 for %%D in ("%INSPECTOR_DATA_DIR%\raw-bodies") do set "RAW_BODIES=%%~fD"
 if not exist "%RAW_BODIES%\" mkdir "%RAW_BODIES%" || exit /b 1

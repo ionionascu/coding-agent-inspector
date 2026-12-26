@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Run Claude Code with telemetry sent to Coding Agent Inspector.
 # Usage: ./claude-with-inspector.sh [claude args...]
-# Override with INSPECTOR_OTLP (default http://127.0.0.1:4318) and INSPECTOR_DATA_DIR (default ./data next to this script).
+# Override with INSPECTOR_OTLP (default http://127.0.0.1:4318) and INSPECTOR_DATA_DIR
+# (default .coding-agent-inspector in your home folder, as the inspector's own).
 # INSPECTOR_PROXY=1 also sends the model calls through the inspector's proxy (started with --proxy,
 # see docs/proxy.md), at http://127.0.0.1:4320/anthropic; any other value is the base URL to use.
 set -e
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DATA_DIR="${INSPECTOR_DATA_DIR:-$DIR/data}"
+DATA_DIR="${INSPECTOR_DATA_DIR:-$HOME/.coding-agent-inspector}"
 mkdir -p "$DATA_DIR/raw-bodies"
 
 export CLAUDE_CODE_ENABLE_TELEMETRY=1

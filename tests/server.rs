@@ -50,6 +50,12 @@ fn scratch_dir() -> PathBuf {
     p.canonicalize().unwrap()
 }
 
+/// A path as a user types it: `canonicalize` puts `\\?\` before one on Windows, which has no
+/// place in a setting to copy.
+fn as_typed(p: &Path) -> String {
+    p.display().to_string().replace(r"\\?\", "")
+}
+
 impl Server {
     fn start() -> Server {
         let mut s = Server::start_in(scratch_dir());
@@ -75,22 +81,22 @@ impl Server {
     }
 
     fn try_start(dir: &Path, env: &[(&str, &str)]) -> Option<Server> {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_coding-agent-inspector"));
+        c.arg("--data-dir").arg(dir).stderr(Stdio::null());
+        Server::try_command(c, dir, env)
+    }
+
+    /// Starts `command`, which keeps its events in `dir`, on free ports.
+    fn try_command(mut command: Command, dir: &Path, env: &[(&str, &str)]) -> Option<Server> {
         let (ui, otlp) = (free_port(), free_port());
-        let mut child = Command::new(env!("CARGO_BIN_EXE_coding-agent-inspector"))
-            .args([
-                "--ui-port",
-                &ui.to_string(),
-                "--otlp-port",
-                &otlp.to_string(),
-                "--data-dir",
-            ])
-            .arg(dir)
+        let mut child = command
+            .args(["--ui-port", &ui.to_string()])
+            .args(["--otlp-port", &otlp.to_string()])
             .env_remove("INSPECTOR_ANTHROPIC_API_KEY")
             .env_remove("INSPECTOR_ANTHROPIC_BASE_URL")
             .env_remove("INSPECTOR_EXPLAIN_MODEL")
             .envs(env.iter().copied())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
             .spawn()
             .expect("start the server");
         let stdout = child.stdout.take().unwrap();
@@ -482,7 +488,7 @@ async fn serves_the_page_and_setup_info() {
     );
     assert_eq!(
         info["env"]["OTEL_LOG_RAW_API_BODIES"],
-        format!("file:{}", srv.raw_dir().display())
+        format!("file:{}", as_typed(&srv.raw_dir()))
     );
     assert_eq!(http(srv.ui, "GET", "/api/events/1", &[], b"").status, 404);
     // How to point Codex here: -c settings and the same as a config.toml table.
@@ -2893,4 +2899,293 @@ async fn a_response_stream_with_a_block_index_gap_is_read_whole_and_says_so() {
     );
     drop(srv);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Copied by another process on Unix: a process that a test beside this one starts would inherit a
+/// file this one is writing, and Linux runs no program that is open for writing.
+fn copy_program(from: &Path, to: &Path) {
+    #[cfg(unix)]
+    assert!(
+        Command::new("cp")
+            .arg(from)
+            .arg(to)
+            .status()
+            .unwrap()
+            .success()
+    );
+    #[cfg(not(unix))]
+    std::fs::copy(from, to).unwrap();
+}
+
+/// A home folder, a folder to start from and a folder the program is in, all scratch. The program
+/// is a copy, so that a `data` folder can be next to it.
+struct Install {
+    root: PathBuf,
+    program: PathBuf,
+}
+
+impl Install {
+    fn new() -> Install {
+        let root = scratch_dir();
+        for d in ["home", "start", "app"] {
+            std::fs::create_dir(root.join(d)).unwrap();
+        }
+        let built = Path::new(env!("CARGO_BIN_EXE_coding-agent-inspector"));
+        let program = root.join("app").join(built.file_name().unwrap());
+        copy_program(built, &program);
+        Install { root, program }
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn home_data(&self) -> PathBuf {
+        self.at("home/.coding-agent-inspector")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(&self.program);
+        c.args(args)
+            .current_dir(self.at("start"))
+            .env("HOME", self.at("home"))
+            .env("USERPROFILE", self.at("home"))
+            .stderr(std::fs::File::create(self.at("warnings")).unwrap());
+        c
+    }
+
+    fn warnings(&self) -> String {
+        std::fs::read_to_string(self.at("warnings")).unwrap()
+    }
+
+    fn start(&self, args: &[&str], dir: &Path) -> Server {
+        (0..5)
+            .find_map(|_| Server::try_command(self.command(args), dir, &[]))
+            .expect("the server did not start")
+    }
+
+    /// A data folder as earlier versions left it: a session of one request, its body in a file.
+    fn data(&self, dir: &str, session: &str) {
+        let dir = self.at(dir);
+        for d in ["events", "raw-bodies"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let body = format!("{session}.request.json");
+        let e = json!({"kind": "log", "name": "api_request_body", "ts_ms": 1_800_000_000_000i64,
+            "received_ms": 1, "session_id": session, "payload_ref": body,
+            "resource": {"service.name": "claude-code"}});
+        std::fs::write(
+            dir.join("events").join(format!("{session}.jsonl")),
+            format!("{e}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("raw-bodies").join(body),
+            json!({"said": session}).to_string(),
+        )
+        .unwrap();
+    }
+}
+
+impl Drop for Install {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// What the server printed, to the line that holds `needle`.
+fn printed_until(s: &Server, needle: &str) -> String {
+    let mut out = s.banner.join("\n");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let line = s
+            .out
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| panic!("never printed {needle:?}: {out}"));
+        out.push('\n');
+        out.push_str(&line);
+        if line.contains(needle) {
+            return out;
+        }
+    }
+}
+
+/// Started without a location, the inspector keeps its sessions in the home folder, brings over
+/// those in `data` where it is started and next to the program, and says what to change.
+#[test]
+fn local_sessions_move_to_the_home_folder() {
+    let i = Install::new();
+    i.data("start/data", "started-here");
+    i.data("app/data", "beside-the-program");
+    i.data("home/.coding-agent-inspector", "home-already");
+    let s = i.start(&[], &i.home_data());
+    assert!(
+        s.banner_has("(3 events, 3 sessions loaded)"),
+        "{:?}",
+        s.banner
+    );
+    let out = printed_until(&s, "claude-with-inspector launcher");
+    assert!(out.contains("ACTION NEEDED"), "{out}");
+    // The folders the setting may name, and the line to put in their place, as JSON has it.
+    for old in ["start", "app"] {
+        let old = as_typed(&i.at(old).join("data").join("raw-bodies"));
+        assert!(out.contains(&old), "{old} in {out}");
+    }
+    let new = as_typed(&i.home_data().join("raw-bodies"));
+    let line = format!(
+        "\"OTEL_LOG_RAW_API_BODIES\": {}",
+        json!(format!("file:{new}"))
+    );
+    assert!(out.contains(&line), "{line} in {out}");
+    assert!(!i.at("start/data").exists() && !i.at("app/data").exists());
+    // The bodies came along: each request still has its own.
+    let mut said: Vec<String> = (1..=3)
+        .map(|id| http(s.ui, "GET", &format!("/api/events/{id}"), &[], b"").json())
+        .map(|v| v["payload"]["said"].as_str().unwrap_or("none").to_string())
+        .collect();
+    said.sort();
+    assert_eq!(said, ["beside-the-program", "home-already", "started-here"]);
+    drop(s);
+
+    // Nothing is left to move or to tell. The page is served once the banner is whole.
+    let s = i.start(&[], &i.home_data());
+    assert!(s.banner_has("(3 events, 3 sessions loaded)"));
+    assert_eq!(http(s.ui, "GET", "/api/info", &[], b"").status, 200);
+    let mut out = s.banner.join("\n");
+    while let Ok(line) = s.out.recv_timeout(Duration::from_millis(500)) {
+        out.push_str(&line);
+    }
+    assert!(!out.contains("moving") && !out.contains("ACTION"), "{out}");
+    drop(s);
+
+    // Claude Code still writes to the old folder: the notice comes back.
+    std::fs::create_dir_all(i.at("start/data/raw-bodies")).unwrap();
+    std::fs::write(i.at("start/data/raw-bodies/late.request.json"), "{}").unwrap();
+    let s = i.start(&[], &i.home_data());
+    printed_until(&s, "ACTION NEEDED");
+    assert!(i.home_data().join("raw-bodies/late.request.json").exists());
+}
+
+/// A location given at the start is used as it is: nothing is moved, and no other folder made.
+#[test]
+fn a_location_given_at_the_start_moves_nothing() {
+    let i = Install::new();
+    i.data("start/data", "here");
+    let own = i.at("own");
+    let s = i.start(&["--data-dir", own.to_str().unwrap()], &own);
+    assert!(s.banner_has("(0 events, 0 sessions loaded)"));
+    drop(s);
+    assert!(own.join("events").is_dir());
+    assert!(!i.home_data().exists());
+    // The old place, named.
+    let s = i.start(&["--data-dir", "data"], &i.at("start/data"));
+    assert!(s.banner_has("(1 events, 1 sessions loaded)"));
+    drop(s);
+    // Bodies elsewhere: events go to the home folder, and what is here stays.
+    let raw = i.at("raw");
+    let s = i.start(&["--raw-bodies-dir", raw.to_str().unwrap()], &i.home_data());
+    assert!(s.banner_has("(0 events, 0 sessions loaded)"));
+    drop(s);
+    assert!(i.home_data().join("events").is_dir() && raw.is_dir());
+    assert!(i.at("start/data/events/here.jsonl").exists());
+    assert!(i.at("start/data/raw-bodies/here.request.json").exists());
+}
+
+/// Another program's `data` folder is not the inspector's to move or delete.
+#[test]
+fn another_programs_data_folder_is_left_alone() {
+    let i = Install::new();
+    std::fs::create_dir_all(i.at("start/data/events")).unwrap();
+    std::fs::write(i.at("start/data/events/clicks.jsonl"), "{\"click\":1}\n").unwrap();
+    let s = i.start(&[], &i.home_data());
+    assert!(s.banner_has("(0 events, 0 sessions loaded)"));
+    drop(s);
+    assert!(i.at("start/data/events/clicks.jsonl").exists());
+}
+
+/// An inspector that still runs has the ports: a second one stops before it moves its sessions.
+#[test]
+fn nothing_moves_while_another_inspector_has_the_ports() {
+    let i = Install::new();
+    i.data("start/data", "in-use");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let free = free_port().to_string();
+    for ports in [
+        ["--ui-port", &port, "--otlp-port", &free],
+        ["--ui-port", &free, "--otlp-port", &port],
+    ] {
+        let o = i.command(&ports).output().unwrap();
+        assert!(!o.status.success());
+        assert!(i.at("start/data/events/in-use.jsonl").exists());
+        assert!(!i.home_data().exists());
+    }
+}
+
+/// What stays behind is told, and a data folder that can't be made stops the start.
+#[test]
+fn what_could_not_be_moved_is_told() {
+    let i = Install::new();
+    i.data("start/data", "mine");
+    std::fs::write(i.at("start/data/notes.txt"), "keep").unwrap();
+    let s = i.start(&[], &i.home_data());
+    assert!(s.banner_has("(1 events, 1 sessions loaded)"));
+    drop(s);
+    assert!(
+        i.warnings().contains("it still holds notes.txt"),
+        "{}",
+        i.warnings()
+    );
+    assert!(i.at("start/data/notes.txt").exists());
+
+    let file = i.at("start/data/notes.txt").join("sub");
+    let mut c = i.command(&["--data-dir", file.to_str().unwrap()]);
+    let (ui, otlp) = (free_port().to_string(), free_port().to_string());
+    c.args(["--ui-port", &ui, "--otlp-port", &otlp]);
+    assert!(!c.output().unwrap().status.success());
+    assert!(
+        i.warnings().contains("cannot create the data folder"),
+        "{}",
+        i.warnings()
+    );
+}
+
+/// Whoever made `data` a link chose where the sessions are: they stay there.
+#[cfg(unix)]
+#[test]
+fn a_linked_data_folder_is_left_where_it_is() {
+    let i = Install::new();
+    i.data("disk", "far");
+    std::os::unix::fs::symlink(i.at("disk"), i.at("start/data")).unwrap();
+    let s = i.start(&[], &i.home_data());
+    assert!(s.banner_has("(0 events, 0 sessions loaded)"));
+    drop(s);
+    assert!(
+        i.warnings().contains("is a link to a data folder"),
+        "{}",
+        i.warnings()
+    );
+    assert!(i.at("start/data").is_symlink() && i.at("disk/events/far.jsonl").exists());
+}
+
+/// A start that moved nothing claims no move.
+#[test]
+fn a_body_that_would_replace_another_stays_and_no_move_is_claimed() {
+    let i = Install::new();
+    for (dir, text) in [("start/data", "1"), ("home/.coding-agent-inspector", "2")] {
+        std::fs::create_dir_all(i.at(dir).join("raw-bodies")).unwrap();
+        std::fs::write(i.at(dir).join("raw-bodies/a.json"), text).unwrap();
+    }
+    let s = i.start(&[], &i.home_data());
+    assert_eq!(http(s.ui, "GET", "/api/info", &[], b"").status, 200);
+    while let Ok(line) = s.out.recv_timeout(Duration::from_millis(500)) {
+        assert!(!line.contains("ACTION NEEDED"));
+    }
+    drop(s);
+    assert!(i.warnings().contains("is another file"), "{}", i.warnings());
+    let kept = |dir: &str| std::fs::read_to_string(i.at(dir).join("raw-bodies/a.json")).unwrap();
+    assert_eq!(
+        (kept("start/data"), kept("home/.coding-agent-inspector")),
+        ("1".into(), "2".into())
+    );
 }

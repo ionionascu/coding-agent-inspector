@@ -5,7 +5,8 @@
 // oldest first, and each names the agent that made it and the model it asked for and got.
 //
 // Usage: node scripts/export-session.mjs <session id or unique prefix> [options]
-//   --data-dir <dir>         the inspector's data folder (default: data)
+//   --data-dir <dir>         the inspector's data folder (default: .coding-agent-inspector in your home
+//                            folder)
 //   --raw-bodies-dir <dir>   the raw API bodies folder (default: <data-dir>/raw-bodies)
 //   --out <file>             write the JSON there (default: standard output)
 //   --full-messages          send every request's whole message list, not only what is new in it
@@ -15,7 +16,7 @@
 //   --inspector <path>       the inspector binary that checks provenance (default: $INSPECTOR_BIN,
 //                            the newer of target/release and target/debug, else on the PATH)
 //
-// It reads the stored events (data/events/*.jsonl) and raw bodies, saved to files or inside the
+// It reads the stored events (events/*.jsonl) and raw bodies, saved to files or inside the
 // events, directly, so the inspector need not run. Calls are told apart and judged (errors,
 // refusals, discarded responses, calls with no end) by the page's own code (assets/*.js), so the
 // export says what the session list shows. It therefore runs from a source checkout (Node 22 or
@@ -26,10 +27,13 @@
 import vm from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const FORMAT = 'coding-agent-inspector/session-export@1';
+// The inspector's own data folder (src/data_dir.rs), when none is named.
+const defaultDataDir = () => path.join(os.homedir(), '.coding-agent-inspector');
 const RECENT_CALLS = 30;   // how many earlier calls of an agent a full request is compared with
 const ASSETS = fileURLToPath(new URL('../assets/', import.meta.url));
 
@@ -492,7 +496,7 @@ const drop = o => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== u
 // sessionId: a session (or Codex thread) id, or a unique prefix of one.
 // `maxBodyBytes`: no body file larger is read, for provenance or for the timeline (the inspector's
 // limit, PROVENANCE_BODY_BYTES): a call whose body is larger says so.
-export function exportSession({ dataDir = 'data', rawDir, sessionId, fullMessages = false, toolNamesOnly = false, maxChars = 0, assetsDir, inspector, provenance, convert, maxBodyBytes = PROVENANCE_BODY_BYTES } = {}) {
+export function exportSession({ dataDir = defaultDataDir(), rawDir, sessionId, fullMessages = false, toolNamesOnly = false, maxChars = 0, assetsDir, inspector, provenance, convert, maxBodyBytes = PROVENANCE_BODY_BYTES } = {}) {
   const from = { raw: rawDir ?? path.join(dataDir, 'raw-bodies'), proxy: path.join(dataDir, 'proxy-bodies'), converted: new Map() };
   const eventsDir = path.join(dataDir, 'events');
   if (!fs.existsSync(eventsDir)) throw new Error(`no events folder at ${eventsDir}`);
@@ -928,7 +932,7 @@ function findSession(app, events, id) {
 
 // ------------------------------------------------------------------ command line
 export function parseArgs(argv) {
-  const o = { dataDir: 'data' };
+  const o = { dataDir: defaultDataDir() };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i], val = () => { if (i + 1 >= argv.length) throw new Error(`${a} needs a value`); return argv[++i]; };
     if (a === '--data-dir') o.dataDir = val();
@@ -946,7 +950,7 @@ export function parseArgs(argv) {
   }
   return o;
 }
-const USAGE = 'usage: node scripts/export-session.mjs <session id> [--data-dir data] [--raw-bodies-dir dir] [--out file] [--full-messages] [--tool-names-only] [--max-chars n] [--compact] [--inspector path]';
+const USAGE = 'usage: node scripts/export-session.mjs <session id> [--data-dir dir] [--raw-bodies-dir dir] [--out file] [--full-messages] [--tool-names-only] [--max-chars n] [--compact] [--inspector path]';
 
 export function main(argv, { stdout = process.stdout, stderr = process.stderr } = {}) {
   let o;
