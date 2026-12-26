@@ -2895,6 +2895,22 @@ async fn a_response_stream_with_a_block_index_gap_is_read_whole_and_says_so() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Copied by another process on Unix: a process that a test beside this one starts would inherit a
+/// file this one is writing, and Linux runs no program that is open for writing.
+fn copy_program(from: &Path, to: &Path) {
+    #[cfg(unix)]
+    assert!(
+        Command::new("cp")
+            .arg(from)
+            .arg(to)
+            .status()
+            .unwrap()
+            .success()
+    );
+    #[cfg(not(unix))]
+    std::fs::copy(from, to).unwrap();
+}
+
 /// A home folder, a folder to start from and a folder the program is in, all scratch. The program
 /// is a copy, so that a `data` folder can be next to it.
 struct Install {
@@ -2910,7 +2926,7 @@ impl Install {
         }
         let built = Path::new(env!("CARGO_BIN_EXE_coding-agent-inspector"));
         let program = root.join("app").join(built.file_name().unwrap());
-        std::fs::copy(built, &program).unwrap();
+        copy_program(built, &program);
         Install { root, program }
     }
 

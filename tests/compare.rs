@@ -1413,6 +1413,8 @@ fn the_default_data_folder_is_the_inspectors() {
     assert!(!o.status.success());
     assert!(err.contains("start the inspector once"), "{err}");
     let data = home.0.join(".coding-agent-inspector");
-    assert!(err.contains(&data.display().to_string()), "{err}");
+    // An error that ends the program is printed as Rust writes a string, a backslash twice.
+    let printed = data.display().to_string().escape_debug().to_string();
+    assert!(err.contains(&printed), "{err}");
     assert!(!data.exists());
 }
