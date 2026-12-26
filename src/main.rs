@@ -23,7 +23,7 @@ use coding_agent_inspector::proxy::record::Recorder;
 use coding_agent_inspector::proxy::relay::{self, Relay, Upstreams};
 use coding_agent_inspector::store::Store;
 use coding_agent_inspector::web::{self, check_host};
-use coding_agent_inspector::{codex, digest, explain, model, otlp, provenance, proxy};
+use coding_agent_inspector::{codex, data_dir, digest, explain, model, otlp, provenance, proxy};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -56,9 +56,11 @@ struct Args {
     /// Codex's otel.exporter, here).
     #[arg(long, default_value_t = 4318)]
     otlp_port: u16,
-    /// Folder where received events are stored (and loaded from on start).
-    #[arg(long, default_value = "./data")]
-    data_dir: PathBuf,
+    /// Folder where received events are stored (and loaded from on start). Default:
+    /// .coding-agent-inspector in your home folder. Without this and --raw-bodies-dir, sessions
+    /// that earlier versions left in a local data folder are moved there.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
     /// Folder Claude Code writes raw API bodies to (OTEL_LOG_RAW_API_BODIES=file:<dir>).
     /// Body files are only ever read from inside it. Default: <data-dir>/raw-bodies.
     #[arg(long)]
@@ -161,8 +163,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let upstreams = Upstreams::new(&args.proxy_upstream, args.proxy_port)?;
-    std::fs::create_dir_all(&args.data_dir)?;
-    let data_dir = args.data_dir.canonicalize()?;
+    let explainer = explain::Explainer::new(
+        std::env::var(explain::KEY_VAR).ok(),
+        &args.explain_model,
+        std::env::var(explain::BASE_URL_VAR).ok(),
+    )?
+    .map(Arc::new);
+
+    // Before the data folder is touched: an inspector that already runs keeps its ports, so this
+    // one stops here and moves nothing from under it.
+    let ui_addr: SocketAddr = format!("{}:{}", args.host, args.ui_port).parse()?;
+    let otlp_addr: SocketAddr = format!("{}:{}", args.host, args.otlp_port).parse()?;
+    let ui_listener = tokio::net::TcpListener::bind(ui_addr).await?;
+    let otlp_listener = tokio::net::TcpListener::bind(otlp_addr).await?;
+    // Never on another address, whatever --host says: it passes on whatever key it is sent.
+    let relay_listener = if args.proxy {
+        Some(tokio::net::TcpListener::bind(("127.0.0.1", args.proxy_port)).await?)
+    } else {
+        None
+    };
+
+    let data_dir = args
+        .data_dir
+        .clone()
+        .map_or_else(data_dir::default_dir, Ok)?;
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|e| format!("cannot create the data folder {}: {e}", data_dir.display()))?;
+    let data_dir = data_dir.canonicalize()?;
+    let moved_from = if args.data_dir.is_none() && args.raw_bodies_dir.is_none() {
+        move_local_data(&data_dir)
+    } else {
+        Vec::new()
+    };
     let raw_dir = args
         .raw_bodies_dir
         .clone()
@@ -183,13 +215,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-
-    let explainer = explain::Explainer::new(
-        std::env::var(explain::KEY_VAR).ok(),
-        &args.explain_model,
-        std::env::var(explain::BASE_URL_VAR).ok(),
-    )?
-    .map(Arc::new);
 
     let otlp_endpoint = format!("http://{}:{}", args.host, args.otlp_port);
     let ui_hosts = Arc::new(allowed_hosts(&args, args.ui_port));
@@ -263,22 +288,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(otlp_hosts, check_host));
 
-    let ui_addr: SocketAddr = format!("{}:{}", args.host, args.ui_port).parse()?;
-    let otlp_addr: SocketAddr = format!("{}:{}", args.host, args.otlp_port).parse()?;
-    let ui_listener = tokio::net::TcpListener::bind(ui_addr).await?;
-    let otlp_listener = tokio::net::TcpListener::bind(otlp_addr).await?;
-    // Never on another address, whatever --host says: it passes on whatever key it is sent.
-    let relay = match &state.proxy {
-        Some(p) => {
+    let relay = match (&state.proxy, relay_listener) {
+        (Some(p), Some(l)) => {
             let hosts = Arc::new(web::allowed_hosts("127.0.0.1", &[], args.proxy_port));
             let app = Router::new()
                 .fallback(relay::handle)
                 .with_state(Relay::new(upstreams, p.recorder.clone())?)
                 .layer(middleware::from_fn_with_state(hosts, check_host));
-            let l = tokio::net::TcpListener::bind(("127.0.0.1", args.proxy_port)).await?;
             Some((l, app))
         }
-        None => None,
+        _ => None,
     };
 
     println!(
@@ -287,7 +306,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!(
         "  data dir : {} ({} events, {} sessions loaded)",
-        data_dir.display(),
+        data_dir::shown(&data_dir),
         store.len(),
         store.session_count()
     );
@@ -337,6 +356,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  export ANTHROPIC_BASE_URL={}/anthropic", p.url);
         println!("  -c 'openai_base_url=\"{}/codex\"'", p.url);
         println!();
+    }
+    // Last, where it is seen.
+    if !moved_from.is_empty() {
+        println!("{}", moved_notice(&moved_from, &data_dir, &raw_dir));
     }
 
     // The OTLP server shuts down gracefully so in-flight requests (which wait for their disk
@@ -406,9 +429,77 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     outcome
 }
 
+/// Moves the sessions earlier versions left in a local data folder into `into`, and says so.
+/// Returns the folders they came from, without one that nothing could be moved from.
+fn move_local_data(into: &Path) -> Vec<PathBuf> {
+    let mut from = Vec::new();
+    for local in data_dir::find_local(&data_dir::local_places(), into) {
+        match local {
+            data_dir::Local::Link(link) => {
+                let link = data_dir::shown(&link);
+                eprintln!(
+                    "warning: {link} is a link to a data folder, so its sessions were left there. \
+                     To use them, start with --data-dir and that path."
+                );
+            }
+            data_dir::Local::Folder(dir) => {
+                println!(
+                    "moving the sessions in {} to {} …",
+                    data_dir::shown(&dir),
+                    data_dir::shown(into)
+                );
+                let moved = data_dir::move_into(&dir, into);
+                println!("moved {} files", moved.files);
+                for problem in moved.problems {
+                    eprintln!("warning: {problem}");
+                }
+                if moved.files > 0 || !dir.exists() {
+                    from.push(dir);
+                }
+            }
+        }
+    }
+    from
+}
+
+/// What to change after a move. Claude Code writes raw bodies to the folder its settings name, and
+/// makes it again when it is gone (seen in 2.1.358), so a setting left as it was brings the old
+/// folder back, and this notice with it at the next start.
+fn moved_notice(from: &[PathBuf], data_dir: &Path, raw_dir: &Path) -> String {
+    let rule = "=".repeat(80);
+    let list = |of: fn(&Path) -> PathBuf| {
+        from.iter()
+            .map(|d| format!("    {}\n", data_dir::shown(&of(d))))
+            .collect::<String>()
+    };
+    let value = json!(raw_bodies_var(raw_dir));
+    format!(
+        "{rule}\n\
+         ACTION NEEDED: YOUR DATA FOLDER HAS MOVED\n\n\
+         Sessions are kept in your home folder from this version on, in\n    {}\n\
+         and were moved there from\n{}\n\
+         If you set up Claude Code yourself, in ~/.claude/settings.json or your shell, look for\n\
+         {RAW_BODIES_VAR}. If it names\n{}\
+         replace it with this line (settings.json; for a shell, see the export line above):\n\n    \
+         \"{RAW_BODIES_VAR}\": {value}\n\n\
+         Then restart Claude Code. Until you do, its requests show here without their content.\n\
+         There is nothing to change if you only use this version's claude-with-inspector launcher.\n\
+         {rule}",
+        data_dir::shown(data_dir),
+        list(Path::to_path_buf),
+        list(|d| d.join("raw-bodies")),
+    )
+}
+
 /// The Host names each server accepts (see `web::allowed_hosts`).
 fn allowed_hosts(args: &Args, port: u16) -> HashSet<String> {
     web::allowed_hosts(&args.host, &args.allow_host, port)
+}
+
+const RAW_BODIES_VAR: &str = "OTEL_LOG_RAW_API_BODIES";
+
+fn raw_bodies_var(raw_dir: &Path) -> String {
+    format!("file:{}", data_dir::shown(raw_dir))
 }
 
 fn env_vars(endpoint: &str, raw_dir: &Path) -> Vec<(&'static str, String)> {
@@ -422,10 +513,7 @@ fn env_vars(endpoint: &str, raw_dir: &Path) -> Vec<(&'static str, String)> {
         ("OTEL_LOG_USER_PROMPTS", "1".into()),
         ("OTEL_LOG_ASSISTANT_RESPONSES", "1".into()),
         ("OTEL_LOG_TOOL_DETAILS", "1".into()),
-        (
-            "OTEL_LOG_RAW_API_BODIES",
-            format!("file:{}", raw_dir.display()),
-        ),
+        (RAW_BODIES_VAR, raw_bodies_var(raw_dir)),
     ]
 }
 
@@ -488,7 +576,7 @@ async fn info(State(st): St) -> Json<Value> {
         .collect();
     Json(json!({
         "otlp_endpoint": st.otlp_endpoint,
-        "data_dir": st.data_dir,
+        "data_dir": data_dir::shown(&st.data_dir),
         "raw_dir": st.dirs.raw,
         "proxy": st.proxy.as_ref().map(ProxyState::info),
         "env": env,

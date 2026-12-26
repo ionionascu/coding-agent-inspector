@@ -2,7 +2,7 @@
 
 `session-compare` shows two to four captured sessions side by side: a column per session, a row per model request. Use it to see how the same prompt went with another model or another agent, how two prompts went with the same one, or how agents of your own differ.
 
-It is a program apart from the inspector, in the same download. It reads the inspector's `data/` folder, never writes to it, and works whether or not the inspector is running.
+It is a program apart from the inspector, in the same download. It reads the inspector's [data folder](configuration.md#data-folder), never writes to it, and works whether or not the inspector is running.
 
 ![Session Compare with three sessions given the same prompt, side by side: Claude Code with Opus 5.6, Claude Code with Haiku 5.5 and Codex with gpt-6-sol. The first cell of each column sums up its requests, tool calls, tokens, cost, time and failures, and each row below holds one model request of each, with its tool calls and their results.](images/session-compare.png)
 
@@ -10,7 +10,7 @@ It is a program apart from the inspector, in the same download. It reads the ins
 
 ## Start it
 
-Capture at least two sessions with the inspector first ([Install](install.md)). Then start `session-compare` from the folder you start the inspector from, since it looks for `data/` there. The inspector can keep running.
+Capture at least two sessions with the inspector first ([Install](install.md)). Then start `session-compare`. It finds the sessions in the inspector's data folder; if you start the inspector with `--data-dir`, give it the same one. The inspector can keep running.
 
 **macOS or Linux**
 
@@ -38,7 +38,7 @@ You can also name the sessions when you start it. The start of an id is enough w
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `--data-dir` | `./data` | The inspector's data folder |
+| `--data-dir` | `.coding-agent-inspector` in your home folder | The inspector's data folder |
 | `--raw-bodies-dir` | `<data-dir>/raw-bodies` | Folder of the raw API bodies, if the inspector uses another one |
 | `--port`, `--host` | `7071`, `127.0.0.1` | Where the page is served |
 | `--allow-host` | | Another host name to accept |

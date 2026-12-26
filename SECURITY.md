@@ -18,20 +18,20 @@ When the inspector was started with `INSPECTOR_ANTHROPIC_API_KEY`, each click on
 
 ## What it stores
 
-The launchers turn on full capture for the agent process they start: your prompts, the model's responses, tool arguments and output and, for Claude Code, the complete API request and response bodies. These can contain source code, file paths, shell commands, environment variables, tokens and other credentials from the session. The inspector stores all of it in plain text:
+The launchers turn on full capture for the agent process they start: your prompts, the model's responses, tool arguments and output and, for Claude Code, the complete API request and response bodies. These can contain source code, file paths, shell commands, environment variables, tokens and other credentials from the session. The inspector stores all of it in plain text, in `.coding-agent-inspector` in your home folder or the folder you name with `--data-dir`:
 
-- `data/events/<session-id>.jsonl` holds every received event, one JSON line each. The app loads these files when it starts.
-- `data/raw-bodies/` holds the raw API request and response files written by Claude Code (file mode).
-- `data/proxy-bodies/` holds the bodies of the calls recorded with `--proxy`. API keys, tokens, cookies and account ids sent in headers are never stored, and URLs are stored without the values in their query, except `beta` and `api-version`. The bodies themselves are stored whole and can contain secrets. `--proxy-no-bodies` stores no bodies and nothing that was said.
+- `events/<session-id>.jsonl` holds every received event, one JSON line each. The app loads these files when it starts.
+- `raw-bodies/` holds the raw API request and response files written by Claude Code (file mode).
+- `proxy-bodies/` holds the bodies of the calls recorded with `--proxy`. API keys, tokens, cookies and account ids sent in headers are never stored, and URLs are stored without the values in their query, except `beta` and `api-version`. The bodies themselves are stored whole and can contain secrets. `--proxy-no-bodies` stores no bodies and nothing that was said.
 
-`data/` is under the folder you start the inspector from. Treat it as private:
+Started without `--data-dir` and `--raw-bodies-dir`, the inspector also moves what earlier versions kept in a local `data` folder there, and deletes that folder ([Sessions from earlier versions](docs/configuration.md#sessions-from-earlier-versions)). Treat the data folder as private:
 
 - Use a private data directory on a trusted computer, and keep captures out of public issues, attachments and screenshots. Use synthetic sessions when reporting bugs.
-- Git ignores the default `data/` directory. If you set `--data-dir` or `--raw-bodies-dir`, keep those paths outside any checkout or add them to your local Git excludes.
+- If you set `--data-dir` or `--raw-bodies-dir`, keep those paths outside any checkout or add them to your local Git excludes.
 - If you enable capture for every Claude Code or Codex session in your user settings, every session in every project is recorded. Claude Code also keeps writing raw body files to the configured folder while the inspector is not running.
 - A session exported with `scripts/export-session.mjs` holds whatever the capture holds, including any credentials in it.
 
-To clear the data, stop the app and delete the contents of `data/`. Deleting while it runs also works, but the page still shows the old data until you restart.
+To clear the data, stop the app and delete the contents of the data folder. Deleting while it runs also works, but the page still shows the old data until you restart.
 
 ## Network exposure
 
@@ -42,6 +42,6 @@ Keep the default loopback bindings. Both ports listen on 127.0.0.1 and accept on
 - The proxy (`--proxy`, port 4320) listens on 127.0.0.1 only, also with `--host`, with the same `Host` check. It refuses requests a browser marks as its own (`Origin` or `Sec-Fetch-Site`), so a web page can't use it, and it never adds a credential: a call works only with the key its sender has. Any program on the computer can send calls through it, which are then recorded as a session.
 - `session-compare` listens on a port of its own (7071), also on 127.0.0.1 only and with the same `Host` check, and anyone who can reach it can read every captured session. Its `POST /api/ask`, which spends the API key, accepts only JSON with its own page as `Origin`, with the same limits to what that keeps out. Unlike `/api/explain`, it takes a question in free text, and texts given as earlier answers. The evidence comes from the capture. A question holds at most 200,000 characters of it, and at most 4 run at once.
 - The OTLP port refuses browser requests (any `Origin` header) and content types other than `application/x-protobuf` and `application/json`. It also refuses bodies over 512 MiB, before or after decompression.
-- Raw body files are only read from inside the raw-bodies folder (`--raw-bodies-dir`, default `data/raw-bodies`), after resolving symlinks, and references to them are stored relative to that folder.
+- Raw body files are only read from inside the raw-bodies folder (`--raw-bodies-dir`, default `raw-bodies` in the data folder), after resolving symlinks, and references to them are stored relative to that folder.
 
 See [Install](docs/install.md) and [Configuration](docs/configuration.md) for setting it up.

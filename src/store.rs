@@ -485,6 +485,26 @@ fn append(
     Ok(())
 }
 
+/// Adds to the session file `to` the records of `from` that it lacks, a line each: a session two
+/// data folders hold parts of. Doing it again adds nothing.
+pub(crate) fn add_records(from: &Path, to: &Path) -> std::io::Result<()> {
+    let known = BufReader::new(File::open(to)?)
+        .split(b'\n')
+        .collect::<std::io::Result<HashSet<_>>>()?;
+    let mut out = OpenOptions::new().read(true).append(true).open(to)?;
+    end_with_newline(&mut out)?;
+    let mut out = std::io::BufWriter::new(out);
+    for line in BufReader::new(File::open(from)?).split(b'\n') {
+        let line = line?;
+        if !known.contains(&line) {
+            out.write_all(&line)?;
+            out.write_all(b"\n")?;
+        }
+    }
+    out.flush()?;
+    out.get_ref().sync_all()
+}
+
 /// If the file is not empty and its last byte is not '\n', append one.
 fn end_with_newline(f: &mut File) -> std::io::Result<()> {
     let len = f.metadata()?.len();

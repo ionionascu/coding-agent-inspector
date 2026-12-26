@@ -1397,3 +1397,22 @@ fn a_wrong_start_says_what_to_do() {
         assert!(err.contains(words), "{err}");
     }
 }
+
+/// Without --data-dir it reads the inspector's own folder, in the home folder, and creates none.
+#[test]
+fn the_default_data_folder_is_the_inspectors() {
+    let home = Dir::new();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_session-compare"));
+    c.args(["--port", "0"])
+        .env("HOME", &home.0)
+        .env("USERPROFILE", &home.0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let o = refused_start(c);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success());
+    assert!(err.contains("start the inspector once"), "{err}");
+    let data = home.0.join(".coding-agent-inspector");
+    assert!(err.contains(&data.display().to_string()), "{err}");
+    assert!(!data.exists());
+}

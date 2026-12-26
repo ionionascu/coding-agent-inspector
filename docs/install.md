@@ -70,11 +70,11 @@ On a Mac, **Apple menu → About This Mac** shows the chip or processor. On Linu
 
 Give Claude a prompt such as `Reply with the word hello.` A session should appear in the browser. Click its **api** row to see the request, response, tokens, and cost. The launchers pass their arguments on to the agent, so `--resume` and the like work. If the page stays empty, check that it says **live**, that you started the inspector first, and that you started a fresh agent process using the launcher.
 
-The launcher enables full prompt, response and tool-detail capture for that one process. The commands above keep it under `coding-agent-inspector/data` in your home folder; see [SECURITY.md](../SECURITY.md) for what it holds. Exit the launched session to stop writing raw body files. Then press **Ctrl+C** in the inspector terminal to finish pending writes and stop the server. To use it again, start the inspector from the same folder and launch the agent in a second terminal. To capture every session without the launcher, see [Configuration](configuration.md#enable-it-for-every-claude-code-session).
+The launcher enables full prompt, response and tool-detail capture for that one process. It is kept in `.coding-agent-inspector` in your home folder, which installing another version leaves alone ([Data folder](configuration.md#data-folder)); see [SECURITY.md](../SECURITY.md) for what it holds. Exit the launched session to stop writing raw body files. Then press **Ctrl+C** in the inspector terminal to finish pending writes and stop the server. To use it again, start the inspector and launch the agent in a second terminal. To capture every session without the launcher, see [Configuration](configuration.md#enable-it-for-every-claude-code-session).
 
 ## Compare two sessions
 
-Once you have captured two sessions or more, start `session-compare` from the same folder as the inspector, which can keep running:
+Once you have captured two sessions or more, start `session-compare`. The inspector can keep running:
 
 ```sh
 cd "$HOME/coding-agent-inspector" && ./session-compare               # macOS or Linux
@@ -167,7 +167,7 @@ Open <http://127.0.0.1:7070>. In a **second terminal**, change into the project 
 & "$HOME/coding-agent-inspector-src/claude-with-inspector.cmd"         # Windows PowerShell
 ```
 
-Then continue with [See your first call](#see-your-first-call). Captured data goes to `data/` in the source folder, which Git ignores. To [compare sessions](compare.md), run `./target/release/session-compare` (`.\target\release\session-compare.exe` on Windows) from the same folder. For server options, see [Configuration](configuration.md#server-options).
+Then continue with [See your first call](#see-your-first-call). Captured data goes to `.coding-agent-inspector` in your home folder, as with a release ([Data folder](configuration.md#data-folder)). To [compare sessions](compare.md), run `./target/release/session-compare` (`.\target\release\session-compare.exe` on Windows) from the same folder. For server options, see [Configuration](configuration.md#server-options).
 
 ### Update a source build
 
@@ -179,4 +179,4 @@ git pull
 cargo build --release --locked
 ```
 
-On Windows, use `Set-Location` instead of `cd`. Your `data/` folder is kept.
+On Windows, use `Set-Location` instead of `cd`. Your sessions are kept: they are not in the source folder. Those of 0.1.0-alpha.9 and earlier, in its `data/` folder, are [moved to your home folder](configuration.md#sessions-from-earlier-versions) when you start the inspector from there.

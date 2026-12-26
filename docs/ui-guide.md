@@ -142,7 +142,7 @@ Codex sessions are shown the same way as Claude Code's: the same rows, details a
 
 ## Export a session
 
-`scripts/export-session.mjs` writes one captured session as a JSON timeline of its model calls, for example to have another model review how the agent behaved. Each call lists its request, then its responses or why it has none, with the tool calls it asked for. A call that did not end whole keeps what arrived of its response, and its `outcome` says so: `cut_off`, `stopped`, `end_unknown` (the proxy did not see it end), `discarded` or `error`. It reads `data/` directly, so the inspector need not run, and judges calls with the page's own code in `assets/`. It therefore runs from a source checkout ([Build from source](install.md#build-from-source)) with Node 22 or later, and is not included in the release archives.
+`scripts/export-session.mjs` writes one captured session as a JSON timeline of its model calls, for example to have another model review how the agent behaved. Each call lists its request, then its responses or why it has none, with the tool calls it asked for. A call that did not end whole keeps what arrived of its response, and its `outcome` says so: `cut_off`, `stopped`, `end_unknown` (the proxy did not see it end), `discarded` or `error`. It reads the [data folder](configuration.md#data-folder) directly, so the inspector need not run, and judges calls with the page's own code in `assets/`. It therefore runs from a source checkout ([Build from source](install.md#build-from-source)) with Node 22 or later, and is not included in the release archives.
 
 ```sh
 node scripts/export-session.mjs <session id or a unique prefix> --out session.json

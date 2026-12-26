@@ -22,6 +22,7 @@ use axum::{
 };
 use capture::{Capture, Missing};
 use clap::Parser;
+use coding_agent_inspector::data_dir;
 use coding_agent_inspector::explain::{self, Explainer};
 use coding_agent_inspector::web::{allowed_hosts, check_host, from_own_page};
 use serde_json::{Value, json};
@@ -83,9 +84,10 @@ struct Args {
     /// Port of the page.
     #[arg(long, default_value_t = 7071)]
     port: u16,
-    /// The inspector's data folder. It is only read.
-    #[arg(long, default_value = "./data")]
-    data_dir: PathBuf,
+    /// The inspector's data folder. It is only read. Default: .coding-agent-inspector in your home
+    /// folder.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
     /// Folder of the raw API bodies. Default: <data-dir>/raw-bodies.
     #[arg(long)]
     raw_bodies_dir: Option<PathBuf>,
@@ -326,12 +328,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !matches!(args.sessions.len(), 0 | 2..=4) {
         return Err("give 2 to 4 session ids, or none to pick them in the page".into());
     }
-    let data_dir = args.data_dir.canonicalize().map_err(|e| {
-        format!(
-            "no data folder at {} (name the inspector's with --data-dir): {e}",
-            args.data_dir.display()
-        )
-    })?;
+    let hint = match args.data_dir {
+        Some(_) => "name the inspector's with --data-dir",
+        None => "start the inspector once to create it, or name another with --data-dir",
+    };
+    let data_dir = args.data_dir.map_or_else(data_dir::default_dir, Ok)?;
+    let data_dir = data_dir
+        .canonicalize()
+        .map_err(|e| format!("no data folder at {} ({hint}): {e}", data_dir.display()))?;
     let raw = args
         .raw_bodies_dir
         .unwrap_or_else(|| data_dir.join("raw-bodies"));
