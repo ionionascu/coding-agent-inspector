@@ -50,6 +50,12 @@ fn scratch_dir() -> PathBuf {
     p.canonicalize().unwrap()
 }
 
+/// A path as a user types it: `canonicalize` puts `\\?\` before one on Windows, which has no
+/// place in a setting to copy.
+fn as_typed(p: &Path) -> String {
+    p.display().to_string().replace(r"\\?\", "")
+}
+
 impl Server {
     fn start() -> Server {
         let mut s = Server::start_in(scratch_dir());
@@ -482,7 +488,7 @@ async fn serves_the_page_and_setup_info() {
     );
     assert_eq!(
         info["env"]["OTEL_LOG_RAW_API_BODIES"],
-        format!("file:{}", srv.raw_dir().display())
+        format!("file:{}", as_typed(&srv.raw_dir()))
     );
     assert_eq!(http(srv.ui, "GET", "/api/events/1", &[], b"").status, 404);
     // How to point Codex here: -c settings and the same as a config.toml table.
@@ -3021,12 +3027,11 @@ fn local_sessions_move_to_the_home_folder() {
     let out = printed_until(&s, "claude-with-inspector launcher");
     assert!(out.contains("ACTION NEEDED"), "{out}");
     // The folders the setting may name, and the line to put in their place, as JSON has it.
-    let shown = |p: PathBuf| p.display().to_string().replace(r"\\?\", "");
     for old in ["start", "app"] {
-        let old = shown(i.at(old).join("data").join("raw-bodies"));
+        let old = as_typed(&i.at(old).join("data").join("raw-bodies"));
         assert!(out.contains(&old), "{old} in {out}");
     }
-    let new = shown(i.home_data().join("raw-bodies"));
+    let new = as_typed(&i.home_data().join("raw-bodies"));
     let line = format!(
         "\"OTEL_LOG_RAW_API_BODIES\": {}",
         json!(format!("file:{new}"))
