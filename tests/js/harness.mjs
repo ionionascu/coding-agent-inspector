@@ -136,7 +136,7 @@ export function load({ now, fetch, hash = '', dom, setTimeout } = {}) {
   script('index.html', page).runInContext(ctx);
   // Top-level const/let/function declarations of both scripts.
   return vm.runInContext(`({ S, PAGE_SIZE, parseRoute, addEvents, buildSession, listPage, showMore, renderRows, rowView, rowVisible, refusalInfo, toolParamsPreview, eventSummary,
-    fmtTok, fmtCost, fmtDur, oneLine, tryJson, stripReminders, baseModel, agentOf, renderSessionHead, fetchFull, overviewTab, responseTab, streamGapText, provMatchCounts, provMoreSources, rawTab, rootThread, renderStats, renderMore, visualView, visualHref, render,
+    fmtTok, fmtCost, fmtDur, oneLine, tryJson, stripReminders, baseModel, agentOf, renderSessionHead, fetchFull, overviewTab, ranLines, responseTab, streamGapText, provMatchCounts, provMoreSources, rawTab, rootThread, renderStats, renderMore, visualView, visualHref, render,
     linkRows, linkCell, jumpToRow, toolProvenance, wantProv, flushProv, forgetProv, staleProv, ranWith, rejectedNews, provSection, provAlso, rowSig, copy, buildDetail, requestTab, captureLine, captureFacts, setupProxy, Codex, Relay, Graph, Flow })`, ctx);
 }
 

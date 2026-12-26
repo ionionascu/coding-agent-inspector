@@ -358,7 +358,7 @@ async function askedPage(cmds, o) {
   const shown = text();
   p.block('m:br1').click();
   await p.settle();
-  return { p, text: shown, head: p.lines(p.note('m:br1')).find(t => /^Asked for/.test(t)) };
+  return { p, text: shown, head: p.lines(p.note('m:br1')).find(t => /asked for .* together/i.test(t)) };
 }
 const HEAD = n => `Asked for ${n} tool calls together, in one response, without waiting for a result.`;
 
@@ -381,12 +381,35 @@ test('a response with text says in its last line how many tools it asked for tog
 
 test('calls asked for together that ran in turn, or partly so, say that too', async () => {
   let r = await askedPage([['a', 3, 4], ['b', 4, 6]]);
-  assert.equal(r.text, '→ Bash ×2 · asked together, ran one after another');
-  assert.equal(r.head, `${HEAD(2)} The agent ran them one after another.`);
-  assert.deepEqual(foots(r.p), ['2 calls · 3.0s · asked together, ran one after another']);
+  assert.equal(r.text, '→ Bash ×2 · asked together, ran one at a time');
+  assert.equal(r.head, 'One response asked for 2 tool calls together. They ran one at a time.');
+  assert.deepEqual(foots(r.p), ['1 call · 1.0s', '1 call · 2.0s'], 'a block each, in a frame that says it');
   reset();
   r = await askedPage([['a', 3, 4], ['b', 5, 7], ['c', 5.5, 6]]);
-  assert.equal(r.head, `${HEAD(3)} The agent ran them partly at the same time.`);
+  assert.equal(r.text, '→ Bash ×3 · asked together, ran partly one at a time');
+  assert.equal(r.head, 'One response asked for 3 tool calls together. They ran partly one at a time.');
+});
+
+test('the flow says no more than the list of calls whose times do not show that one was held back', async () => {
+  // The first ended 30 ms after the response: the second may just have been on its way.
+  const { p, text, head } = await askedPage([['a', 2.01, 2.03], ['b', 2.04, 3]]);
+  assert.equal(p.pg.S.sessions.get('f1').rows.find(r => r.type === 'api').several.kind, 'unknown');
+  assert.equal(text, '→ Bash ×2 · asked together');
+  assert.equal(head, HEAD(2));
+  assert.deepEqual(foots(p), ['2 calls · 980ms · asked together']);
+});
+
+test('that one Codex response asked for several calls is marked as inferred', async () => {
+  const cx = (name, attrs, s) => ({ ...log(name, { 'event.name': name, 'conversation.id': 'f1', model: 'gpt-t', ...attrs }, at(s)), seq: null, resource: { 'service.name': 'codex_exec' } });
+  const run = (id, from, to) => [cx('codex.tool_decision', { call_id: id, tool_name: 'exec_command', decision: 'approved', source: 'Config' }, from),
+    cx('codex.tool_result', { call_id: id, tool_name: 'exec_command', arguments: `{"cmd":"run ${id}"}`, output: 'ok', success: 'true', duration_ms: String((to - from) * 1000) }, to)];
+  const p = page([cx('codex.websocket_request', { duration_ms: '0', success: 'true' }, 1),
+    cx('codex.sse_event', { 'event.kind': 'response.completed', input_token_count: '10', output_token_count: '5', ttft_ms: 9 }, 2), ...run('a', 3, 5), ...run('b', 3.5, 5.5)]);
+  const think = p.canvas.findAll('fb').find(b => b.classList.contains('k-model'));
+  assert.match(think.findAll('fb-x')[0].textContent, /×2 · likely asked together, ran at the same time$/);
+  think.click();
+  await p.settle();
+  assert.ok(p.lines(p.note(think.dataset.id)).includes('Likely asked for 2 tool calls together, in one response, without waiting for a result. The agent ran them at the same time.'));
 });
 
 test('a run that is not known is not guessed: only the calls whose run was logged are counted', async () => {
@@ -409,13 +432,13 @@ test('a single call, and calls of separate responses, are not asked for together
   assert.equal(q.block('m:br1').findAll('fb-x')[0].textContent, '→ Bash ×2 · over 2 responses');
   assert.deepEqual(foots(q), ['2 calls · 2.0s'], 'one response at a time: nothing to add');
   reset();
-  // Merged turns of which one asked for two.
-  const m = page([log('user_prompt', { prompt: 'go' }, at(0)), ...asks('r1', 2, [['a', 3, 4]]), ...asks('r2', 6, [['b', 7, 8], ['c', 8, 9]])]);
-  assert.deepEqual(foots(m), ['3 calls · 3.0s · some asked together, ran one after another']);
+  // Merged turns of which one asked for two, whose times don't tell how they ran.
+  const m = page([log('user_prompt', { prompt: 'go' }, at(0)), ...asks('r1', 2, [['a', 3, 4]]), ...asks('r2', 6, [['b', 6.01, 6.03], ['c', 6.04, 7.02]])]);
+  assert.deepEqual(foots(m), ['3 calls · 2.0s · some asked together']);
   reset();
   // Two turns of two: four calls, but no response asked for all of them.
-  const w = page([log('user_prompt', { prompt: 'go' }, at(0)), ...asks('r1', 2, [['a', 3, 4], ['b', 4, 5]]), ...asks('r2', 6, [['c', 7, 8], ['d', 8, 9]])]);
-  assert.deepEqual(foots(w), ['4 calls · 4.0s · some asked together, ran one after another']);
+  const w = page([log('user_prompt', { prompt: 'go' }, at(0)), ...asks('r1', 2, [['a', 2.01, 2.03], ['b', 2.04, 3.02]]), ...asks('r2', 6, [['c', 6.01, 6.03], ['d', 6.04, 7.02]])]);
+  assert.deepEqual(foots(w), ['4 calls · 2.0s · some asked together']);
 });
 
 test('without a response body, the calls that name its request tell what was asked for together', async () => {

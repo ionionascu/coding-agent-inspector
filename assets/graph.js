@@ -400,10 +400,11 @@ const Graph = (() => {
     const fa = fullAttrs(c.result);
     return fa === null ? undefined : fa ? field(fa.tool_input, key) : null;
   }
-  // Whether a call's input asks to run it in the background. Only a terminal tool can.
+  // Whether a call's input asks to run it in the background. Only a terminal tool can. The server says it
+  // of an input that reaches the browser cut off (Event::lite_json).
   function launchedInBackground(c) {
     if (c.name === 'Monitor') return true;
-    return GROUP_OF.get(c.name)?.key === 'tool:terminal' && truthy(inputField(c, 'run_in_background'));
+    return GROUP_OF.get(c.name)?.key === 'tool:terminal' && (c.result?.run_in_background ?? truthy(inputField(c, 'run_in_background')));
   }
   // Why a call that did not go well failed: its error, or the end status of its background task.
   const failure = c => (c.end && (!c.result || truthy(c.result.attrs.success)) ? c.end.status : c.a.error_type) || 'failed';
@@ -2454,10 +2455,10 @@ const Graph = (() => {
 
   // select, graphEvents, canonAgent, commandEffects, runText, taskNotice, callList, panelKey, modelCalls, modelCallList and reconcile are exported for the tests (tests/js); convPos,
   // supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, NO_RESPONSE, CANCELLED_WHY, discardedCalls,
-  // discardedBodies, requestStatus, earlyEndBodies, finishedTools, sentAt and exitedAt are shared with the list view; yourPrompt with
+  // discardedBodies, requestStatus, earlyEndBodies, finishedTools, sentAt, exitedAt and launchedInBackground are shared with the list view; yourPrompt with
   // the flow view too.
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
   // toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices and agentMessage are shared with the
   // flow view (flow.js).
-  return { ARR, render, select, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, fullAttrs, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, commandEffects, runText, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, yourPrompt, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, requestStatus, endUnknown, earlyEndBodies, refusedCalls, refusalText, finishedTools, sentAt, exitedAt, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, select, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, fullAttrs, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, commandEffects, runText, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, yourPrompt, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, requestStatus, endUnknown, earlyEndBodies, refusedCalls, refusalText, finishedTools, sentAt, exitedAt, launchedInBackground, arrange, layoutStats, placeNodes, arrangeSig };
 })();

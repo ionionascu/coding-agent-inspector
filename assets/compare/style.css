@@ -18,7 +18,7 @@ button:hover:not(:disabled) { border-color: var(--muted); }
 button:disabled { opacity: .5; cursor: default; }
 input[type=checkbox] { accent-color: var(--blue); margin: 0; }
 :focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
-.dim { color: var(--muted); } .good { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--yellow); }
+.dim { color: var(--muted); } .good { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--yellow); } .ran, #details .ran { color: var(--src-otlp); }
 
 #bar { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border); z-index: 5; }
 #bar h1 { font-size: 14px; margin: 0; }
@@ -56,7 +56,9 @@ input[type=checkbox] { accent-color: var(--blue); margin: 0; }
 .cell.end { color: var(--muted); justify-content: center; cursor: default; } .cell.end[role=button] { cursor: pointer; }
 .gap { border: 1px dashed var(--border); border-radius: 8px; opacity: .5; }
 .top { height: 18px; display: flex; gap: 6px; align-items: center; white-space: nowrap; min-width: 0; flex: none; }
-.top .model { overflow: hidden; text-overflow: ellipsis; color: var(--muted); } .top .tag { font-weight: 700; } .top .grow { flex: 1; }
+.top > * { flex: none; } .top .model { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); } .top .tag { font-weight: 700; } .top .grow { flex: 1; }
+/* In a narrow column the model's name gives way first, then the chips, never the checkbox. */
+.top .chip { flex: 0 1 auto; min-width: 0; }
 .chip { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; padding: 0 6px; border-radius: 8px; font-size: 11px; line-height: 16px; border: 1px solid currentColor; }
 .chip.sub { color: hsl(var(--hue) 60% 62%); }
 @media (prefers-color-scheme: light) { .chip.sub { color: hsl(var(--hue) 60% 34%); } }

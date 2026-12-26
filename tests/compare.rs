@@ -760,6 +760,56 @@ async fn a_cost_that_was_not_logged_is_estimated_and_never_passed_off_as_logged(
 }
 
 #[tokio::test]
+async fn a_question_says_which_tool_calls_ran_one_after_another() {
+    let reply = json!({"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "model": "m", "usage": {}});
+    let (base, seen) = fake_api(vec![(200, reply)]).await;
+    let dir = Dir::new();
+    let tool = |id: &str, seq: i64| {
+        let attrs =
+            json!({"tool_use_id": id, "tool_name": "Bash", "success": "true", "duration_ms": 9});
+        event("s", "tool_result", seq, attrs)
+    };
+    let request = |seq: i64| event("s", "api_request", seq, json!({"model": "m"}));
+    dir.session("s", &[request(1), tool("a", 2), tool("b", 3), request(4)]);
+    let env = [
+        ("INSPECTOR_ANTHROPIC_API_KEY", KEY),
+        ("INSPECTOR_ANTHROPIC_BASE_URL", base.as_str()),
+    ];
+    let srv = Server::start(&dir, &[], &env);
+    let e = srv.json("/api/sessions/s").await["events"].clone();
+    let asked = |ran: &str| {
+        json!({"cells": [{"column": 0, "session": "s", "whole": true, "calls": [
+            {"tag": 1, "at": [e[0]["at"]], "outcome": "completed", "ran": ran, "tools": [
+                {"id": "a", "at": [e[1]["at"]], "outcome": "ok"},
+                {"id": "b", "at": [e[2]["at"]], "outcome": "ok", "waited": true}]},
+            {"tag": 2, "at": [e[3]["at"]], "outcome": "completed"}]}]})
+    };
+    let (status, v) = srv.post("/api/ask", &asked("partly")).await;
+    assert_eq!(status, 200, "{v}");
+    let (_, sent) = seen.lock().unwrap()[0].clone();
+    let text = sent["messages"][0]["content"][0]["text"].as_str().unwrap();
+    let data = text
+        .trim_start_matches("<session_data>\n")
+        .trim_end_matches("\n</session_data>");
+    let data: Value = serde_json::from_str(data).unwrap();
+    let r = &data[0]["requests"];
+    assert_eq!(
+        r[0]["tool_calls_ran"],
+        "asked for together, ran partly one at a time"
+    );
+    let waited = |i: usize| r[0]["tool_calls"][i].get("waited_for_another");
+    assert_eq!((waited(0), waited(1)), (None, Some(&json!(true))));
+    assert!(r[1].get("tool_calls_ran").is_none());
+    // What the marks mean, and that no reason was logged.
+    let system = sent["system"].as_str().unwrap();
+    assert!(system.contains("tool_calls_ran") && system.contains("is not logged"));
+    // The page can only say it in words the server knows.
+    let (status, _) = srv.post("/api/ask", &asked("since it was careful")).await;
+    assert!((400..500).contains(&status), "{status}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_prompt_no_request_answered_is_told_and_one_that_waited_sets_no_time() {
     let dir = Dir::new();
     dir.session(

@@ -10,7 +10,8 @@
 // Three stages, each callable from the tests (tests/js/flow.test.mjs):
 //   build(session) → a tree of sequences ({type: 'seq'}), blocks ({type: 'block'}) and parallel
 //                    groups ({type: 'par'}, one sequence per branch, or a 'wait' branch for an
-//                    agent that waits for its subagents)
+//                    agent that waits for its subagents), and frames ({type: 'frame'}) around tool
+//                    calls that one response asked for together and that ran one after another
 //   layout(tree)   → where each block, line, join circle and lane goes; no DOM involved
 //   render(list, sid) draws the layout as HTML blocks over an SVG of lines, in a scroll area that
 //                    keeps its place as the diagram grows: new steps never scroll it.
@@ -64,8 +65,8 @@ const Flow = (() => {
   // padding; CHARS: characters per text line, to tell how many lines a text needs; VGAP: between
   // steps; HGAP: between branches; FORK, JOIN: room for lines to split and meet; JR: join circle
   // radius; LANE: margin of a subagent's lane around its blocks; WAIT: room for the line of an agent
-  // that waits for its subagents.
-  const L = { BW: 300, PAD: 24, VGAP: 28, HGAP: 40, FORK: 16, JOIN: 16, JR: 7, HEAD: 20, LH: 17, BPAD: 8, CHARS: 44, CORNER: 8, LANE: 10, WAIT: 60 };
+  // that waits for its subagents; FRAME: margin of a frame around its blocks, below its title.
+  const L = { BW: 300, PAD: 24, VGAP: 28, HGAP: 40, FORK: 16, JOIN: 16, JR: 7, HEAD: 20, LH: 17, BPAD: 8, CHARS: 44, CORNER: 8, LANE: 10, WAIT: 60, FRAME: 10 };
   const SIDE_KEY = 'ccv.flow.side';   // whether side model calls are shown, for every session
 
   // Model calls of an agent's own loop: Claude Code's main thread and its subagents' (agent:…), the
@@ -132,7 +133,7 @@ const Flow = (() => {
       // Refused by its model (Graph.refusedCalls): ended in the refusal, or answered by a fallback.
       const rf = f.refused?.get(a.request_id) || null;
       const start = running ? e.ts_ms : Graph.sentAt(e) ?? e.ts_ms, end = running ? Math.max(f.now, start) : Math.max(e.ts_ms, start);
-      add({ kind: q === 'compact' ? 'compact' : 'model', lane: who, id, start, end, sort: start,
+      add({ kind: q === 'compact' ? 'compact' : 'model', lane: who, id, rq: a.request_id, start, end, sort: start,
         model: a.model || e.summary?.model || rs.model || '', side: isSide(q), qsrc: q, running, noResult: !!lost, why: lost?.reason ?? null,
         failed: e.name === 'api_error', error: e.name === 'api_error' ? `${a.status_code ?? ''} ${a.error ?? ''}`.trim() || 'error' : null,
         tin: (num(a.input_tokens) || 0) + (num(a.cache_read_tokens) || 0) + (num(a.cache_creation_tokens) || 0), tout: num(a.output_tokens) || 0,
@@ -184,7 +185,7 @@ const Flow = (() => {
         reported: !!(c.decision ?? c.result)?.reported,
         preview: ask ? question(c) : toolParamsPreview(c.a), dur: c.result ? dur : null,
         // What the list found it copied from untrusted content (toolProvenance in index.html).
-        prov: s.provByTool?.get(c.id) ?? null });
+        prov: s.provByTool?.get(c.id) ?? null, ran: s.ranByTool?.get(c.id) ?? null });
     }
     // A call provenance checks that only the response asking for it lists, with no tool event (the
     // list's row of it, buildSession in index.html): an action whose run is unknown, with what was
@@ -195,7 +196,7 @@ const Flow = (() => {
       callPreview.set(id, preview);
       add({ kind: 'tool', lane: f.keyOf(f.agentId(e)), id: 't:' + id, start, end: sort, sort, run: [start, start], name,
         cat: Graph.toolGroup(name, {}), running: false, bg: false, failed: false, rejected: false, noResult: true, unknown: true,
-        blocked: '', preview, dur: null, prov: r.prov });
+        blocked: '', preview, dur: null, prov: r.prov, ran: s.ranByTool?.get(id) ?? null });
     }
 
     // Subagents: each starts where its Agent call was made (or at its first event) and joins its
@@ -212,20 +213,23 @@ const Flow = (() => {
       const ends = [r.completed?.ts_ms, bg ? null : c?.result?.ts_ms, notice?.ts, r.noEvents ? null : r.last].filter(Number.isFinite);
       const join = status === 'running' ? Infinity : Math.max(start, ...ends);
       agents.set(n.key, add({ kind: 'spawn', lane: n.parentKey, id: 'a:' + (c ? c.id : r.id), start, end: join, sort: start, join, key: n.key, node: n, status,
-        running: status === 'running', failed: status === 'failed', stopped: status === 'stopped', bg, report: handed.get(n.key) ?? reports.get(n.key) ?? null }));
+        running: status === 'running', failed: status === 'failed', stopped: status === 'stopped', bg, ran: c ? s.ranByTool?.get(c.id) ?? null : null, report: handed.get(n.key) ?? reports.get(n.key) ?? null }));
     }
 
     // The end of the session: /exit, /quit or /clear with nothing logged after it.
     const exitTs = Graph.exitedAt(s.cevents ?? s.events);
     if (exitTs != null) add({ kind: 'end', lane: MAIN, id: 'end', start: exitTs, end: exitTs, sort: Infinity, command: exit?.attrs?.command_name });
 
-    // Which calls one response asked for together, and how its agent ran them.
-    const stepOf = new Map();
+    // Which calls one response asked for together, and how its agent ran them: one after another as the
+    // list judges it (`apart`, ranApart in index.html), or at the same time (`atOnce`).
+    const stepOf = new Map(), callRows = new Map();
+    for (const r of s.rows) if (r.type === 'api' && !r.maybe) for (const k of r.aliases) callRows.set(k, r);
     for (const list of lanes.values()) for (const it of list) if (it.kind === 'tool' || it.kind === 'ask' || it.kind === 'spawn') stepOf.set(it.id.slice(2), it);
     for (const list of lanes.values()) for (const it of list) if (it.asks?.length > 1) {
       const its = it.asks.map(id => stepOf.get(id)).filter(Boolean);
-      for (const x of its) x.askedBy = it.id;
-      it.ran = ranHow(its);
+      const row = callRows.get('api:rq:' + it.rq);
+      it.likely = !!row?.several?.likely; it.apart = row?.ran?.ran ?? null; it.atOnce = atOnce(its);
+      for (const x of its) x.askedBy = it;
     }
 
     // At the same time, a prompt goes before the thinking it starts, and thinking before its actions.
@@ -233,31 +237,30 @@ const Flow = (() => {
     return { s, g, f, lanes, agents, noCost: !!s.noCost, callPreview };
   }
 
-  // How the steps of tool calls ran, by their logged run times: { how, n }, `how` being 'together'
-  // (all at one moment), 'apart' (no two at once) or 'some', of the `n` whose run is known. Null for
-  // fewer than two: a call that was rejected never ran, one with no result logged or known from
-  // bodies alone tells no run time, and one in the background returned before its task ended.
-  function ranHow(its) {
-    const runs = its.filter(i => i.kind === 'spawn' ? !i.stopped : !i.rejected && !i.noResult && !i.reported && !i.bg)
-      .map(i => i.run ?? [i.start, i.join]).sort((x, y) => x[0] - y[0]);
-    if (runs.length < 2) return null;
-    let end = -Infinity, overlap = false;
-    for (const [from, to] of runs) { overlap ||= from < end; end = Math.max(end, to); }
-    const together = runs[runs.length - 1][0] < Math.min(...runs.map(r => r[1]));
-    return { how: together ? 'together' : overlap ? 'some' : 'apart', n: runs.length };
+  // How many of these steps of tool calls ran at the same time, when all whose run is known did (at one
+  // moment), else 0. A call that was rejected never ran, one with no result logged or known from bodies
+  // alone tells no run time, and one in the background returned before its task ended.
+  function atOnce(its) {
+    const runs = its.filter(i => i.kind === 'spawn' ? !i.stopped : !i.rejected && !i.noResult && !i.reported && !i.bg).map(i => i.run ?? [i.start, i.join]);
+    return runs.length > 1 && Math.max(...runs.map(r => r[0])) < Math.min(...runs.map(r => r[1])) ? runs.length : 0;
   }
-  // The same in the few words a block has room for: whether one response asked for several of its
-  // calls, and how those ran. Calls asked for one response at a time say nothing, unless they overlapped.
-  const RAN = { together: 'ran at the same time', some: 'ran partly at the same time', apart: 'ran one after another' };
-  function ranNote(its) {
-    if (its.length < 2) return '';
+  const AT_ONCE = 'ran at the same time';
+  // What the last line of a block of tool calls says of them: that they ran apart from others asked for
+  // with them (`apart`), else whether one response asked for several of them, and that they ran at the same time.
+  function ranFoot(its) {
+    const own = apart(its);
+    if (own || its.length < 2) return own;
     const by = its.map(i => i.askedBy).filter(Boolean), kinds = new Set(by).size;
     const asked = by.length === its.length && kinds === 1 ? 'asked together' : kinds < by.length ? 'some asked together' : '';
-    const ran = ranHow(its);
-    return [asked, ran && (asked || ran.how !== 'apart') ? (ran.n < its.length ? `${ran.n} ` : '') + RAN[ran.how] : ''].filter(Boolean).join(', ');
+    const n = atOnce(its);
+    return [asked && (by.some(m => m.likely) ? 'likely ' : '') + asked, n ? (n < its.length ? `${n} ` : '') + AT_ONCE : ''].filter(Boolean).join(', ');
   }
-  // The tools a model call asked for, and whether together.
-  const askedFor = i => `→ ${counted(i.tools)}` + (i.asks.length > 1 ? ` · asked together${i.ran && i.ran.n === i.asks.length ? `, ${RAN[i.ran.how]}` : ''}` : '');
+  // The tools a model call asked for, whether together, and how they ran.
+  function askedFor(i) {
+    if (i.asks.length < 2) return `→ ${counted(i.tools)}`;
+    const how = i.apart ? RAN[i.apart.kind] : i.atOnce === i.asks.length ? AT_ONCE : '';
+    return `→ ${counted(i.tools)} · ${i.likely ? 'likely ' : ''}asked together${how ? `, ${how}` : ''}`;
+  }
 
   // The question an AskUserQuestion (or a plan an ExitPlanMode) put to you.
   function question(c) {
@@ -297,7 +300,7 @@ const Flow = (() => {
 
   function walk(node, fn) {
     if (node.type === 'block') fn(node);
-    else if (node.type === 'seq') for (const x of node.items) walk(x, fn);
+    else if (node.type === 'seq' || node.type === 'frame') for (const x of node.items) walk(x, fn);
     else if (node.type === 'par') for (const b of node.branches) walk(b, fn);
   }
 
@@ -342,9 +345,31 @@ const Flow = (() => {
   }
 
   // A run of steps without subagents: groups of steps that ran at the same time, then merged.
+  // Tool calls that one response asked for together and that ran one after another (`ran`, ranApart
+  // in index.html) go in a frame, a block each: merged, they would read like calls of several responses.
   function units(items) {
-    return mergeUnits(cluster(items).map(g => g.length === 1 ? block(g) : parallel(g)));
+    const out = [];
+    for (const g of cluster(items)) {
+      const u = g.length === 1 ? block(g) : parallel(g), ran = g[0].ran?.ran, last = out[out.length - 1];
+      if (!ran || g.some(i => i.ran?.ran !== ran)) out.push(u);
+      else if (last?.ran === ran) last.items.push(u);
+      else out.push({ type: 'frame', id: 'f:' + g[0].id, ran, items: [u] });
+    }
+    // Subagents beside them can leave one alone: its block then says it (see `apart`).
+    return mergeUnits(out.map(u => {
+      if (u.type !== 'frame') return u;
+      if (u.items.length < 2) return u.items[0];
+      walk(u, b => { for (const i of b.items) i.framed = true; });
+      return u;
+    }));
   }
+  // What a block says of its calls that one response asked for together with others, when no frame
+  // around them says so.
+  const isApart = i => !!i.ran && !i.framed;
+  const apart = its => {
+    const own = its.filter(isApart), rans = own.map(i => i.ran.ran);
+    return own.length ? `⇣ ${own.length < its.length ? own.length + ' ' : ''}${rans.some(r => r.likely) ? 'likely ' : ''}asked for with others, ${RAN[rans.every(r => r.kind === 'one') ? 'one' : 'partly']}` : '';
+  };
 
   // Steps that overlap in time, consecutive and of the same class, form one group; any other step
   // is a group of its own. A step still running overlaps everything after it of its class. Tools
@@ -384,10 +409,11 @@ const Flow = (() => {
 
   // Merges steps that follow each other: blocks of the same kind (three terminal commands in a
   // row), and turns of the agent's loop that do the same (thinking → terminal → thinking → terminal
-  // reads as thinking ×2 → terminal ×2).
+  // reads as thinking ×2 → terminal ×2). Not a call that says of itself that it was asked for with others
+  // (see `apart`): merged, it would say so of the other calls too.
   function mergeUnits(list) {
     const isBlock = u => u?.type === 'block';
-    const same = (a, b) => isBlock(a) && isBlock(b) && a.lane === b.lane && mergeKey(a.items[0]) != null && mergeKey(a.items[0]) === mergeKey(b.items[0]);
+    const same = (a, b) => isBlock(a) && isBlock(b) && a.lane === b.lane && ![...a.items, ...b.items].some(isApart) && mergeKey(a.items[0]) != null && mergeKey(a.items[0]) === mergeKey(b.items[0]);
     const adjacent = us => {
       const out = [];
       for (const u of us) { const last = out[out.length - 1]; if (same(last, u)) last.items.push(...u.items); else out.push(u); }
@@ -445,7 +471,7 @@ const Flow = (() => {
         const cost = known ? money(sum(its, i => i.cost), ctx) : '', dur = sum(its, i => i.dur), discarded = its.filter(i => i.discarded).length;
         const cut = its.filter(i => i.cut).length, stopped = its.filter(i => i.stopped).length, unseen = its.filter(i => i.unseen).length, gaps = its.filter(i => i.gap).length;
         const foot = [plural(n, 'call'), known ? `${fmtTok(sum(its, i => i.tin))} in / ${fmtTok(sum(its, i => i.tout))} out` : '', cost,
-          dur ? fmtDur(dur) : '', n === 1 && last.text && last.asks.length > 1 ? `${last.asks.length} tools asked together` : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', cut ? `${cut} cut off` : '', stopped ? `${stopped} stopped` : '', unseen ? `${unseen} end unknown` : '', discarded ? `${discarded} discarded` : '',
+          dur ? fmtDur(dur) : '', n === 1 && last.text && last.asks.length > 1 ? `${last.asks.length} tools ${last.likely ? 'likely ' : ''}asked together` : '', running ? `${running} in flight` : '', nFailed ? `${nFailed} failed` : '', cut ? `${cut} cut off` : '', stopped ? `${stopped} stopped` : '', unseen ? `${unseen} end unknown` : '', discarded ? `${discarded} discarded` : '',
           refused ? `🚫 ${refused} refused` : '', fellBack ? `↪ ${fellBack} to fallback` : '', gaps ? plural(gaps, 'incomplete stream') : '',
           lost ? (known ? `${lost} without response` : 'no response logged') : ''].filter(Boolean).join(' · ');
         const detail = its.map(i => `${fmtTime(i.start)} ${mark(i)} ${Graph.modelShort(i.model)} · `
@@ -530,7 +556,7 @@ const Flow = (() => {
           foot: [plural(n, 'call'), running - bg ? `${running - bg} running` : '', bg ? `${bg} in background` : '', rejected - blocked ? `${rejected - blocked} rejected` : '',
             blocked ? `${blocked} blocked by auto-mode reviewer` : '', nFailed - rejected ? `${nFailed - rejected} failed` : '',
             unknown ? `${unknown} with no tool event logged (run unknown)` : '',
-            reported ? `${reported === n ? '' : reported + ' '}reported by the agent` : '', dur ? fmtDur(dur) : '', ranNote(its)].filter(Boolean).join(' · '),
+            reported ? `${reported === n ? '' : reported + ' '}reported by the agent` : '', dur ? fmtDur(dur) : '', ranFoot(its)].filter(Boolean).join(' · '),
           detail: fitDetail(groups, MAX_DETAIL), fitted: true };
         if (copied) {
           v.prov = copied; v.foot = [v.foot, `${copied} copied from untrusted content`].join(' · ');
@@ -547,7 +573,7 @@ const Flow = (() => {
         const sp = last, nd = sp.node, models = lanesModels(sp.key, ctx);
         const status = { running: '● running', done: '✓ done', failed: '✗ failed', stopped: 'no end event' }[sp.status];
         v = { chip: 'subagent', title: nd.type + (sp.bg ? ' (background)' : ''), text: nd.desc || oneLine(nd.prompt || '', 300),
-          foot: [models.join(' + ') || 'model not known yet', status].join(' · '), detail: [] };
+          foot: [models.join(' + ') || 'model not known yet', status, apart(its)].filter(Boolean).join(' · '), detail: [] };
         break;
       }
       case 'merge': {
@@ -638,7 +664,7 @@ const Flow = (() => {
   // group spreads its branches evenly to both sides of it, then joins them at a circle back on the
   // axis. The lines between steps end in arrows. Returns { w, h, blocks: [{id, kind, x, y, w, h,
   // lines, open, prov, detail, tips, view}], edges: [{d, kind, live}], joins: [{id, x, y, r, live}],
-  // lanes: [{id, x, y, w, h}], copies: [{from, to, track, d}] (only when there are any) }. An edge
+  // lanes: [{id, x, y, w, h}], frames: [{id, x, y, w, h, title, note}] (only when there are any), copies: [{from, to, track, d}] (only when there are any) }. An edge
   // is live (drawn moving) while the step it leads to runs. A copy arrow runs from a block of
   // copied calls (`from`) back to a block they copied from (`to`), on a track of a gutter left of
   // the diagram (see copyArrows).
@@ -654,9 +680,10 @@ const Flow = (() => {
       let e;
       if (node.type === 'block') e = { l: A, r: A };
       else if (node.type === 'wait') e = { l: L.WAIT / 2, r: L.WAIT / 2 };
-      else if (node.type === 'seq') {
+      else if (node.type === 'seq' || node.type === 'frame') {
+        const m = node.type === 'frame' ? L.FRAME : 0;
         e = { l: 0, r: 0 };
-        for (const it of node.items) { const x = measure(it); e.l = Math.max(e.l, x.l); e.r = Math.max(e.r, x.r); }
+        for (const it of node.items) { const x = measure(it); e.l = Math.max(e.l, x.l + m); e.r = Math.max(e.r, x.r + m); }
       } else {
         const total = node.branches.reduce((t, br) => { const x = measure(br); return t + x.l + x.r; }, 0) + L.HGAP * (node.branches.length - 1);
         e = { l: total / 2, r: total / 2 };
@@ -686,6 +713,12 @@ const Flow = (() => {
         }
         return { tops: first.tops, out: prev.out, bottom: prev.bottom, running: prev.running };
       }
+      // A frame: its title, and its steps down the same axis. Lines lead to the frame and from it.
+      if (node.type === 'frame') {
+        const r = place(seq(node.items), ax, y + L.HEAD + L.FRAME), e = ext.get(node), h = r.bottom + L.FRAME - y;
+        (out.frames ||= []).push({ id: node.id, x: ax - e.l, y, w: e.l + e.r, h, title: ranTitle(node.ran), note: ranNote(node.ran) });
+        return { tops: [{ x: ax, y, live: r.tops.some(t => t.live) }], out: { x: ax, y: y + h }, bottom: y + h, running: r.running };
+      }
       // A parallel group: branches side by side under the fork, lines down to the join circle.
       const by = y + L.FORK, placed = [];
       let left = ax - ext.get(node).l;
@@ -714,6 +747,7 @@ const Flow = (() => {
       // their tracks, don't depend on where across the diagram goes.
       const run = shift => {
         Object.assign(out, { blocks: [], edges: [], joins: [], lanes: [] });
+        delete out.frames;
         return place(root, L.PAD + shift + e.l, L.PAD);
       };
       let r = run(0), copies = copyArrows(out.blocks), shift = 0;
@@ -799,8 +833,8 @@ const Flow = (() => {
   // holds is measured by size on the server, which asks about a block too long for one in parts
   // that together cover every command. `actions` only bounds the request: a block of more
   // commands is not asked about at all, as an answer must cover every command of the block.
-  // Only the context (`alongside`) is cut to fit.
-  const ASK_MAX = { actions: 1000, alongside: 20 };
+  // Only the context (the commands around them) is cut to fit, to those nearest in time.
+  const ASK_MAX = { actions: 1000, around: 20 };
   // The events of a call that tell its model and its response.
   const TURN_EVENTS = new Set(['api_request', 'api_error', 'api_response_body', 'assistant_response']);
   const isTerminal = b => b?.type === 'block' && b.kind === 'tool' && b.items.length > 0 && b.items.every(i => i.cat?.icon === 'terminal');
@@ -815,7 +849,7 @@ const Flow = (() => {
     let found = [];
     const top = br => br.type === 'block' ? br : br.type === 'seq' && br.items[0]?.type === 'block' ? br.items[0] : null;
     (function visit(node) {
-      if (node.type === 'seq') node.items.forEach(visit);
+      if (node.type === 'seq' || node.type === 'frame') node.items.forEach(visit);
       else if (node.type === 'par') {
         if (node.kind === 'parallel') {
           const tops = node.branches.map(top).filter(Boolean);
@@ -851,6 +885,8 @@ const Flow = (() => {
   // A block can merge several turns of the loop (thinking → command), each asked for by its own
   // call: every command names its turn (`turn`, an index into `turns`), and a turn that several
   // commands share is sent once.
+  // Commands that one response asked for together but that ran one after another have a block each: those
+  // of the other blocks go along as context (`before`, `after`), since one can prepare what the next runs.
   function askFor(m, id) {
     const b = findBlock(m.root, id);
     if (!isTerminal(b)) return null;
@@ -909,6 +945,15 @@ const Flow = (() => {
     // message from another agent or a subagent's prompt (the server reads that as its task).
     const prompt = evs.findLast(e => e.name === 'user_prompt' && e.ts_ms <= before && Graph.yourPrompt(e));
     const sp = b.lane === MAIN ? null : ctx.agents.get(b.lane), spawn = sp?.node.rec?.call;
+    const beside = peers(m.root, id).flatMap(x => x.items), mine = new Set([...items, ...beside]), together = new Set(items.map(i => i.ran?.ran).filter(Boolean)), others = [];
+    if (together.size) walk(m.root, x => { if (isTerminal(x)) others.push(...x.items.filter(i => together.has(i.ran?.ran) && !mine.has(i))); });
+    others.sort((x, y) => x.start - y.start);
+    // The nearest first, so that a limit leaves out the farthest.
+    const alongside = beside.map(action).filter(Boolean).slice(0, ASK_MAX.around), isBefore = i => i.start < before;
+    const gap = i => (isBefore(i) ? before - i.start : i.start - Math.max(...items.map(x => x.start)));
+    const near = new Set([...others].sort((x, y) => gap(x) - gap(y)).slice(0, ASK_MAX.around - alongside.length));
+    const around = f => others.filter(i => near.has(i) && f(i)).map(action).filter(Boolean), earlier = around(isBefore), later = around(i => !isBefore(i));
+    const left = beside.length + others.length - alongside.length - earlier.length - later.length;
     return {
       session: m.sid ?? null,
       // The call that started the subagent: the server reads its task and kind from it.
@@ -916,13 +961,13 @@ const Flow = (() => {
       prompt_event: prompt?.reported ? null : prompt?.id ?? null,   // one read from a request is no event of its own
       turns,
       actions,
-      alongside: peers(m.root, id).flatMap(x => x.items).map(action).filter(Boolean).slice(0, ASK_MAX.alongside),
+      alongside, ...(earlier.length && { before: earlier }), ...(later.length && { after: later }), ...(left && { left_out: left }),
     };
   }
   const notesOf = sid => { if (!F.notes.has(sid)) F.notes.set(sid, new Map()); return F.notes.get(sid); };
   // The evidence an answer for block `id` of flow model `m` rests on: the question the page sends
   // for it, as one string (its events, each command's outcome, exit code and duration, the turns,
-  // the prompt and the commands alongside), and where the server reads each command's output
+  // the prompt and the commands around them), and where the server reads each command's output
   // (`outputSources`). A command still running when asked about keeps its id once it ends, but
   // its output, exit code or failure changes this, as does an output logged later on its tool
   // span or in a request body. Null when nothing can be asked for the block.
@@ -982,7 +1027,7 @@ const Flow = (() => {
   // none for a command whose output its own events carry (Codex's).
   function outputSources(m, ask) {
     const ix = outputsOf(m);
-    return [...ask.actions, ...ask.alongside].map(act => {
+    return [...ask.actions, ...ask.alongside, ...(ask.before ?? []), ...(ask.after ?? [])].map(act => {
       const evs = act.events.map(id => ix.byId.get(id)).filter(Boolean);
       const a = evs.map(e => e.attrs);
       const tid = a.map(x => x.tool_use_id || x['gen_ai.tool.call.id'] || x.call_id).find(Boolean);
@@ -1237,13 +1282,13 @@ const Flow = (() => {
     return { parts, lines };
   }
   // Said above the calls one response asked for together: the model asked without waiting for a
-  // result; whether they then overlapped is its agent's doing.
+  // result; how they then ran is its agent's doing. Calls that ran apart, in the list's words.
   function askedTogether(it) {
     const n = it.asks.length;
     if (n < 2) return null;
-    const some = it.ran && it.ran.n < n;
-    return `Asked for ${n.toLocaleString()} tool calls together, in one response, without waiting for a result.`
-      + (it.ran ? ` The agent ${RAN[it.ran.how].replace('ran', `ran ${some ? `${it.ran.n} of them` : 'them'}`)}.` : '');
+    if (it.apart) return ranNote(it.apart);
+    return `${it.likely ? 'Likely asked' : 'Asked'} for ${n.toLocaleString()} tool calls together, in one response, without waiting for a result.`
+      + (it.atOnce ? ` The agent ran ${it.atOnce < n ? `${it.atOnce} of them` : 'them'} at the same time.` : '');
   }
   // What came back: { parts, lines }, how the call ended first (`state`). Without a body, the text
   // its agent logged and the tool calls that name its request.
@@ -1458,7 +1503,9 @@ const Flow = (() => {
       svg.append(sv('path', { class: 'f-edge f-copy', d: c.d, 'data-from': c.from, 'data-to': c.to, 'marker-end': 'url(#fArrowCopy)' }));
     }
     for (const j of lay.joins) svg.append(sv('circle', { class: 'f-joint' + (j.live ? ' live' : ''), cx: j.x, cy: j.y, r: j.r }));
-    canvas.replaceChildren(svg, ...lay.blocks.map(blockEl));
+    const frames = (lay.frames || []).map(f => el('div', { class: 'f-frame', 'data-id': f.id, style: `left:${f.x}px;top:${f.y}px;width:${f.w}px;height:${f.h}px` },
+      el('div', { class: 'f-frame-t', text: f.title, title: `${f.note} Their logged times show the order they ran in, not why: open the model call's row in the list for each one's times.` })));
+    canvas.replaceChildren(svg, ...frames, ...lay.blocks.map(blockEl));
     drawNotes(lay, canvas, svg);
     stage.scrollTop = top; stage.scrollLeft = left;
   }
