@@ -65,7 +65,7 @@ It comes in the same download as the inspector and reads the sessions the inspec
 cd ~/coding-agent-inspector && ./session-compare     # then open http://127.0.0.1:7071 and search for your sessions
 ```
 
-To ask questions, start it with your key: `INSPECTOR_ANTHROPIC_API_KEY=... ./session-compare`. Asking sends the captured content of the cells you ticked to the Anthropic API, billed to that key; nothing is sent until you ask. An answer can be wrong, so check it against the cells. See [Compare sessions](docs/compare.md) for Windows, the options and how to read the page.
+To ask questions, start it with your key: `INSPECTOR_ANTHROPIC_API_KEY=... ./session-compare`. Asking sends the captured content of the cells you ticked to the Anthropic API, billed to that key; nothing is sent until you ask. An answer can be wrong, so check it against the cells. These commands are for macOS and Linux: [Compare sessions](docs/compare.md) has the Windows ones, all options and how to read the page.
 
 ## Why use it
 

@@ -1194,6 +1194,57 @@ async fn raw_body_files_are_read_only_from_the_raw_bodies_folder() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn a_body_is_summed_up_for_the_flows_note_without_being_sent_whole() {
+    let srv = Server::start();
+    let raw = srv.raw_dir();
+    let long = "x".repeat(50_000);
+    let request = json!({"model": "m", "system": "secret system", "messages": [
+        {"role": "user", "content": "first"}, {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": long}]}]});
+    std::fs::write(raw.join("q.json"), request.to_string()).unwrap();
+    std::fs::write(raw.join("gone.json"), request.to_string()).unwrap();
+    let answer = json!({"content": [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "ls"}}], "stop_reason": "tool_use"});
+    let b = logs(vec![
+        log_record("s", "api_request_body", 1, &[("body_ref", "q.json")]),
+        log_record(
+            "s",
+            "api_response_body",
+            2,
+            &[("body", &answer.to_string())],
+        ),
+        log_record(
+            "s",
+            "api_request_body",
+            3,
+            &[("body", "{\"messages\": [{\"ro")],
+        ),
+        log_record("s", "api_request_body", 4, &[("body_ref", "gone.json")]),
+        log_record("s", "user_prompt", 5, &[("prompt", "hi")]),
+    ]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+    std::fs::remove_file(raw.join("gone.json")).unwrap();
+    let ids = event_ids(&srv, "s").await;
+    let get = |i: usize| http(srv.ui, "GET", &format!("/api/digest/{}", ids[i]), &[], b"");
+    let q = get(0);
+    assert!(q.body.len() < 5_000, "{} bytes", q.body.len());
+    let q = q.json();
+    assert_eq!(q["results"][0]["chars"], 50_000);
+    assert_eq!((&q["before"], &q["texts"]), (&json!(2), &json!([])));
+    assert!(!q.to_string().contains("secret system"));
+    let a = get(1).json();
+    assert_eq!(a["tools"][0]["name"], "Bash");
+    assert_eq!(a["tools"][0]["text"], "command: ls");
+    // One that can't be read says so, never that it holds nothing.
+    assert_eq!(get(2).json(), json!({"error": "unparsed"}));
+    assert_eq!(get(3).json(), json!({"error": "body_missing"}));
+    assert_eq!(get(4).status, 404, "no body event");
+    assert_eq!(http(srv.ui, "GET", "/api/digest/999", &[], b"").status, 404);
+    let host = [("Host", "evil.example")];
+    let path = format!("/api/digest/{}", ids[0]);
+    assert_eq!(http(srv.ui, "GET", &path, &host, b"").status, 403);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn ctrl_c_finishes_writes_and_exits_cleanly() {

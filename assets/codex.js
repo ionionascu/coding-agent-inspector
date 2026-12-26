@@ -281,5 +281,9 @@ const Codex = (() => {
   // A request a later request of its thread interrupted: it will never see an end.
   const interrupted = e => !!e?.ctx?.interrupted;
 
-  return { isCodex, threadLink, canonical, mapOne, interrupted, commandOf, patchFiles, exitCode, toolFields, MINOR };
+  // Whether a tool call was made by a code-mode script, not asked for by a response: it has an id of
+  // Codex's own (exec-<uuid>, seen in 0.179.0).
+  const scripted = id => /^exec-[0-9a-f]{8}-/.test(id);
+
+  return { isCodex, scripted, threadLink, canonical, mapOne, interrupted, commandOf, patchFiles, exitCode, toolFields, MINOR };
 })();

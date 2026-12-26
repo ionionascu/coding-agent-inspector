@@ -385,6 +385,7 @@ fn price(model: &str, t: Tokens, billed: &Billed, refused: Option<&str>, early: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use coding_agent_inspector::digest;
 
     fn event(name: &str, attrs: Value) -> Event {
         serde_json::from_value(
@@ -400,7 +401,8 @@ mod tests {
     fn response(body: Value) -> Digest {
         Digest {
             billed: Billed::of(&body),
-            ..Digest::of_response(&body)
+            said: digest::Digest::of_response(&body, 1_000),
+            ..Digest::default()
         }
     }
     fn of(events: &[(&Event, Option<&Digest>)]) -> Option<Priced> {

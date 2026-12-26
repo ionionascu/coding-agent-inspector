@@ -97,7 +97,7 @@ test('turns of the loop that do the same merge: thinking ×3 → terminal ×3, t
   assert.equal(shape(m.root), 'prompt > model×3 > tool×3 > model > tool > model');
   const [, think, term] = blocks(m.root);
   assert.equal(think.view.badge, '×3');
-  assert.equal(think.view.text, '→ Bash ×3');
+  assert.equal(think.view.text, '→ Bash ×3 · over 3 responses');
   assert.equal(term.view.title, 'Terminal');
   assert.equal(term.view.text, 'cargo build · cargo test · git status');
   assert.equal(term.view.foot, '3 calls · 3.0s');
@@ -220,7 +220,7 @@ test('a tool call auto mode\'s reviewer blocked says so in its block', () => {
     blockedCall(3, 'b3', 'pwd', { classifier_verdict: 'unavailable' })]);
   const m = blocks(mixed.root).filter(x => x.kind === 'tool');
   assert.equal(m.length, 1);
-  assert.equal(m[0].view.foot, '3 calls · 2 rejected · 1 blocked by auto-mode reviewer');
+  assert.equal(m[0].view.foot, '3 calls · 2 rejected · 1 blocked by auto-mode reviewer · asked together');
   same(m[0].view.detail.map(l => l.endsWith(' · blocked by auto-mode reviewer')), [true, false, false]);
 });
 

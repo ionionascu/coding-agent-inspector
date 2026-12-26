@@ -4,6 +4,7 @@
 
 pub mod bodies;
 pub mod codex;
+pub mod digest;
 pub mod effects;
 pub mod explain;
 pub mod model;
