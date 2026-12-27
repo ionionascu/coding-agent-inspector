@@ -11,6 +11,7 @@ One Cargo package: two programs and an internal library (`src/lib.rs`). The page
 | `src/main.rs` | The inspector: the OTLP port, the UI port with its WebSocket and `/api/*`. |
 | `src/{otlp,model,store,bodies,digest,codex,web}.rs` | Decoding, the stored event and body summaries, storage, body files, what a request adds and a response says, filing Codex events, the `Host` and `Origin` checks. |
 | `src/data_dir.rs` | The default data folder, and moving a local one there. |
+| `src/launch.rs` | [One command](#one-command): `claude`, `codex` and `stop`. |
 | `src/{shell,rules,effects}.rs`, `rules/` | [Terminal command targets](#terminal-command-targets). |
 | `src/provenance.rs`, `src/explain.rs`, `src/proxy/`, `src/compare/` | [Provenance](#provenance), [Explain](#explain), [Proxy mode](#proxy-mode), [Session compare](#session-compare). |
 | `assets/index.html`, `assets/compare/` | The inspector's page (the session list and its row logic) and compare's. |
@@ -159,6 +160,15 @@ Never show an inference as a fact, anywhere: show what was not logged as unknown
 - `scripts/export-session.mjs` ([docs/ui-guide.md](docs/ui-guide.md#export-a-session)) writes a stored session as a JSON timeline of its model calls. It reads the data folder directly and runs from a checkout with Node alone, without packages.
 - It must say what the session list shows: judge calls with the page's own code in `assets/`, and take provenance and converted bodies from the inspector binary (its hidden `--provenance-stdin` and `--convert-stdin`), never from rules written again. A change to either is a change to the export and its tests.
 
+## One command
+
+- `coding-agent-inspector claude` and `codex` (`src/launch.rs`, [docs/configuration.md](docs/configuration.md#one-command)) start the inspector in the background unless one answers on the page's port, open its page unless one is open (`pages` in `/api/info`), and become the agent: its arguments, terminal, signals, output and exit code are its own. What the command itself says goes to standard error.
+- Take the agent's settings from the running inspector (`/api/info`), never from a list written again. Change no file of the agent's. Don't pass it `INSPECTOR_ANTHROPIC_API_KEY`.
+- Never run the agent when it would be recorded otherwise than asked: refuse options that a running inspector doesn't follow, and with `--proxy` never send a gateway's key to another provider.
+- When the inspector can't start, say why, run no agent and leave nothing running. Show the notice about moved sessions where the agent is started, not only in the log.
+- The background inspector outlives the agent and its terminal, and holds neither the project's folder nor the terminal. `stop` ends it as Ctrl+C does, and returns once everything is written. `POST /api/stop` takes no request from a browser or from another computer.
+- The Homebrew formula is written by `.github/release/homebrew.py` from a published release's `SHA256SUMS`, never by hand. Its tap is a repository of its own, which only the maintainer changes.
+
 ## Launchers and releases
 
 - Keep an agent's two launchers alike (`*-with-inspector.sh` and `.cmd`), with the line ends `.gitattributes` sets. The `.sh` ones pass `shellcheck`. They send model calls through the proxy only when `INSPECTOR_PROXY` is set.
@@ -182,6 +192,7 @@ Every change ships with tests. Cover each product requirement and invariant, inc
 | `tests/compare.rs` | The `session-compare` binary over HTTP, with a stand-in for the Messages API. |
 | `tests/js/*.test.mjs` | Cover new page logic with Node’s built-in runner and `tests/js/harness.mjs`. Keep row builders and graph functions callable from the harness and export needed functions from `Graph`. Also the export (`export.test.mjs`, which runs the built binary: `cargo build` first) and the launchers (`launchers.test.mjs`). |
 | `tests/e2e/browser.test.mjs`, `tests/e2e/compare.test.mjs` | Verify UI changes in headless Chrome through the DevTools protocol. Automate checks for live updates, row order and toggles, routes, SVG rendering and DOM handlers. |
+| `tests/release/homebrew.py` | The Homebrew formula written for a release, from synthetic checksums. |
 | `tests/release/macos.sh` | Release packaging and the macOS signing decisions, with synthetic credentials and no network. Runs on macOS. |
 
 Use synthetic data only, free ports and scratch directories. Clean up after tests. Poll for expected state with a deadline, never with a fixed sleep. Use a fixed clock in JS tests (`load({ now })`). Tests reach nothing beyond this computer: a stand-in answers for every provider and API.

@@ -1,6 +1,23 @@
 # Install
 
-You need a browser, two terminals, and the agent you want to watch. Use the latest Claude Code or Codex CLI release (a few earlier releases also work: see [Supported versions](limitations.md#supported-versions)). For a native Claude Code installation, run `claude update`, then `claude --version`. If you installed Claude Code through a package manager, update it there. If the command is missing or you use the stable channel, see [Claude Code installation and updates](https://code.claude.com/docs/en/setup).
+You need a browser and the agent you want to watch. Use the latest Claude Code or Codex CLI release (a few earlier releases also work: see [Supported versions](limitations.md#supported-versions)). For a native Claude Code installation, run `claude update`, then `claude --version`. If you installed Claude Code through a package manager, update it there. If the command is missing or you use the stable channel, see [Claude Code installation and updates](https://code.claude.com/docs/en/setup).
+
+## Homebrew
+
+On a Mac with an Apple M-series chip, or on Linux with a 64-bit Intel, AMD or Arm processor, [Homebrew](https://brew.sh) installs the inspector and [`session-compare`](compare.md) with one command. It checks the download for you:
+
+```sh
+brew install ionionascu/tap/coding-agent-inspector
+```
+
+Then [run your agent](#run-your-agent). To update, stop the inspector first, so the new version is the one that runs next:
+
+```sh
+coding-agent-inspector stop
+brew upgrade coding-agent-inspector
+```
+
+On Linux with an Arm processor, it needs glibc 2.34 or later, as the download does (see the table below).
 
 ## Download a release
 
@@ -36,9 +53,15 @@ On a Mac, **Apple menu → About This Mac** shows the chip or processor. On Linu
    cat SHA256SUMS
    ```
 
-2. Run the three lines of the [quick start](../README.md#quick-start). They extract the inspector into `coding-agent-inspector` in your home folder and start it from there; leave that terminal running. In a **second terminal**, change into the project you want the agent to work on, then run the launcher by its full path, as shown. It keeps the agent in your project directory.
+2. Extract the inspector into `coding-agent-inspector` in your home folder:
 
-**On macOS**, the maintainer signs both executables, the inspector and `session-compare`, with Developer ID and has Apple notarize them before a release is published. Connect to the internet on the first launch of each so Gatekeeper can retrieve the ticket. Start the inspector and launcher from Terminal as shown. The download is a command-line tool, not an app, so double-clicking it in Finder shows an "Apple could not verify" warning even though it is notarized. Earlier releases and development CI downloads can still trigger an unidentified-developer warning. [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445).
+   ```sh
+   tar -xzf "$HOME"/Downloads/inspector/coding-agent-inspector-*.tar.gz -C "$HOME"
+   ```
+
+3. [Run your agent](#run-your-agent). Where a command there starts with `coding-agent-inspector`, write its full path: `~/coding-agent-inspector/coding-agent-inspector`. Or add the folder to your `PATH`.
+
+**On macOS**, the maintainer signs both executables, the inspector and `session-compare`, with Developer ID and has Apple notarize them before a release is published. Connect to the internet on the first launch of each so Gatekeeper can retrieve the ticket. Start the inspector from Terminal as shown. The download is a command-line tool, not an app, so double-clicking it in Finder shows an "Apple could not verify" warning even though it is notarized. Earlier releases and development CI downloads can still trigger an unidentified-developer warning. [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445).
 
 ## Windows
 
@@ -50,38 +73,47 @@ On a Mac, **Apple menu → About This Mac** shows the chip or processor. On Linu
    Get-Content .\SHA256SUMS
    ```
 
-2. Extract the inspector into your user folder and start it. Leave this PowerShell window running.
+2. Extract the inspector into your user folder.
 
    ```powershell
    Expand-Archive -Path .\coding-agent-inspector-*.zip -DestinationPath $HOME
-   Set-Location "$HOME/coding-agent-inspector"
-   .\coding-agent-inspector.exe
    ```
 
    The executables have no Windows publisher signature. SmartScreen may warn about the download, and Smart App Control or your organization’s policy may block it. If blocked, use a locally permitted [build from source](#build-from-source) or ask your administrator for an approved build. [Microsoft’s Smart App Control guide](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions).
 
-3. Open <http://127.0.0.1:7070> in your browser. Open a **second PowerShell window** in the project you want to work on and run the included launcher by its full path. For Codex, run `& "$HOME/coding-agent-inspector/codex-with-inspector.cmd"` instead.
+3. [Run your agent](#run-your-agent). Where a command there starts with `coding-agent-inspector`, write `& "$HOME/coding-agent-inspector/coding-agent-inspector.exe"` instead, or add the folder to your `Path`.
 
-   ```powershell
-   & "$HOME/coding-agent-inspector/claude-with-inspector.cmd"
-   ```
+## Run your agent
 
-## See your first call
+In a terminal, change into the project you want the agent to work on, and put `coding-agent-inspector` before the agent's name:
 
-Give Claude a prompt such as `Reply with the word hello.` A session should appear in the browser. Click its **api** row to see the request, response, tokens, and cost. The launchers pass their arguments on to the agent, so `--resume` and the like work. If the page stays empty, check that it says **live**, that you started the inspector first, and that you started a fresh agent process using the launcher.
+```sh
+coding-agent-inspector claude      # or: coding-agent-inspector codex
+```
 
-The launcher enables full prompt, response and tool-detail capture for that one process. It is kept in `.coding-agent-inspector` in your home folder, which installing another version leaves alone ([Data folder](configuration.md#data-folder)); see [SECURITY.md](../SECURITY.md) for what it holds. Exit the launched session to stop writing raw body files. Then press **Ctrl+C** in the inspector terminal to finish pending writes and stop the server. To use it again, start the inspector and launch the agent in a second terminal. To capture every session without the launcher, see [Configuration](configuration.md#enable-it-for-every-claude-code-session).
+The inspector starts in the background, its page opens in your browser, and the agent starts in your terminal. Give it a prompt such as `Reply with the word hello.` A session should appear in the page. Click its **api** row to see the request, response, tokens and cost. What you write after `claude` or `codex` goes to the agent, so `coding-agent-inspector claude --resume` and the like work.
+
+The agent's prompts, responses and tool details are captured in full, for that one process. They are kept in `.coding-agent-inspector` in your home folder, which installing another version leaves alone ([Data folder](configuration.md#data-folder)); see [SECURITY.md](../SECURITY.md) for what it holds.
+
+The inspector keeps running when the agent ends, so you can read the session, and the next agent you start this way uses it too. To stop it:
+
+```sh
+coding-agent-inspector stop
+```
+
+To run it in a terminal of its own instead, or to capture every session without this command, see [Configuration](configuration.md).
 
 ## Compare two sessions
 
 Once you have captured two sessions or more, start `session-compare`. The inspector can keep running:
 
 ```sh
-cd "$HOME/coding-agent-inspector" && ./session-compare               # macOS or Linux
+session-compare                                                      # installed with Homebrew
+"$HOME/coding-agent-inspector/session-compare"                       # a download, on macOS or Linux
 ```
 
 ```powershell
-Set-Location "$HOME/coding-agent-inspector"; .\session-compare.exe   # Windows PowerShell
+& "$HOME/coding-agent-inspector/session-compare.exe"                 # a download, in Windows PowerShell
 ```
 
 Open <http://127.0.0.1:7071> and search for the sessions to put side by side. [Compare sessions](compare.md) explains the page and how to ask a Claude model about it.
@@ -147,31 +179,21 @@ To build a published version instead of the latest code, run `git checkout <tag>
 
 ### 3. Start it
 
-From the same folder, start the inspector and leave this terminal running:
+Change into the project you want the agent to work on, and run the inspector from the source folder by its full path (`codex` for Codex):
 
 ```sh
-./target/release/coding-agent-inspector          # macOS or Linux
+"$HOME/coding-agent-inspector-src/target/release/coding-agent-inspector" claude        # macOS or Linux
 ```
 
 ```powershell
-.\target\release\coding-agent-inspector.exe      # Windows PowerShell
+& "$HOME/coding-agent-inspector-src/target/release/coding-agent-inspector.exe" claude  # Windows PowerShell
 ```
 
-Open <http://127.0.0.1:7070>. In a **second terminal**, change into the project you want the agent to work on and run the launcher from the source folder by its full path (`codex-with-inspector` for Codex):
-
-```sh
-"$HOME/coding-agent-inspector-src/claude-with-inspector.sh"            # macOS or Linux
-```
-
-```powershell
-& "$HOME/coding-agent-inspector-src/claude-with-inspector.cmd"         # Windows PowerShell
-```
-
-Then continue with [See your first call](#see-your-first-call). Captured data goes to `.coding-agent-inspector` in your home folder, as with a release ([Data folder](configuration.md#data-folder)). To [compare sessions](compare.md), run `./target/release/session-compare` (`.\target\release\session-compare.exe` on Windows) from the same folder. For server options, see [Configuration](configuration.md#server-options).
+Then continue with [Run your agent](#run-your-agent). Captured data goes to `.coding-agent-inspector` in your home folder, as with a release ([Data folder](configuration.md#data-folder)). To [compare sessions](compare.md), run `./target/release/session-compare` (`.\target\release\session-compare.exe` on Windows) from the source folder. For server options, see [Configuration](configuration.md#server-options).
 
 ### Update a source build
 
-Stop the inspector and `session-compare` with **Ctrl+C** first (Windows can't replace a running executable), then fetch the latest code, rebuild and start it again:
+Stop the inspector first with its `stop` command (`target/release/coding-agent-inspector stop`), and `session-compare` with **Ctrl+C**: Windows can't replace a running executable, and elsewhere the old version would go on running. Then fetch the latest code, rebuild and start it again:
 
 ```sh
 cd "$HOME/coding-agent-inspector-src"

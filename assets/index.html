@@ -2544,6 +2544,7 @@ async function toggleSetup(force, auto = false) {
     box.replaceChildren(
       el('h2', { text: 'Connect Claude Code' }),
       el('p', null, 'OTLP endpoint: ', el('code', { text: info.otlp_endpoint }), ' · data folder: ', el('code', { text: info.data_dir }), ' (delete its contents to clear; it is reloaded on start).'),
+      el('p', null, 'Simplest: run ', el('code', { text: 'coding-agent-inspector claude' }), ' (or ', el('code', { text: 'codex' }), ') in your project. Or set it up yourself:'),
       el('p', { text: 'Shell (then run claude in the same shell):' }), el('div', { class: 'toolbar' }, b1), el('pre', { class: 'code', text: exports }),
       el('p', { text: 'Or in ~/.claude/settings.json (user settings; OTEL_LOG_RAW_API_BODIES is ignored in project settings):' }), el('div', { class: 'toolbar' }, b2), el('pre', { class: 'code', text: settings }),
       el('p', { text: 'Optional: CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 OTEL_TRACES_EXPORTER=otlp OTEL_LOG_TOOL_CONTENT=1 also sends trace spans with tool output (tick "spans" to see unattached spans).' }),

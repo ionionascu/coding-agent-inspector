@@ -52,6 +52,26 @@ The catch-all in `.github/CODEOWNERS` includes the workflows and CODEOWNERS itse
    `prepare-macos.sh` signs both executables, the inspector and `session-compare`, in a temporary keychain, submits a ZIP of them to Apple and repacks the archive only after Apple accepts it. Otherwise it leaves the archive untouched and fails.
 5. Check the draft for all five archives and `SHA256SUMS`, edit its notes (say how the macOS download was signed and notarized), then publish it with `gh release edit "$tag" --repo "$repo" --draft=false`. Release immutability fixes the assets once published, so fixes get a new version and tag. [GitHub CLI release behavior](https://cli.github.com/manual/gh_release_create).
 
+6. Update the Homebrew formula, from the published release and a clean checkout of its tag. This needs the [tap](#homebrew-tap):
+
+   ```bash
+   set -euo pipefail
+   tag=v0.1.0-alpha.9 repo=ionionascu/coding-agent-inspector checkout=$(pwd -P)
+   cd "$(mktemp -d)"
+   gh release download "$tag" --repo "$repo" --pattern SHA256SUMS
+   gh repo clone ionionascu/homebrew-tap
+   mkdir -p homebrew-tap/Formula
+   python3 "$checkout/.github/release/homebrew.py" "$tag" SHA256SUMS > homebrew-tap/Formula/coding-agent-inspector.rb
+   git -C homebrew-tap add Formula
+   git -C homebrew-tap diff --cached
+   ```
+
+   Read the diff, then commit and push it in `homebrew-tap`. Check it with `brew update`, `brew install ionionascu/tap/coding-agent-inspector` and `brew test ionionascu/tap/coding-agent-inspector`. The formula needs `session-compare` in the archives, so 0.1.0-alpha.9 and earlier can't be installed this way.
+
+## Homebrew tap
+
+`brew install ionionascu/tap/coding-agent-inspector` reads the formula from a repository of its own, `ionionascu/homebrew-tap`. Create it once, public, with a README, and protect its `main` as here: whoever can push to it decides what users install. The formula names the published archives and their checksums, so nothing is built or signed again. [Homebrew taps](https://docs.brew.sh/How-to-Create-and-Maintain-a-Tap).
+
 ## macOS signing
 
 The release workflow and the `release` environment need no Apple credentials, so keep none in GitHub. The signing step in [Cut a release](#cut-a-release) reads these from your shell:

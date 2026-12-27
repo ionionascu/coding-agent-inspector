@@ -165,6 +165,7 @@ def smoke_test(folder, project, version, windows):
     taken = {**env, "INSPECTOR_PROXY": "1", "ANTHROPIC_BASE_URL": "https://gateway.example.invalid"}
     assert subprocess.run(args, env=taken, cwd=project, capture_output=True).returncode == 1
     assert raw.is_dir()
+    smoke_test_one_command(binaries[0], project, raw, env)
     smoke_test_codex(codex_launcher, project, env, windows)
     smoke_test_compare(binaries[1], project, data, env)
 
@@ -201,6 +202,31 @@ def smoke_test_codex(launcher, project, env, windows):
     out = subprocess.check_output(args, env={**env, "INSPECTOR_PROXY": "1"}, cwd=project, text=True)
     url = "http://127.0.0.1:4320/codex"
     assert (f'"openai_base_url=\\"{url}\\""' if windows else f'openai_base_url="{url}"') in out, out
+
+
+def smoke_test_one_command(binary, project, raw, env):
+    """`coding-agent-inspector claude` starts the inspector and the agent, and `stop` ends the inspector."""
+    ports = []
+    for _ in range(2):
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            ports.append(str(free.getsockname()[1]))
+    own = [binary, "--ui-port", ports[0], "--otlp-port", ports[1]]
+    env = {**env, "ANTHROPIC_BASE_URL": ""}
+    # Into a file: on Windows the inspector it leaves running holds on to a pipe it is started with.
+    printed = project.parent / "printed"
+    try:
+        with printed.open("w", encoding="utf-8") as out:
+            subprocess.run([*own, "--no-open", "claude", "--resume", "two words"], env=env, cwd=project, stdout=out,
+                           check=True, timeout=120)
+        endpoint = f"http://127.0.0.1:{ports[1]}"
+        values = printed.read_text(encoding="utf-8").splitlines()
+        assert values == [endpoint, endpoint + "/v1/logs", f"file:{raw}", "base=", "--resume", "two words"], values
+        with urllib.request.urlopen(f"http://127.0.0.1:{ports[0]}/api/info", timeout=5) as response:
+            assert json.load(response)["otlp_endpoint"] == endpoint
+    finally:
+        with printed.open("w", encoding="utf-8") as out:
+            subprocess.run([*own, "stop"], env=env, cwd=project, stdout=out, check=True, timeout=60)
 
 
 def smoke_test_compare(binary, project, data, env):
