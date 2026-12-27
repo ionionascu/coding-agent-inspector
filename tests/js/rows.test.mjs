@@ -387,6 +387,27 @@ test('a span that duplicates a logged call is not counted twice; a failed span i
   assert.equal(s.rows[1].view.l1, '500 boom');
 });
 
+test('the session line counts your prompts: not task notifications, agents\' messages or subagents\' prompts', () => {
+  // Reported: a session with one prompt that started three subagents said "4 prompts".
+  const notice = tu => `<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>${tu}</tool-use-id>\n<status>completed</status>\n</task-notification>`;
+  const s = session(app, [
+    log('user_prompt', { prompt: notice('ag0') }, { ts: 5 }),
+    log('user_prompt', { prompt: 'review three files' }, { ts: 10 }),
+    log('user_prompt', { prompt: notice('ag1') }, { ts: 20 }),
+    log('user_prompt', { prompt: notice('ag2') }, { ts: 30 }),
+    log('user_prompt', { prompt: '<agent-message from="a1111111111111111">\nStill digging.\n</agent-message>' }, { ts: 40 }),
+    log('user_prompt', { prompt: 'count files', agent_id: 'a1111111111111111' }, { ts: 45 }),
+    log('user_prompt', { prompt: 'and fix what they found' }, { ts: 50 }),
+  ]);
+  assert.equal(s.prompts, 2);
+  // Each still has its row: only the count leaves them out.
+  assert.equal(s.rows.filter(r => r.type === 'prompt').length, 7);
+  // The line is titled by a prompt of yours, also when a notification was logged before it.
+  assert.equal(s.title, 'review three files');
+  const quiet = session(app, [log('user_prompt', { prompt: notice('ag1') }, { ts: 20 })]);
+  same([quiet.prompts, quiet.title], [0, null]);
+});
+
 test('rows are oldest first and session stats cover the whole session', () => {
   const s = session(app, [
     log('user_prompt', { prompt: '<REDACTED>', prompt_length: 5 }, { ts: 50 }),

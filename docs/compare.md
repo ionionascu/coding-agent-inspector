@@ -4,7 +4,7 @@
 
 It is a program apart from the inspector, in the same download. It reads the inspector's [data folder](configuration.md#data-folder), never writes to it, and works whether or not the inspector is running.
 
-![Session Compare with three sessions given the same prompt, side by side: Claude Code with Opus 5.6, Claude Code with Haiku 5.5 and Codex with gpt-6-sol. The first cell of each column sums up its requests, tool calls, tokens, cost, time and failures, and each row below holds one model request of each, with its tool calls and their results.](images/session-compare.png)
+![Session Compare with three sessions given the same prompt, side by side: Claude Code with Opus 5.6, Claude Code with Haiku 5.5 and Codex with gpt-6-sol. The first cell of each column sums up its requests, tool calls, how the calls asked for together ran, tokens, cost, time and failures, and each row below holds one model request of each, with its tool calls and their results.](images/session-compare.png)
 
 *Three real runs of one prompt on a small demo project with a planted bug. Project paths were shortened for the screenshot.*
 

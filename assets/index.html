@@ -854,7 +854,9 @@ function buildSession(s) {
     }
     if (num(a.cost_usd) != null) priced = true;
     if (e.rawName) codex = true;
-    if (e.name === 'user_prompt' && e.kind === 'log') {
+    // Claude Code also logs as a user_prompt what you did not send: a task notification, another
+    // agent's message, a subagent's prompt.
+    if (e.name === 'user_prompt' && e.kind === 'log' && Graph.yourPrompt(e)) {
       prompts++;
       const p = a.prompt ?? a.prompt_text;
       if (!title && p && p !== '<REDACTED>') title = p;
