@@ -1,6 +1,6 @@
 """Write the Homebrew formula of a published release to standard output.
 
-    python3 .github/release/homebrew.py v0.1.0-alpha.9 SHA256SUMS
+    python3 .github/release/homebrew.py v0.1.0-alpha.10 SHA256SUMS
 
 SHA256SUMS is the release's own, with the checksum of the notarized macOS archive.
 """
