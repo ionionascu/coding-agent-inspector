@@ -1,10 +1,35 @@
 # Configuration
 
-The inspector receives the OpenTelemetry events the agent exports. Something has to tell the agent to export them, with full content, to the inspector. The launchers do that for one process; the settings below do it by hand or for every session. The server prints the same settings at startup, and the **Setup** button in the page shows them too.
+The inspector receives the OpenTelemetry events the agent exports. Something has to tell the agent to export them, with full content, to the inspector. `coding-agent-inspector claude` and `codex` do that for one process, and so do the launchers; the settings below do it by hand or for every session. The server prints the same settings at startup, and the **Setup** button in the page shows them too.
+
+## One command
+
+```sh
+coding-agent-inspector [options] claude [Claude Code's arguments]
+coding-agent-inspector [options] codex [Codex's arguments]
+coding-agent-inspector [options] stop
+```
+
+`claude` and `codex` run that agent in the current folder with the settings below, for that one process. Your Claude Code and Codex configuration files are left as they are. Before that:
+
+- **The inspector starts in the background**, unless one already runs on the page's port. It goes on when the agent ends and when you close the terminal, and later agents share it. What it would print goes to `inspector.log` in the [data folder](#data-folder), which each start empties first.
+- **Its page opens in your browser**, unless a tab already shows it. `--no-open` leaves the browser alone.
+
+The inspector's own [options](#server-options) go before `claude` or `codex`. An inspector that already runs keeps the settings it was started with: when you ask for others, the command says which ones differ and doesn't run the agent.
+
+With `--proxy`, the agent's model calls go through the [proxy](proxy.md). If `ANTHROPIC_BASE_URL` names a gateway of yours, add it with `--proxy-upstream NAME=<that URL>`: Claude Code's calls then go through the proxy to that gateway. Otherwise the agent isn't run, since the key is not for Anthropic.
+
+`INSPECTOR_ANTHROPIC_API_KEY`, which turns on [Explain](#explain-terminal-commands), is read when the inspector starts, and is not passed on to the agent.
+
+`stop` ends the inspector that runs on the page's port, also one you started in a terminal, once everything it received is written. Give it the same `--ui-port` if you chose one.
+
+To see the inspector's output as it runs, start `coding-agent-inspector` alone in a terminal and end it with **Ctrl+C**.
 
 ## Launchers
 
-Each release archive and source checkout has two launchers, next to the executable. [Install](install.md) shows how to run them.
+The launchers are scripts that only run the agent. Use them with an inspector you started yourself, or for an inspector at another address.
+
+Each release archive and source checkout has two launchers, next to the executable.
 
 | Agent | macOS / Linux | Windows |
 | --- | --- | --- |
@@ -112,6 +137,7 @@ Run the executable with `--help` for the full list.
 | `--allow-host` | | An extra `Host` name to accept (`name` or `name:port`, repeatable), for example when binding to a LAN address. |
 | `--data-dir` | `.coding-agent-inspector` in your home folder | Where received events are stored, and loaded from on start. See [Data folder](#data-folder). |
 | `--raw-bodies-dir` | `<data-dir>/raw-bodies` | The folder Claude Code writes raw API bodies to. |
+| `--no-open` | off | With `claude` or `codex`: don't open the page. |
 | `--proxy` | off | Record model calls themselves through a local proxy. See [Proxy mode](proxy.md), also for `--proxy-port`, `--proxy-upstream` and `--proxy-no-bodies`. |
 | `--explain-model` | `claude-haiku-5-5` | The model that explains terminal commands (see below). Also read from `INSPECTOR_EXPLAIN_MODEL`. |
 

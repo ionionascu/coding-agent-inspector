@@ -3189,3 +3189,628 @@ fn a_body_that_would_replace_another_stays_and_no_move_is_claimed() {
         ("1".into(), "2".into())
     );
 }
+
+// ---------------------------------------------------------------- one command for everything
+
+/// An `Install` with a stand-in for each agent and for the browser on PATH, and ports of its own.
+/// Whatever inspector it leaves in the background is stopped at the end.
+#[cfg(unix)]
+struct Launch {
+    i: Install,
+    ui: String,
+    otlp: String,
+}
+
+#[cfg(unix)]
+struct Ran {
+    code: Option<i32>,
+    out: String,
+    err: String,
+}
+
+#[cfg(unix)]
+impl Launch {
+    fn new() -> Launch {
+        let l = Launch {
+            i: Install::new(),
+            ui: free_port().to_string(),
+            otlp: free_port().to_string(),
+        };
+        std::fs::create_dir(l.i.at("bin")).unwrap();
+        let agent = "#!/bin/sh\n\
+            echo \"endpoint=$OTEL_EXPORTER_OTLP_ENDPOINT logs=$OTEL_EXPORTER_OTLP_LOGS_ENDPOINT\"\n\
+            echo \"bodies=$OTEL_LOG_RAW_API_BODIES\"\n\
+            echo \"base=${ANTHROPIC_BASE_URL-none} key=${INSPECTOR_ANTHROPIC_API_KEY-none}\"\n\
+            printf 'arg=%s\\n' \"$@\"\n\
+            exit 7\n";
+        l.program("claude", agent);
+        l.program("codex", agent);
+        let browser = format!(
+            "#!/bin/sh\necho \"$1\" >> '{}'\n",
+            l.i.at("opened").display()
+        );
+        l.program("open", &browser);
+        l.program("xdg-open", &browser);
+        l
+    }
+
+    /// Written by another process, for the reason `copy_program` gives.
+    fn program(&self, name: &str, text: &str) {
+        let to = self.i.at("bin").join(name);
+        let mut sh = Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&to)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        assert!(sh.wait().unwrap().success());
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = self
+            .i
+            .command(&["--ui-port", &self.ui, "--otlp-port", &self.otlp]);
+        c.args(args)
+            .env("PATH", self.i.at("bin"))
+            .env_remove("ANTHROPIC_BASE_URL")
+            .env_remove("INSPECTOR_ANTHROPIC_API_KEY")
+            .env_remove("INSPECTOR_ANTHROPIC_BASE_URL")
+            .env_remove("INSPECTOR_EXPLAIN_MODEL")
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped());
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Ran {
+        self.run_with(args, &[])
+    }
+
+    fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> Ran {
+        let o = self
+            .command(args)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        Ran {
+            code: o.status.code(),
+            out: String::from_utf8(o.stdout).unwrap(),
+            err: String::from_utf8(o.stderr).unwrap(),
+        }
+    }
+
+    /// The first run, which starts the inspector. A port found free can be taken by another test
+    /// before the inspector has it: then with others.
+    fn first(&mut self, args: &[&str], env: &[(&str, &str)]) -> Ran {
+        for _ in 0..5 {
+            let r = self.run_with(args, env);
+            if !r.err.contains("cannot listen on") {
+                return r;
+            }
+            self.ui = free_port().to_string();
+            self.otlp = free_port().to_string();
+        }
+        panic!("the inspector found no free port");
+    }
+
+    fn port(&self) -> u16 {
+        self.ui.parse().unwrap()
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.ui)
+    }
+
+    fn info(&self) -> Value {
+        http(self.port(), "GET", "/api/info", &[], b"").json()
+    }
+
+    /// The addresses the browser was asked to open, once there are `n`: nothing waits for it.
+    fn opened(&self, n: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let urls = std::fs::read_to_string(self.i.at("opened")).unwrap_or_default();
+            let urls: Vec<String> = urls.lines().map(String::from).collect();
+            if urls.len() >= n || Instant::now() > deadline {
+                return urls;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Launch {
+    fn drop(&mut self) {
+        let _ = self.command(&["stop"]).output();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn one_command_starts_the_inspector_opens_its_page_and_runs_claude() {
+    let mut l = Launch::new();
+    let r = l.first(
+        &["claude", "-p", "two words", "--", "--ui-port", "1", ""],
+        &[],
+    );
+    // The agent's own output, exit code and arguments, as if it had been run by itself.
+    let bodies = l.i.home_data().join("raw-bodies");
+    let endpoint = format!("http://127.0.0.1:{}", l.otlp);
+    assert_eq!(
+        r.out,
+        format!(
+            "endpoint={endpoint} logs={endpoint}/v1/logs\nbodies=file:{}\nbase=none key=none\n\
+             arg=-p\narg=two words\narg=--\narg=--ui-port\narg=1\narg=\n",
+            bodies.display()
+        ),
+        "{}",
+        r.err
+    );
+    assert_eq!(r.code, Some(7));
+    assert!(r.err.contains(&l.url()), "{}", r.err);
+    assert!(
+        r.err
+            .contains(&format!("coding-agent-inspector --ui-port {} stop", l.ui)),
+        "{}",
+        r.err
+    );
+    assert!(bodies.is_dir());
+    assert_eq!(l.opened(1), [l.url()]);
+
+    // The inspector goes on, and takes what the agent sends.
+    let b = logs(vec![log_record("s", "api_request", 1, &[])]);
+    let otlp = l.otlp.parse().unwrap();
+    assert_eq!(post_json(otlp, "/v1/logs", &b).status, 200);
+
+    // The next agent shares it. With its page open, no second one is.
+    let page = ws_connect(l.port(), None).await.unwrap();
+    let r = l.run(&["claude"]);
+    assert_eq!(r.code, Some(7));
+    assert!(!r.err.contains("Starting"), "{}", r.err);
+    assert_eq!(l.opened(1).len(), 1);
+    drop(page);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while l.info()["pages"] != 0 {
+        assert!(Instant::now() < deadline, "the closed page still counts");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(l.run(&["--no-open", "claude"]).code, Some(7));
+    assert_eq!(l.opened(1).len(), 1);
+    assert_eq!(l.run(&["claude"]).code, Some(7));
+    assert_eq!(l.opened(2).len(), 2);
+
+    // Stopped, with what it received on disk and the ports free.
+    let r = l.run(&["stop"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(0), ""), "{}", r.err);
+    assert!(
+        r.err.contains(&l.i.home_data().display().to_string()),
+        "{}",
+        r.err
+    );
+    assert!(TcpStream::connect(("127.0.0.1", l.port())).is_err());
+    assert_eq!(file_lines(&l.i.home_data().join("events/s.jsonl")).len(), 1);
+    let log = std::fs::read_to_string(l.i.home_data().join("inspector.log")).unwrap();
+    assert!(log.contains("all events written to"), "{log}");
+    let r = l.run(&["stop"]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("no inspector runs at"), "{}", r.err);
+}
+
+#[cfg(unix)]
+#[test]
+fn one_command_runs_codex_with_its_settings_before_yours() {
+    let mut l = Launch::new();
+    let r = l.first(&["codex", "exec", "two words"], &[]);
+    assert_eq!(r.code, Some(7), "{}", r.err);
+    let args: Vec<&str> = r
+        .out
+        .lines()
+        .filter_map(|l| l.strip_prefix("arg="))
+        .collect();
+    let (settings, yours) = args.split_at(args.len() - 2);
+    assert_eq!(yours, ["exec", "two words"]);
+    let mut given: Vec<&str> = settings
+        .chunks(2)
+        .map(|c| {
+            assert_eq!(c[0], "-c");
+            c[1]
+        })
+        .collect();
+    given.sort();
+    let exporter = format!(
+        "otel.exporter={{otlp-http={{endpoint=\"http://127.0.0.1:{}/v1/logs\",protocol=\"binary\"}}}}",
+        l.otlp
+    );
+    assert_eq!(
+        given,
+        [
+            exporter.as_str(),
+            "otel.log_agent_responses=true",
+            "otel.log_sse_deltas=false",
+            "otel.log_user_prompt=true",
+            "otel.tool_result.max_bytes=65536",
+        ]
+    );
+}
+
+/// The key pays for explanations. The agent under watch doesn't get it.
+#[cfg(unix)]
+#[test]
+fn the_api_key_goes_to_the_inspector_and_not_to_the_agent() {
+    let mut l = Launch::new();
+    let r = l.first(&["claude"], &[("INSPECTOR_ANTHROPIC_API_KEY", "test-key")]);
+    assert!(r.out.contains("key=none"), "{}", r.out);
+    assert!(l.info()["explain"]["model"].is_string());
+}
+
+#[cfg(unix)]
+#[test]
+fn with_the_proxy_model_calls_go_through_it_and_never_to_another_provider() {
+    let mut l = Launch::new();
+    let relay = free_port().to_string();
+    let url = format!("http://127.0.0.1:{relay}");
+    let with_proxy = [
+        "--proxy",
+        "--proxy-port",
+        &relay,
+        "--proxy-upstream",
+        "gw=https://gw.example/api",
+    ];
+    let run = |agent: &'static str| [&with_proxy[..], &[agent]].concat();
+    let r = l.first(&run("claude"), &[]);
+    assert!(
+        r.out.contains(&format!("base={url}/anthropic ")),
+        "{}{}",
+        r.out,
+        r.err
+    );
+    // A gateway in use keeps its calls, and its key.
+    for (set, base) in [
+        ("https://gw.example/api/", format!("base={url}/gw ")),
+        (
+            "https://api.anthropic.com",
+            format!("base={url}/anthropic "),
+        ),
+        ("", format!("base={url}/anthropic ")),
+        (&format!("{url}/s/run/gw"), format!("base={url}/s/run/gw ")),
+    ] {
+        let r = l.run_with(&run("claude"), &[("ANTHROPIC_BASE_URL", set)]);
+        assert!(r.out.contains(&base), "{set}: {}{}", r.out, r.err);
+    }
+    let r = l.run_with(
+        &run("claude"),
+        &[("ANTHROPIC_BASE_URL", "https://other.example")],
+    );
+    assert_eq!((r.code, r.out.as_str()), (Some(1), ""));
+    assert!(
+        r.err
+            .contains("--proxy-upstream NAME=https://other.example"),
+        "{}",
+        r.err
+    );
+    let r = l.run(&run("codex"));
+    assert!(
+        r.out
+            .contains(&format!("arg=openai_base_url=\"{url}/codex\"")),
+        "{}",
+        r.out
+    );
+    // The proxy runs, and is not used unless asked for.
+    let r = l.run_with(
+        &["claude"],
+        &[("ANTHROPIC_BASE_URL", "https://other.example")],
+    );
+    assert!(r.out.contains("base=https://other.example "), "{}", r.out);
+    assert!(!l.run(&["codex"]).out.contains("openai_base_url"));
+}
+
+/// An inspector that runs keeps its settings: asked for others, the agent is not run, so nothing
+/// is recorded in another folder, or with more than you asked for.
+#[cfg(unix)]
+#[test]
+fn other_settings_than_the_running_inspectors_are_refused() {
+    let mut l = Launch::new();
+    let own = l.i.at("own").display().to_string();
+    let r = l.first(
+        &[
+            "--data-dir",
+            &own,
+            "--proxy",
+            "--proxy-port",
+            &free_port().to_string(),
+            "claude",
+        ],
+        &[],
+    );
+    assert_eq!(r.code, Some(7), "{}", r.err);
+    assert!(l.i.at("own/inspector.log").exists() && !l.i.home_data().exists());
+    // The same again, and nothing said, are fine.
+    assert_eq!(l.run(&["--data-dir", &own, "claude"]).code, Some(7));
+    assert_eq!(l.run(&["claude"]).code, Some(7));
+    let elsewhere = l.i.at("start").display().to_string();
+    for (options, named) in [
+        (vec!["--data-dir", &elsewhere], "--data-dir"),
+        (vec!["--data-dir", "/not/there"], "--data-dir"),
+        (vec!["--raw-bodies-dir", &elsewhere], "--raw-bodies-dir"),
+        (vec!["--proxy", "--proxy-port", "1"], "--proxy-port"),
+        (vec!["--proxy", "--proxy-no-bodies"], "--proxy-no-bodies"),
+        (
+            vec!["--proxy", "--proxy-upstream", "gw=https://gw.example"],
+            "--proxy-upstream",
+        ),
+    ] {
+        let r = l.run(&[&options[..], &["claude"]].concat());
+        assert_eq!((r.code, r.out.as_str()), (Some(1), ""), "{options:?}");
+        assert!(
+            r.err.contains(&format!("other settings than {named}.")),
+            "{options:?}: {}",
+            r.err
+        );
+    }
+    let mut c =
+        l.i.command(&["--ui-port", &l.ui, "--otlp-port", "1", "claude"]);
+    let o = c
+        .env("PATH", l.i.at("bin"))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&o.stderr).contains("than --otlp-port."));
+}
+
+#[cfg(unix)]
+#[test]
+fn what_keeps_an_agent_from_running_is_told_and_nothing_is_left_running() {
+    let l = Launch::new();
+    // Neither a typo nor a missing agent starts an inspector.
+    let r = l.run(&["cluade"]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("no command \"cluade\""), "{}", r.err);
+    std::fs::remove_file(l.i.at("bin/codex")).unwrap();
+    let r = l.run(&["codex"]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("codex is not installed"), "{}", r.err);
+    assert!(!l.i.home_data().exists());
+
+    // Another program on either port.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let mut c =
+        l.i.command(&["--ui-port", &l.ui, "--otlp-port", &port, "claude"]);
+    let o = c
+        .env("PATH", l.i.at("bin"))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!((o.status.code(), o.stdout.len()), (Some(1), 0));
+    assert!(err.contains("did not start"), "{err}");
+    assert!(
+        err.contains(&format!("127.0.0.1:{port} (change it with --otlp-port)")),
+        "{err}"
+    );
+    assert!(TcpStream::connect(("127.0.0.1", l.port())).is_err());
+
+    let api = fake_api(vec![(200, json!({"hello": "world"})), (200, json!([]))]);
+    let port = api.base.rsplit(':').next().unwrap().to_string();
+    for (command, said) in [
+        ("claude", "another program answers"),
+        ("stop", "is not an inspector"),
+    ] {
+        let mut c = l.i.command(&["--ui-port", &port, command]);
+        let o = c
+            .env("PATH", l.i.at("bin"))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(err.contains(said), "{command}: {err}");
+    }
+    assert!(!l.i.at("opened").exists());
+}
+
+/// A program that can be found and not run: told, with the inspector there for the next try.
+#[cfg(unix)]
+#[test]
+fn an_agent_that_cannot_be_run_is_told() {
+    let mut l = Launch::new();
+    l.program("claude", "#!/not/there\n");
+    let r = l.first(&["claude"], &[]);
+    assert_eq!((r.code, r.out.as_str()), (Some(1), ""));
+    assert!(r.err.contains("cannot start"), "{}", r.err);
+    l.i.data("start/data", "here");
+    assert_eq!(l.run(&["stop"]).code, Some(0));
+    // Also when sessions were moved on the way: where they went, and what to change, is told.
+    let r = l.first(&["claude"], &[]);
+    assert_eq!(r.code, Some(1));
+    assert!(r.err.contains("ACTION NEEDED"), "{}", r.err);
+    let log = l.i.home_data().join("inspector.log");
+    assert!(r.err.contains(&log.display().to_string()), "{}", r.err);
+}
+
+/// Without a place for its sessions the inspector isn't started, and so neither is the agent.
+#[cfg(unix)]
+#[test]
+fn a_data_folder_or_log_that_cannot_be_written_is_told() {
+    let l = Launch::new();
+    std::fs::write(l.i.home_data(), "a file").unwrap();
+    let r = l.run(&["claude"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(1), ""));
+    assert!(r.err.contains("cannot create the data folder"), "{}", r.err);
+    std::fs::remove_file(l.i.home_data()).unwrap();
+    std::fs::create_dir_all(l.i.home_data().join("inspector.log")).unwrap();
+    let r = l.run(&["claude"]);
+    assert_eq!((r.code, r.out.as_str()), (Some(1), ""));
+    assert!(r.err.contains("cannot write"), "{}", r.err);
+    assert!(TcpStream::connect(("127.0.0.1", l.port())).is_err());
+}
+
+/// An inspector of another version can still run after an update: a stand-in for one.
+#[cfg(unix)]
+#[test]
+fn an_inspector_of_another_version_is_used_and_told() {
+    let l = Launch::new();
+    let info = |version: Value| {
+        json!({"version": version, "otlp_endpoint": "http://127.0.0.1:9", "pages": 1,
+            "env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:9"}, "codex": {}})
+    };
+    let run = |replies: Vec<(u16, Value)>, command: &str| {
+        let api = fake_api(replies);
+        let port = api.base.rsplit(':').next().unwrap().to_string();
+        let mut c = l.i.command(&["--ui-port", &port, command]);
+        let o = c
+            .env("PATH", l.i.at("bin"))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        (
+            o.status.code(),
+            String::from_utf8(o.stdout).unwrap(),
+            String::from_utf8(o.stderr).unwrap(),
+        )
+    };
+    let (code, out, err) = run(vec![(200, info(json!("0.0.1")))], "claude");
+    assert_eq!(code, Some(7));
+    assert!(out.contains("endpoint=http://127.0.0.1:9 "), "{out}");
+    assert!(err.contains("version 0.0.1"), "{err}");
+    // Up to alpha.9 it doesn't say its version, and can't be stopped by a request.
+    let (_, _, err) = run(vec![(200, info(Value::Null))], "claude");
+    assert!(err.contains("0.1.0-alpha.9 or earlier"), "{err}");
+    for (status, said) in [(404, "Press Ctrl+C"), (403, "refused to stop: 403")] {
+        let replies = vec![(200, info(Value::Null)), (status, json!(null))];
+        let (code, _, err) = run(replies, "stop");
+        assert_eq!(code, Some(1));
+        assert!(err.contains(said), "{status}: {err}");
+    }
+}
+
+/// Without a browser to start, the agent runs all the same.
+#[cfg(unix)]
+#[test]
+fn a_browser_that_cannot_be_started_is_told_and_stops_nothing() {
+    let mut l = Launch::new();
+    for b in ["open", "xdg-open"] {
+        std::fs::remove_file(l.i.at("bin").join(b)).unwrap();
+    }
+    let r = l.first(&["claude"], &[]);
+    assert_eq!(r.code, Some(7));
+    assert!(r.err.contains("Open the page yourself"), "{}", r.err);
+}
+
+/// Two agents started together share one inspector, whichever starts it.
+#[cfg(unix)]
+#[test]
+fn agents_started_at_the_same_time_share_one_inspector() {
+    let l = Launch::new();
+    let runs: Vec<_> = (0..4)
+        .map(|_| {
+            l.command(&["claude"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for r in runs {
+        let o = r.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(7), "{err}");
+    }
+    assert_eq!(l.run(&["stop"]).code, Some(0));
+    assert_eq!(l.run(&["stop"]).code, Some(1));
+}
+
+/// Closing the terminal hangs up on every program in it.
+#[cfg(unix)]
+#[test]
+fn the_inspector_in_the_background_survives_its_terminal() {
+    let mut l = Launch::new();
+    l.first(&["claude"], &[]);
+    let ps = Command::new("ps")
+        .args(["-axo", "pid=,pgid=,args="])
+        .output()
+        .unwrap();
+    let ps = String::from_utf8_lossy(&ps.stdout).to_string();
+    let program = l.i.program.display().to_string();
+    let line = ps.lines().find(|p| p.contains(&program)).expect("it runs");
+    let mut ids = line.split_whitespace();
+    let (pid, group) = (ids.next().unwrap(), ids.next().unwrap());
+    assert_eq!(pid, group, "it would get the agent's Ctrl+C");
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let r = l.run(&["claude"]);
+    assert_eq!(r.code, Some(7));
+    assert!(!r.err.contains("Starting"), "it ended: {}", r.err);
+}
+
+/// `stop` returns once everything is written, also what an agent was still sending.
+#[cfg(unix)]
+#[test]
+fn stop_waits_for_what_is_still_being_received() {
+    let mut l = Launch::new();
+    l.first(&["claude"], &[]);
+    let body = logs(vec![log_record("s", "api_request", 1, &[])]).to_string();
+    let mut sending = TcpStream::connect(("127.0.0.1", l.otlp.parse().unwrap())).unwrap();
+    let head = format!(
+        "POST /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+        l.otlp,
+        body.len()
+    );
+    sending.write_all(head.as_bytes()).unwrap();
+    // The server reads the body by now.
+    let mut raw = Vec::new();
+    read_head(&mut sending, &mut raw);
+    assert!(raw.starts_with(b"HTTP/1.1 100 "));
+    let mut stop = l.command(&["stop"]).spawn().unwrap();
+    let quiet = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < quiet {
+        assert!(stop.try_wait().unwrap().is_none(), "it did not wait");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    sending.write_all(body.as_bytes()).unwrap();
+    assert!(stop.wait().unwrap().success());
+    assert_eq!(file_lines(&l.i.home_data().join("events/s.jsonl")).len(), 1);
+}
+
+/// The notice about moved sessions is for you, not for a log file.
+#[cfg(unix)]
+#[test]
+fn a_move_of_local_sessions_is_told_where_the_agent_is_started() {
+    let mut l = Launch::new();
+    l.i.data("start/data", "here");
+    let r = l.first(&["claude"], &[]);
+    assert_eq!(r.code, Some(7));
+    assert!(r.err.contains("ACTION NEEDED"), "{}", r.err);
+    assert!(l.i.home_data().join("events/here.jsonl").exists());
+    // Told once: the next run finds it done.
+    assert!(!l.run(&["claude"]).err.contains("ACTION NEEDED"));
+}
+
+#[tokio::test]
+async fn only_a_program_on_this_computer_stops_the_inspector() {
+    let mut srv = Server::start();
+    let own = format!("http://127.0.0.1:{}", srv.ui);
+    for header in [
+        ("Origin", "https://evil.example"),
+        ("Origin", own.as_str()),
+        ("Sec-Fetch-Site", "cross-site"),
+        ("Host", "evil.example"),
+    ] {
+        let r = http(srv.ui, "POST", "/api/stop", &[header], b"");
+        assert_eq!(r.status, 403, "{header:?}");
+    }
+    assert_eq!(http(srv.ui, "GET", "/api/stop", &[], b"").status, 405);
+    assert_eq!(http(srv.ui, "GET", "/api/info", &[], b"").status, 200);
+    let b = logs(vec![log_record("s", "api_request", 1, &[])]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+    assert_eq!(http(srv.ui, "POST", "/api/stop", &[], b"").status, 200);
+    srv.wait_for_output("all events written to");
+    assert!(srv.child.take().unwrap().wait().unwrap().success());
+    assert_eq!(file_lines(&srv.events_file("s")).len(), 1);
+}

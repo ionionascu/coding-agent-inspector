@@ -18,15 +18,17 @@ The same download holds [**Session Compare**](#compare-sessions), for two to fou
 
 ## Quick start
 
-Download **SHA256SUMS** and the archive for your computer from the [Releases page](https://github.com/ionionascu/coding-agent-inspector/releases) into a new folder, `Downloads/inspector`. Then, on macOS or Linux:
+On a Mac with an Apple chip, or on Linux, with [Homebrew](https://brew.sh):
 
 ```sh
-tar -xzf ~/Downloads/inspector/coding-agent-inspector-*.tar.gz -C ~   # unpack into ~/coding-agent-inspector
-cd ~/coding-agent-inspector && ./coding-agent-inspector               # start it, then open http://127.0.0.1:7070
-~/coding-agent-inspector/claude-with-inspector.sh                     # in a second terminal, in your project
+brew install ionionascu/tap/coding-agent-inspector
+cd your-project
+coding-agent-inspector claude      # or: coding-agent-inspector codex
 ```
 
-Give Claude a prompt and its session appears in the page. For Codex, run `~/coding-agent-inspector/codex-with-inspector.sh` instead. Which archive to pick, checksum verification, Windows and building from source are in [Install](docs/install.md).
+This starts the inspector in the background, opens its page in your browser and runs Claude Code as usual. Give it a prompt and its session appears in the page. Arguments after `claude` or `codex` go to the agent. The inspector keeps running for your next session, until you run `coding-agent-inspector stop`.
+
+On Windows, or without Homebrew, [download a release](docs/install.md#download-a-release) and run the same commands with the program's full path. Building from source is in [Install](docs/install.md) too.
 
 ## Screenshots
 
@@ -62,10 +64,10 @@ Which model or agent handled a task better, and where did they part ways? `sessi
 It comes in the same download as the inspector and reads the sessions the inspector captured. In another terminal:
 
 ```sh
-cd ~/coding-agent-inspector && ./session-compare     # then open http://127.0.0.1:7071 and search for your sessions
+session-compare     # then open http://127.0.0.1:7071 and search for your sessions
 ```
 
-To ask questions, start it with your key: `INSPECTOR_ANTHROPIC_API_KEY=... ./session-compare`. Asking sends the captured content of the cells you ticked to the Anthropic API, billed to that key; nothing is sent until you ask. An answer can be wrong, so check it against the cells. These commands are for macOS and Linux: [Compare sessions](docs/compare.md) has the Windows ones, all options and how to read the page.
+To ask questions, start it with your key: `INSPECTOR_ANTHROPIC_API_KEY=... session-compare`. Asking sends the captured content of the cells you ticked to the Anthropic API, billed to that key; nothing is sent until you ask. An answer can be wrong, so check it against the cells. These commands are for macOS and Linux: [Compare sessions](docs/compare.md) has the Windows ones, all options and how to read the page.
 
 ## Why use it
 
@@ -79,7 +81,7 @@ The agents already export OpenTelemetry, and a collector with Grafana can chart 
 - **Ask what a command did.** Optional: with an Anthropic API key, the flow's **Explain** button asks Claude Haiku what a terminal command did and whether it looks harmful. See [Explain terminal commands](docs/configuration.md#explain-terminal-commands).
 - **Take a session elsewhere.** A script exports a session as a JSON timeline of its model calls, with each tool call's provenance, for another model to review or to compare runs. See [Export a session](docs/ui-guide.md#export-a-session).
 - **Record the calls themselves.** Optional: with `--proxy`, an agent sends its model calls through the inspector, which passes them on unchanged and keeps a copy. That adds Codex's request and response bodies, how a stream really ended, and agents with no telemetry. See [Proxy mode](docs/proxy.md).
-- **Nothing to set up.** An executable, a launcher script and a browser tab. No collector, database or dashboards.
+- **Nothing to set up.** One command and a browser tab. No collector, database or dashboards.
 
 ## Supported agents
 
@@ -89,7 +91,7 @@ The agents already export OpenTelemetry, and a collector with Grafana can chart 
 
 ## Privacy
 
-The inspector runs on your own computer and sends nothing anywhere; the agent still talks to its model provider as usual. Two optional features send something. With `--proxy`, the calls of an agent you point at it pass through the inspector on their way to that provider. And if you start it with an Anthropic API key and click **Explain** in the flow, it sends the commands you picked, with their output and context, to the Anthropic API. `session-compare` does the same with the cells you ask about ([what is sent](docs/compare.md#ask-a-claude-model)). By default it listens only on 127.0.0.1. Binding it to another address with `--host` exposes every captured session to that network. It stores what it receives in plain text under `data/`. The launchers capture full prompts, responses and tool arguments, and for Claude Code also the complete API request and response bodies, so **`data/` can contain source code, file paths and secrets**. Treat it as private and keep it out of issues and screenshots. Details are in [SECURITY.md](SECURITY.md).
+The inspector runs on your own computer and sends nothing anywhere; the agent still talks to its model provider as usual. Two optional features send something. With `--proxy`, the calls of an agent you point at it pass through the inspector on their way to that provider. And if you start it with an Anthropic API key and click **Explain** in the flow, it sends the commands you picked, with their output and context, to the Anthropic API. `session-compare` does the same with the cells you ask about ([what is sent](docs/compare.md#ask-a-claude-model)). By default it listens only on 127.0.0.1. Binding it to another address with `--host` exposes every captured session to that network. It stores what it receives in plain text in `.coding-agent-inspector` in your home folder, unless you [name another folder](docs/configuration.md#data-folder). `coding-agent-inspector claude` and `codex`, and the launchers, capture full prompts, responses and tool arguments, and for Claude Code also the complete API request and response bodies, so **that folder can contain source code, file paths and secrets**. Treat it as private and keep it out of issues and screenshots. Details are in [SECURITY.md](SECURITY.md).
 
 ## Documentation
 

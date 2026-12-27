@@ -18,11 +18,12 @@ When the inspector was started with `INSPECTOR_ANTHROPIC_API_KEY`, each click on
 
 ## What it stores
 
-The launchers turn on full capture for the agent process they start: your prompts, the model's responses, tool arguments and output and, for Claude Code, the complete API request and response bodies. These can contain source code, file paths, shell commands, environment variables, tokens and other credentials from the session. The inspector stores all of it in plain text, in `.coding-agent-inspector` in your home folder or the folder you name with `--data-dir`:
+`coding-agent-inspector claude` and `codex`, and the launchers, turn on full capture for the agent process they start: your prompts, the model's responses, tool arguments and output and, for Claude Code, the complete API request and response bodies. These can contain source code, file paths, shell commands, environment variables, tokens and other credentials from the session. The inspector stores all of it in plain text, in `.coding-agent-inspector` in your home folder or the folder you name with `--data-dir`:
 
 - `events/<session-id>.jsonl` holds every received event, one JSON line each. The app loads these files when it starts.
 - `raw-bodies/` holds the raw API request and response files written by Claude Code (file mode).
 - `proxy-bodies/` holds the bodies of the calls recorded with `--proxy`. API keys, tokens, cookies and account ids sent in headers are never stored, and URLs are stored without the values in their query, except `beta` and `api-version`. The bodies themselves are stored whole and can contain secrets. `--proxy-no-bodies` stores no bodies and nothing that was said.
+- `inspector.log` holds what an inspector in the background printed since it started: its addresses, folders and warnings, no captured content.
 
 Started without `--data-dir` and `--raw-bodies-dir`, the inspector also moves what earlier versions kept in a local `data` folder there, and deletes that folder ([Sessions from earlier versions](docs/configuration.md#sessions-from-earlier-versions)). Treat the data folder as private:
 
@@ -33,10 +34,15 @@ Started without `--data-dir` and `--raw-bodies-dir`, the inspector also moves wh
 
 To clear the data, stop the app and delete the contents of the data folder. Deleting while it runs also works, but the page still shows the old data until you restart.
 
+## Running in the background
+
+`coding-agent-inspector claude` and `codex` leave the inspector running after the agent ends and after you close the terminal, with its ports open, until you run `coding-agent-inspector stop` or shut down the computer. The agent they start doesn't get `INSPECTOR_ANTHROPIC_API_KEY`.
+
 ## Network exposure
 
 Keep the default loopback bindings. Both ports listen on 127.0.0.1 and accept only `Host: 127.0.0.1`, `localhost` or `[::1]` (add others with `--allow-host`). Anyone who can reach the ports can read every captured session, so binding to another address (`--host`) exposes them to that network.
 
+- `POST /api/stop`, which `coding-agent-inspector stop` uses, takes requests from this computer only, also with `--host`, and none that a browser marks (`Origin` or `Sec-Fetch-Site`), so no web page can stop the inspector. Any program on the computer can, the agents you monitor included. What happens while it is stopped is not recorded.
 - The WebSocket accepts only the inspector's own page as `Origin`.
 - `POST /api/explain`, which spends the API key, accepts only JSON with the inspector's own page as `Origin`, which keeps other web pages out. `Origin` is no password: any program on the computer that can reach the port, the agents you monitor included, can send it, and so can ask for explanations billed to the key. What it can ask is limited. The server writes the whole prompt from stored events. A request names events of one session, each command's events must be of one call of a terminal tool (no file read or edit, subagent or MCP tool), and it carries no text (only event ids, each command's outcome as a fixed word, and numbers). One request to the inspector asks at most 8 questions (the parts of a block too long for one), and at most 4 questions run at once.
 - The proxy (`--proxy`, port 4320) listens on 127.0.0.1 only, also with `--host`, with the same `Host` check. It refuses requests a browser marks as its own (`Origin` or `Sec-Fetch-Site`), so a web page can't use it, and it never adds a credential: a call works only with the key its sender has. Any program on the computer can send calls through it, which are then recorded as a session.

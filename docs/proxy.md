@@ -47,7 +47,16 @@ The proxy reads three APIs: Anthropic Messages, OpenAI Responses (over HTTP and 
 
 ### Claude Code and Codex
 
-Set `INSPECTOR_PROXY=1` for a launcher. It keeps the telemetry on too, which is what you want: [the two are joined](#with-telemetry).
+Put `--proxy` before the agent. This starts the inspector with the proxy, and the agent with its model calls sent through it ([One command](configuration.md#one-command)):
+
+```sh
+coding-agent-inspector --proxy claude
+coding-agent-inspector --proxy codex
+```
+
+If an inspector already runs without the proxy, stop it first with `coding-agent-inspector stop`.
+
+With the launchers, set `INSPECTOR_PROXY=1`. Either way the telemetry stays on too, which is what you want: [the two are joined](#with-telemetry).
 
 ```sh
 INSPECTOR_PROXY=1 ./claude-with-inspector.sh
@@ -65,7 +74,7 @@ codex -c 'openai_base_url="http://127.0.0.1:4320/codex"'         # Codex
 
 A value in the `env` block of Claude Code's `settings.json` wins over the shell and the launcher. Codex reads `openai_base_url` from your user configuration or `-c`, and ignores it in a project's.
 
-When the inspector is not running, an agent set up this way can't reach its model. Prefer the launcher over a permanent setting.
+When the inspector is not running, an agent set up this way can't reach its model. Prefer `--proxy` with one command, or the launcher, over a permanent setting.
 
 ### SDKs and your own agents
 

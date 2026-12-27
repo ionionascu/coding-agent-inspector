@@ -19,7 +19,7 @@ CI runs three more, which matter only when a change touches what they cover:
 
 - **A launcher:** `shellcheck claude-with-inspector.sh codex-with-inspector.sh`. Keep an agent's `.sh` and `.cmd` launchers alike.
 - **A dependency:** CI builds the third-party notices with `cargo about`, which fails unless every dependency's license is one that [`about.toml`](about.toml) accepts. Add a dependency only when the standard library and the crates already used don't do it, and say in `Cargo.toml` why it is there. The pages and scripts take none: they are plain HTML, CSS and JavaScript, with no packages and no build step.
-- **Release packaging** ([`.github/release/`](.github/release), the workflows): `bash tests/release/macos.sh`, on macOS.
+- **Release packaging** ([`.github/release/`](.github/release), the workflows): `bash tests/release/macos.sh`, on macOS, and `python3 tests/release/homebrew.py`.
 
 ## Teach the inspector a command
 

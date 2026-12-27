@@ -1,3 +1,4 @@
+mod launch;
 #[cfg(test)]
 mod test_util;
 
@@ -5,7 +6,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, Path as AxPath, Query, State, WebSocketUpgrade, ws::Message,
+        ConnectInfo, DefaultBodyLimit, Path as AxPath, Query, State, WebSocketUpgrade, ws::Message,
         ws::WebSocket,
     },
     http::{HeaderMap, StatusCode, header},
@@ -13,7 +14,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use coding_agent_inspector::bodies::{
     BodyErr, Dirs, confine, full_payload, incoming_candidate, load_body, read_body_file,
     stored_candidate,
@@ -43,8 +44,17 @@ const CODEX_JS: &str = include_str!("../assets/codex.js");
 const FLOW_JS: &str = include_str!("../assets/flow.js");
 const PROXY_JS: &str = include_str!("../assets/proxy.js");
 
+const AGENTS_HELP: &str = "\
+Run an agent and watch it:
+  coding-agent-inspector [OPTIONS] claude [CLAUDE'S ARGUMENTS]
+  coding-agent-inspector [OPTIONS] codex [CODEX'S ARGUMENTS]
+
+This starts the inspector in the background unless one runs, opens its page and runs the agent.
+With --proxy, the agent's model calls go through the proxy. Without a command, the inspector runs
+in this terminal until Ctrl+C.";
+
 #[derive(Parser, Debug)]
-#[command(version, about)]
+#[command(version, about, disable_help_subcommand = true, after_help = AGENTS_HELP)]
 struct Args {
     /// Address to bind both servers to.
     #[arg(long, default_value = "127.0.0.1")]
@@ -98,6 +108,14 @@ struct Args {
     /// timing.
     #[arg(long)]
     proxy_no_bodies: bool,
+    /// With claude or codex: don't open the page in the browser.
+    #[arg(long)]
+    no_open: bool,
+    /// Run as the inspector that `claude` or `codex` starts in the background.
+    #[arg(long, hide = true)]
+    background: bool,
+    #[command(subcommand)]
+    command: Option<launch::Cmd>,
 }
 
 struct AppState {
@@ -118,6 +136,10 @@ struct AppState {
     prov_bodies: ProvBodies,
     /// The proxy, when it runs.
     proxy: Option<ProxyState>,
+    /// What to change after sessions were moved at this start (see `moved_notice`).
+    notice: Option<String>,
+    /// Asks the inspector to stop, as Ctrl+C does.
+    stop: tokio::sync::Notify,
 }
 
 struct ProxyState {
@@ -149,7 +171,14 @@ type St = State<Arc<AppState>>;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if let Some(cmd) = &args.command {
+        std::process::exit(launch::main(&args, &matches, cmd).await);
+    }
+    if args.background {
+        launch::outlive_terminal()?;
+    }
     if args.provenance_stdin {
         let mut input = String::new();
         std::io::stdin().read_to_string(&mut input)?;
@@ -174,11 +203,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // one stops here and moves nothing from under it.
     let ui_addr: SocketAddr = format!("{}:{}", args.host, args.ui_port).parse()?;
     let otlp_addr: SocketAddr = format!("{}:{}", args.host, args.otlp_port).parse()?;
-    let ui_listener = tokio::net::TcpListener::bind(ui_addr).await?;
-    let otlp_listener = tokio::net::TcpListener::bind(otlp_addr).await?;
+    let ui_listener = listen(ui_addr, "--ui-port").await?;
+    let otlp_listener = listen(otlp_addr, "--otlp-port").await?;
     // Never on another address, whatever --host says: it passes on whatever key it is sent.
     let relay_listener = if args.proxy {
-        Some(tokio::net::TcpListener::bind(("127.0.0.1", args.proxy_port)).await?)
+        Some(listen(([127, 0, 0, 1], args.proxy_port).into(), "--proxy-port").await?)
     } else {
         None
     };
@@ -202,6 +231,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&raw_dir)?;
     // Canonical, so containment checks compare real paths.
     let raw_dir = raw_dir.canonicalize()?;
+    if args.background {
+        // Every path is whole by now. It must not keep the project it was started in busy.
+        std::env::set_current_dir(&data_dir)?;
+    }
+    let notice = (!moved_from.is_empty()).then(|| moved_notice(&moved_from, &data_dir, &raw_dir));
     let store = Store::open(data_dir.join("events"))?;
     let dirs = Dirs::new(raw_dir.clone(), &data_dir);
     let proxy = if args.proxy {
@@ -216,7 +250,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let otlp_endpoint = format!("http://{}:{}", args.host, args.otlp_port);
+    let otlp_endpoint = format!("http://{}:{}", reachable(&args.host), args.otlp_port);
     let ui_hosts = Arc::new(allowed_hosts(&args, args.ui_port));
     let otlp_hosts = Arc::new(allowed_hosts(&args, args.otlp_port));
     let ui_origins = ui_hosts.iter().map(|h| format!("http://{h}")).collect();
@@ -231,6 +265,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         provenance: provenance::Cache::default(),
         prov_bodies: ProvBodies::default(),
         proxy,
+        notice,
+        stop: tokio::sync::Notify::new(),
     });
 
     let ui = Router::new()
@@ -277,6 +313,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/info", get(info))
         .route("/api/provenance", get(provenance_handler))
         .route("/api/explain", post(explain_handler))
+        .route("/api/stop", post(stop_handler))
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(ui_hosts, check_host));
 
@@ -358,8 +395,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!();
     }
     // Last, where it is seen.
-    if !moved_from.is_empty() {
-        println!("{}", moved_notice(&moved_from, &data_dir, &raw_dir));
+    if let Some(notice) = &state.notice {
+        println!("{notice}");
     }
 
     // The OTLP server shuts down gracefully so in-flight requests (which wait for their disk
@@ -384,13 +421,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .await
     });
-    let mut ui_task = tokio::spawn(axum::serve(ui_listener, ui).into_future());
+    let mut ui_task = tokio::spawn(
+        axum::serve(
+            ui_listener,
+            ui.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .into_future(),
+    );
 
     let outcome: Result<(), Box<dyn std::error::Error>> = tokio::select! {
         r = &mut ui_task => Err(format!("web UI server stopped: {r:?}").into()),
         r = &mut otlp_task => Err(format!("OTLP server stopped: {r:?}").into()),
         r = &mut relay_task => Err(format!("proxy stopped: {r:?}").into()),
         _ = tokio::signal::ctrl_c() => Ok(()),
+        () = state.stop.notified() => Ok(()),
     };
 
     println!("shutting down: finishing in-flight OTLP requests and pending writes…");
@@ -419,14 +463,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("warning: OTLP requests still running after 10s; stopping anyway");
         otlp_task.abort();
     }
-    ui_task.abort();
     // Finishes every queued write; nothing new can be queued after this.
     tokio::task::spawn_blocking(move || store.shutdown()).await?;
+    // Last: `coding-agent-inspector stop` takes the free port as the sign that all is written.
+    ui_task.abort();
     println!(
         "all events written to {}",
         data_dir.join("events").display()
     );
     outcome
+}
+
+/// The host a program on this computer reaches a server bound to `host` at: "every address" is not
+/// one to ask for, and `web::allowed_hosts` refuses it.
+fn reachable(host: &str) -> &str {
+    match host {
+        "0.0.0.0" => "127.0.0.1",
+        "[::]" => "[::1]",
+        host => host,
+    }
+}
+
+async fn listen(addr: SocketAddr, option: &str) -> Result<tokio::net::TcpListener, String> {
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("cannot listen on {addr} (change it with {option}): {e}"))
 }
 
 /// Moves the sessions earlier versions left in a local data folder into `into`, and says so.
@@ -483,7 +544,8 @@ fn moved_notice(from: &[PathBuf], data_dir: &Path, raw_dir: &Path) -> String {
          replace it with this line (settings.json; for a shell, see the export line above):\n\n    \
          \"{RAW_BODIES_VAR}\": {value}\n\n\
          Then restart Claude Code. Until you do, its requests show here without their content.\n\
-         There is nothing to change if you only use this version's claude-with-inspector launcher.\n\
+         There is nothing to change if you only run \"coding-agent-inspector claude\", or this version's\n\
+         claude-with-inspector launcher.\n\
          {rule}",
         data_dir::shown(data_dir),
         list(Path::to_path_buf),
@@ -575,6 +637,11 @@ async fn info(State(st): St) -> Json<Value> {
         .map(|(k, v)| (k.to_string(), Value::String(v)))
         .collect();
     Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        // How many pages show it, so `coding-agent-inspector claude` opens no second one.
+        "pages": st.store.tx.receiver_count(),
+        "notice": st.notice,
         "otlp_endpoint": st.otlp_endpoint,
         "data_dir": data_dir::shown(&st.data_dir),
         "raw_dir": st.dirs.raw,
@@ -588,6 +655,28 @@ async fn info(State(st): St) -> Json<Value> {
             "sinks": provenance::RULES.sink_names(),
         },
     }))
+}
+
+/// Stops the inspector as Ctrl+C does, for `coding-agent-inspector stop`.
+async fn stop_handler(
+    State(st): St,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !may_stop(peer, &headers) {
+        eprintln!("refused to stop for {peer}");
+        return (StatusCode::FORBIDDEN, "only a program on this computer may").into_response();
+    }
+    st.stop.notify_one();
+    "stopping".into_response()
+}
+
+/// Only a program on this computer may stop the inspector: no web page, which a browser marks, and
+/// nobody else on a network that --host opened it to.
+fn may_stop(peer: SocketAddr, headers: &HeaderMap) -> bool {
+    peer.ip().to_canonical().is_loopback()
+        && !headers.contains_key(header::ORIGIN)
+        && !headers.contains_key("sec-fetch-site")
 }
 
 /// What a stored request body adds to its conversation, or what a response body says, for the flow's
@@ -1192,6 +1281,25 @@ mod tests {
         let mut v: Vec<String> = allowed_hosts(&args(extra), port).into_iter().collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn only_a_program_on_this_computer_may_stop_it() {
+        let from = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 5);
+        let none = HeaderMap::new();
+        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(may_stop(from(ip), &none), "{ip}");
+        }
+        for ip in ["192.168.1.9", "::ffff:192.168.1.9", "fe80::1"] {
+            assert!(!may_stop(from(ip), &none), "{ip}");
+        }
+        for mark in [
+            header::ORIGIN,
+            header::HeaderName::from_static("sec-fetch-site"),
+        ] {
+            let marked = headers(&[(mark, "http://127.0.0.1:7070")]);
+            assert!(!may_stop(from("127.0.0.1"), &marked));
+        }
     }
 
     #[test]
