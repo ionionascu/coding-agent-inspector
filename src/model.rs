@@ -482,7 +482,9 @@ fn task_notices(msgs: &[Value]) -> Vec<Value> {
 /// and `task_id`. The task id is what a TaskStop call names, and only the launch's result tells
 /// it. Seen in Claude Code 2.1.340 as a line of the result: "Command running in background with
 /// ID: <id>." (run_in_background), "Command did not complete … moved to the background (ID: <id>)."
-/// (a command that outran its timeout) and "Monitor started (task <id>, …". Only a successful
+/// (a command that outran its timeout) and "Monitor started (task <id>, …". Claude Code 2.1.358
+/// also has "Command was moved to the background (ID: <id>)" (so that a message of yours reaches the
+/// agent) and "Command was manually backgrounded by user with ID: <id>." (Ctrl+B). Only a successful
 /// tool result counts, and only its first such line: output quoting one mid-line is not a launch.
 fn task_launches(msgs: &[Value]) -> Vec<Value> {
     let mut out = vec![];
@@ -565,6 +567,9 @@ fn launched_task(line: &str) -> Option<&str> {
     const MOVED: &str = "moved to the background (ID: ";
     let line = line.trim_start();
     let rest = if let Some(r) = line.strip_prefix("Command running in background with ID: ") {
+        r
+    } else if let Some(r) = line.strip_prefix("Command was manually backgrounded by user with ID: ")
+    {
         r
     } else if let Some(r) = line.strip_prefix("Monitor started (task ") {
         r
@@ -1582,6 +1587,11 @@ mod tests {
                      background (ID: bk4o8ooiz). Output is being written to: /tmp/tasks/bk4o8ooiz.output.";
         let monitor =
             "Monitor started (task b921a16kw, expires in 5m unless the source ends first).";
+        // Moved by a message of yours, and by Ctrl+B (wordings of Claude Code 2.1.358).
+        let message = "Command was moved to the background (ID: bmsg1) after running for 12s so that \
+                       a message that arrived while it was running can reach you.";
+        let pressed = "building\nCommand was manually backgrounded by user with ID: bkey1. Output is \
+                       being written to: /tmp/tasks/bkey1.output.";
         let s = summarize(
             "api_request_body",
             request(json!([
@@ -1590,6 +1600,8 @@ mod tests {
                     {"type": "tool_result", "tool_use_id": "tu2", "content": [{"type": "text", "text": moved}]},
                     {"type": "tool_result", "tool_use_id": "tu3", "content": monitor, "is_error": false},
                     {"type": "tool_result", "tool_use_id": "tu4", "content": "ok"},
+                    {"type": "tool_result", "tool_use_id": "tu5", "content": message},
+                    {"type": "tool_result", "tool_use_id": "tu6", "content": pressed},
                 ]},
             ])),
         );
@@ -1599,6 +1611,8 @@ mod tests {
                 {"tool_use_id": "tu1", "task_id": "bryogxufp"},
                 {"tool_use_id": "tu2", "task_id": "bk4o8ooiz"},
                 {"tool_use_id": "tu3", "task_id": "b921a16kw"},
+                {"tool_use_id": "tu5", "task_id": "bmsg1"},
+                {"tool_use_id": "tu6", "task_id": "bkey1"},
             ])
         );
     }
@@ -1621,6 +1635,8 @@ mod tests {
                     {"type": "tool_result", "tool_use_id": "", "content": bg},
                     {"type": "tool_result", "tool_use_id": "t4", "content": "Command moved along (ID: b2)"},
                     {"type": "tool_result", "tool_use_id": "t5", "content": 42},
+                    // Refused because the same command still runs there (Claude Code 2.1.358).
+                    {"type": "tool_result", "tool_use_id": "t7", "content": "Not started: this same command, in this directory, was moved to the background (ID: b4)"},
                 ]},
             ])),
         );

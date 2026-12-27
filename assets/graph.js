@@ -322,12 +322,13 @@ const Graph = (() => {
 
   // ------------------------------------------------------------ background tasks
   // Some tool calls start work that goes on after the call returns: Monitor always, a terminal
-  // command with run_in_background. The call's result only says the task started. When the task
-  // ends, Claude Code hands the agent a <task-notification> naming the call's tool_use_id. It logs
-  // it as a user_prompt when the notification starts a turn of its own. One that arrives while the
-  // agent is working reaches it only in its next request, and only the request body tells: the
-  // server lists it in the body's summary (task_notices; seen in Claude Code 2.1.339). A Monitor
-  // may also notify while it still runs (one per event it streams).
+  // command with run_in_background, or one moved to the background while it ran. The call's
+  // result only says the task started. When the task ends, Claude Code hands the agent a
+  // <task-notification> naming the call's tool_use_id. It logs it as a user_prompt when the
+  // notification starts a turn of its own. One that arrives while the agent is working reaches it
+  // only in its next request, and only the request body tells: the server lists it in the body's
+  // summary (task_notices; seen in Claude Code 2.1.339). A Monitor may also notify while it still
+  // runs (one per event it streams).
 
   // Whether a notification's status says the task is over (completed, failed, killed …).
   const endStatus = status => !!status && !/^(running|pending|queued|started|in[_ ]progress)$/i.test(status);
@@ -1045,6 +1046,10 @@ const Graph = (() => {
     // is the agent's only background task running then; with several, which one is unknown.
     const ongoing = c => c && !AGENT_TOOLS.has(c.name) && !c.notices?.some(x => x.end);
     const launchIds = new Set(taskOf.values());
+    // A command moved to the background while it ran (at its timeout, by a message of yours or by
+    // Ctrl+B) did not ask for it, and its call is logged as a plain success (seen in Claude Code
+    // 2.1.358): only the launch its result names tells.
+    const moved = c => GROUP_OF.get(c.name)?.key === 'tool:terminal' && launchIds.has(c.id);
     for (const s of calls.values()) {
       if (s.name !== 'TaskStop' || !truthy(s.result?.attrs?.success)) continue;
       const tid = inputField(s, 'task_id');
@@ -1070,7 +1075,7 @@ const Graph = (() => {
       // active or, for a Monitor, until its own timeout has passed. A notification also settles a
       // call whose launch result was never logged.
       c.end = c.notices?.find(x => x.end) || null;
-      c.bg = !c.rejected && (!!c.notices || (!!c.result && c.ok && launchedInBackground(c)));
+      c.bg = !c.rejected && (!!c.notices || (!!c.result && c.ok && (launchedInBackground(c) || moved(c))));
       if (c.bg && c.end) c.ok = c.ok !== false && (c.end.stopped || /^completed$/i.test(c.end.status));
       else if (c.bg && c.ok !== false) c.bgRunning = sessionActive || (!exited && c.name === 'Monitor' && monitorLasts(c));
       if (c.name === 'SendMessage') { sendCalls.push(c); continue; }
