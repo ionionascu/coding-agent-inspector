@@ -877,13 +877,14 @@ const Graph = (() => {
       }
       switch (e.name) {
         case 'user_prompt': {
-          // A background task's notification is not a prompt of yours: it belongs to the tool call
-          // that started the task (Agent calls keep theirs: their subagent tells how they end).
+          // A background task's notification belongs to the tool call that started the task (an
+          // Agent call takes none: its subagent tells how it ends).
           const tn = taskNotice(a.prompt ?? a.prompt_text), tc = tn?.toolUseId && calls.get(tn.toolUseId);
-          if (tc && !AGENT_TOOLS.has(tc.name)) { (tc.notices ||= []).push({ ...tn, e }); break; }
-          // Nor is a message from another agent: a subagent's hand-back rides on its result arrow,
-          // a SendMessage on its sender's message arrow.
-          if (agentMessage(a.prompt ?? a.prompt_text)) break;
+          if (tc && !AGENT_TOOLS.has(tc.name)) (tc.notices ||= []).push({ ...tn, e });
+          // Only a prompt of yours comes from You. Claude Code logs a notification, also a
+          // subagent's end, as a user_prompt (seen in Claude Code 2.1.358). A message from another
+          // agent rides on its own arrow: a hand-back on its result, a SendMessage on its sender's.
+          if (!yourPrompt(e)) break;
           const u = node(USER, () => ({ kind: 'user' }));
           u.first = Math.min(u.first, e.ts_ms);
           u.list.push(e);

@@ -292,9 +292,10 @@ test('a Monitor runs in the background from its call until its notification ends
   assert.equal(term().sub2, '');
   assert.equal(g.edges.get('user>main').n, 1);
   assert.equal(g.nodes.get('user').list.length, 1);
-  // Only a notification that came was counted: one with no tool call it names stays a prompt.
+  // Nor is a notification that names no tool call of the session: it ends no task, and is no prompt.
   g = graph([...started, notify('elsewhere', T(9))]);
-  assert.equal(g.edges.get('user>main').n, 2);
+  assert.equal(g.edges.get('user>main').n, 1);
+  assert.equal(up().bg, 1);
 });
 
 // A request body whose summary lists the notifications it hands the agent (task_notices), as the
@@ -552,12 +553,25 @@ test('after /clear nothing of the cleared session runs, though its last event is
   assert.match(graph([...events, exitCmd(T(6), 'clear')]).edges.get('tool:terminal>main').title, /Bash \(background task, no end notification seen\)/);
 });
 
-test('an Agent call keeps its task notification as a prompt: its subagent tells how it ends', () => {
-  const g = graph([log('tool_result', { tool_use_id: 'ag1', tool_name: 'Agent', success: 'true',
-    tool_input: '{"description":"count","prompt":"count files","run_in_background":true}' }, { ts: T(1) }),
-  notify('ag1', T(9), 'completed', 'Agent "count" finished')]);
+test('a subagent\'s task notification is not a prompt of yours, and ends no terminal task', () => {
+  // Reported: one prompt that started three subagents read "4 prompts" on the You icon. Claude
+  // Code logs each subagent's end as a user_prompt holding a task notification.
+  const agent = (tu, ts) => log('tool_result', { tool_use_id: tu, tool_name: 'Agent', success: 'true',
+    tool_input: '{"description":"count","prompt":"count files","run_in_background":true}' }, { ts });
+  const ends = [notify('ag1', T(9), 'completed', 'Agent "count" finished'), notify('ag2', T(10), 'failed'), notify('ag3', T(11))];
+  const g = graph([log('user_prompt', { 'prompt.id': 'p1', prompt: 'count the files, three ways' }, { ts: T(0) }),
+    agent('ag1', T(1)), agent('ag2', T(1)), agent('ag3', T(1)), ...ends,
+    // Nor is the task a subagent was given, logged as its own prompt.
+    log('user_prompt', { 'prompt.id': 'p2', agent_id: X, prompt: 'count files' }, { ts: T(2) })]);
   assert.equal(g.edges.get('user>main').n, 1);
+  assert.equal(g.edges.get('user>main').l1, '1 prompt');
+  assert.equal(g.nodes.get('user').sub, '1 prompt');
+  same(g.nodes.get('user').list.map(e => e.attrs['prompt.id']), ['p1']);
   assert.equal(g.edges.has('main>tool:terminal'), false);
+  // Without a prompt of yours logged, the notifications draw no You icon.
+  const none = graph([agent('ag1', T(1)), ...ends]);
+  assert.equal(none.nodes.has('user'), false);
+  assert.equal(none.edges.has('user>main'), false);
 });
 
 test('a background flag cut off in the browser is read from the full stored event', async () => {

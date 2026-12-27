@@ -1455,6 +1455,47 @@ test('a subagent\'s hand-back shows as its result, not as your prompt or an acti
   assert.deepEqual(page.errors, []);
 });
 
+test('a subagent\'s task notification is not counted as a prompt of yours, live, in the session line and on the You icon', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now(), sid = 'sess-notified', X = 'a7777777777777777';
+  const opus = { model: 'claude-opus-5-5', query_source: 'repl_main_thread' };
+  await post(
+    rec(sid, 'user_prompt', now - 30000, { prompt: 'Review the crate' }),
+    rec(sid, 'api_request', now - 28000, { request_id: 'n1', duration_ms: 1500, ...opus }),
+    rec(sid, 'tool_decision', now - 27500, { tool_use_id: 'ag1', request_id: 'n1', tool_name: 'Agent', decision: 'accept', source: 'config',
+      tool_input: '{"subagent_type":"general-purpose","description":"Review","prompt":"Review src","run_in_background":true}' }),
+    rec(sid, 'tool_result', now - 27400, { tool_use_id: 'ag1', request_id: 'n1', tool_name: 'Agent', success: 'true', duration_ms: 100 }),
+    rec(sid, 'api_request', now - 25000, { request_id: 'x1', duration_ms: 1000, agent_id: X, model: 'claude-opus-5-5', query_source: 'agent:builtin:general-purpose' }),
+  );
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  // The list shows the 20 most recent sessions: filter for this one.
+  const filter = q => page.evaluate(`(() => { const q = document.getElementById('q'); q.value = ${JSON.stringify(q)}; q.dispatchEvent(new Event('input')); })()`);
+  await waitFor(`!!document.getElementById('q')`, 'the list');
+  await filter(sid);
+  const prompts = `${rows(sid)}.querySelector('.s-totals span').textContent`;
+  const totals = `${rows(sid)}?.querySelector('.s-totals').textContent`;
+  await waitFor(`/2 calls/.test(${totals})`, 'the session');
+  assert.equal(await page.evaluate(prompts), '1 prompts');
+
+  // The subagent ends: Claude Code logs its notification as a user_prompt, which starts a turn.
+  await post(
+    rec(sid, 'subagent_completed', now - 24000, { agent_id: X, agent_type: 'general-purpose', duration_ms: 3500 }),
+    rec(sid, 'user_prompt', now - 23000, { prompt: '<task-notification>\n<task-id>t1</task-id>\n<tool-use-id>ag1</tool-use-id>\n<status>completed</status>\n<summary>Agent "Review" finished</summary>\n</task-notification>' }),
+    rec(sid, 'api_request', now - 21000, { request_id: 'n2', duration_ms: 1000, ...opus }),
+  );
+  // The batch that holds it has arrived (its model call is counted), and the prompt count stays.
+  await waitFor(`/3 calls/.test(${totals})`, 'the call after the notification');
+  assert.equal(await page.evaluate(prompts), '1 prompts');
+  await filter('');
+
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
+  await waitFor(`location.hash === '#/graph/${sid}' && !!document.querySelector('#gNodes > g[data-key="agent:${X}"]')`, 'the graph');
+  assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('#gNodes > g[data-key="user"] text')].map(t => t.textContent)`), ['You', '1 prompt']);
+  // The prompt arrow's label counts the same.
+  const labels = await page.evaluate(`[...document.querySelectorAll('#gLabels tspan.l1')].map(t => t.textContent).filter(t => /prompt/.test(t))`);
+  assert.deepEqual(labels, ['1 prompt']);
+  assert.deepEqual(page.errors, []);
+});
+
 test('a click on a thinking block shows what its calls sent and got in a note beside the flow, live', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const now = Date.now() - 60000, sid = 'sess-call-note', opus = { model: 'claude-opus-5-5', query_source: 'repl_main_thread' };
   const long = 'A line of the file the tool read, long enough to wrap. '.repeat(120), messages = [{ role: 'user', content: 'Read <b>it</b>' }];
