@@ -250,6 +250,13 @@ async fn running_inspector(
     }
 }
 
+/// The log of a new start, emptied: each start tells its own story, and nothing grows for good.
+fn open_log(path: &Path) -> std::io::Result<fs::File> {
+    // Emptied by an open of its own: Windows lets nobody shorten a file that is open to append.
+    fs::write(path, "")?;
+    OpenOptions::new().append(true).open(path)
+}
+
 /// An inspector started here, which goes on without this process.
 struct Background {
     child: Child,
@@ -266,13 +273,7 @@ impl Background {
             .map_err(|e| format!("cannot create the data folder {}: {e}", dir.display()))?;
         let log = dir.join(LOG);
         let cannot = |e| format!("cannot write {}: {e}", log.display());
-        // Emptied, not replaced: each start tells its own story, and nothing grows for good.
-        let out = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .and_then(|f| f.set_len(0).map(|()| f))
-            .map_err(cannot)?;
+        let out = open_log(&log).map_err(cannot)?;
         let program = std::env::current_exe()
             .map_err(|e| format!("cannot tell where this program is: {e}"))?;
         let mut command = Command::new(&program);
@@ -596,6 +597,24 @@ mod tests {
 
     fn args(extra: &[&str]) -> Args {
         Args::parse_from(std::iter::once("x").chain(extra.iter().copied()))
+    }
+
+    /// Seen on Windows only: a log opened to append could not be emptied, so nothing started.
+    #[test]
+    fn each_start_empties_the_log_and_both_outputs_add_to_it() {
+        use std::io::Write;
+        let dir = TempDir::new();
+        let log = dir.path().join(LOG);
+        for start in ["first", "second"] {
+            let mut out = open_log(&log).unwrap();
+            let mut err = out.try_clone().unwrap();
+            writeln!(out, "{start}").unwrap();
+            writeln!(err, "warning").unwrap();
+            writeln!(out, "end").unwrap();
+            let said = fs::read_to_string(&log).unwrap();
+            assert_eq!(said, format!("{start}\nwarning\nend\n"));
+        }
+        assert!(open_log(dir.path()).is_err());
     }
 
     #[test]
