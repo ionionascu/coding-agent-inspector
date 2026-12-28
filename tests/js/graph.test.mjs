@@ -409,6 +409,28 @@ test('a TaskStop ends the task whose id the launch result named, and only that o
   same(tasks(q).filter(t => t[0] !== 'g1'), [['b1', null, true, true], ['b2', 'stopped', true, false]]);
 });
 
+test('regression: a command moved to the background while it ran shows as running there until it ends', () => {
+  // Claude Code moves a command to the background at its timeout, when you send a message or when you
+  // press Ctrl+B. Its input asks for nothing and its call is logged as a plain success (seen in Claude
+  // Code 2.1.358): only the result in the next request's body says that it went on.
+  const moved = launch('b1', 'Bash', T(1), { command: 'npm test' }), told = bodyLaunched('rb2', T(3), [['b1', 'bk1']]);
+  same(tasks(graph(moved)), [['b1', null, true, false]]);
+  const g = graph([...moved, told]), up = g.edges.get('main>tool:terminal');
+  same(tasks(g), [['b1', null, true, true]]);
+  same([up.inflight, up.bg], [1, 1]);
+  same(tasks(graph([...moved, told, notify('b1', T(9), 'failed')])), [['b1', 'failed', false, false]]);
+  same(tasks(graph([...moved, told, ...stop('s1', T(9), 'bk1')])), [['b1', 'stopped', true, false]]);
+  same(tasks(graph([...moved, told, log('user_prompt', { prompt: '/exit', command_name: 'exit', command_source: 'builtin' }, { ts: T(9) })])), [['b1', null, true, false]]);
+});
+
+test('a call whose output only quotes a launch is no background task', () => {
+  // The task's own call was named first; and a tool that is no terminal starts none.
+  const g = graph([...launch('b1', 'Bash', T(1), { command: 'npm test' }), ...launch('g1', 'Bash', T(4), { command: 'cat old.log' }),
+    ...launch('r1', 'Read', T(4), { file_path: 'old.log' }), bodyLaunched('rb2', T(5), [['b1', 'bk1'], ['g1', 'bk1'], ['r1', 'bk2']])]);
+  same(tasks(g), [['b1', null, true, true], ['g1', null, true, false]]);
+  assert.equal(g.edges.get('main>tool:read').inflight, 0);
+});
+
 test('a TaskStop changes nothing when it failed, came after the end, or cannot tell which task it stopped', () => {
   const two = [...launch('b1', 'Bash', T(1), { command: 'serve a', run_in_background: true }),
     ...launch('b2', 'Bash', T(2), { command: 'serve b', run_in_background: true })];

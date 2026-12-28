@@ -333,6 +333,16 @@ test('a command left running in the background says so, and later steps do not r
   assert.match(term.view.detail[0], /⏳ Bash/);
 });
 
+test('a command moved to the background while it ran says so once the next request tells', () => {
+  const evs = [prompt(0, 'go'), call(1, 'r1'), ...tool(2, 3, 'bg1', 'Bash', {}, { rq: 'r1', input: { command: 'npm test' } })];
+  assert.doesNotMatch(blocks(flow(evs).root)[2].view.foot, /in background/);
+  const body = log('api_request_body', { request_body_id: 'b2', model: OPUS, query_source: 'repl_main_thread' },
+    { ts: T(4), summary: { n_messages: 3, task_launches: [{ tool_use_id: 'bg1', task_id: 'bk1' }] } });
+  const term = blocks(flow([...evs, body]).root)[2];
+  assert.match(term.view.foot, /1 in background/);
+  assert.equal(term.view.status, 'running');
+});
+
 // ------------------------------------------------------------------ build: running steps
 
 test('a call in flight and a tool still running show as running, and keep their ids once they end', () => {

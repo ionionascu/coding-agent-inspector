@@ -461,6 +461,33 @@ test('a background command the agent stopped itself (TaskStop) no longer runs in
   assert.deepEqual(page.errors, []);
 });
 
+test('a command moved to the background while it ran shows as running there in the graph and the flow', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  // Claude Code 2.1.358 logs the call as a plain success at its timeout. Only the next request's
+  // body (a file, as Claude Code writes it) says that the command went on.
+  // Dated before the sessions of the tests that follow, which look for theirs among the 20 newest.
+  const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-moved', model = 'claude-opus-5-5', now = Date.now() - 150000;
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'run the tests' }),
+    rec(sid, 'tool_decision', now - 29000, { tool_use_id: 'mv1', tool_name: 'Bash', decision: 'accept', source: 'config' }),
+    rec(sid, 'tool_result', now - 19000, { tool_use_id: 'mv1', tool_name: 'Bash', success: 'true', duration_ms: 10000, tool_input: '{"command":"npm test"}' }));
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/graph/${sid}` });
+  const label = `[...document.querySelectorAll('#graphView .elbl')].map(l => l.querySelector('.l1')?.textContent || '')`;
+  // The graph of the test before may still show: wait for this one, which has nothing in the background yet.
+  await waitFor(`!document.getElementById('graphView').hidden && ${label}.length > 0 && !${label}.some(l => l.includes('in background'))`, 'the command, as finished');
+
+  const messages = [{ role: 'user', content: 'run the tests' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'mv1', name: 'Bash', input: { command: 'npm test' } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'mv1', content: 'Command did not complete within its 10s timeout and was moved to the background (ID: bkm). Output is being written to: /tmp/tasks/bkm.output.' }] }];
+  fs.writeFileSync(path.join(raw, 'rmv1.request.json'), JSON.stringify({ model, system: 'sys', messages }));
+  await post(rec(sid, 'api_request_body', now - 18000, { request_body_id: 'rmv1', model, query_source: 'repl_main_thread', body_ref: path.join(raw, 'rmv1.request.json') }));
+  await waitFor(`${label}.includes('⏳ 1 in background')`, 'the command runs in the background');
+  await page.evaluate(`location.hash = '#/flow/${sid}'`);
+  await waitFor(`[...document.querySelectorAll('#fStage .fb')].some(b => b.textContent.includes('1 in background'))`, 'the flow says so');
+
+  await post(rec(sid, 'user_prompt', now - 5000, { prompt: '<task-notification>\n<task-id>bkm</task-id>\n<tool-use-id>mv1</tool-use-id>\n<status>completed</status>\n<summary>Background command "npm test" completed (exit code 0)</summary>\n</task-notification>' }));
+  await waitFor(`![...document.querySelectorAll('#fStage .fb')].some(b => b.textContent.includes('1 in background'))`, 'it ended');
+  assert.deepEqual(page.errors, []);
+});
+
 test('terminal commands draw arrows to what the server read in them, and the Terminal icon lists the code they ran', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   const now = Date.now(), sid = 'sess-shell-targets';
   // Longer than the preview the page gets: the file it writes comes after the cut.
