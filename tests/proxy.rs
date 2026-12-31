@@ -1140,17 +1140,23 @@ fn what_no_agent_would_send_is_refused_before_it_reaches_a_provider() {
 #[test]
 fn the_proxy_is_off_by_default_and_refuses_upstreams_it_must_not_use() {
     let d = Dir::new();
-    let ports = [free_port(), free_port(), free_port()];
-    let mut c = command(&d, ports, &[])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(c.stdout.take().unwrap()).lines();
-    assert!(lines.any(|l| l.unwrap().contains("proxy    : off")));
-    assert!(TcpStream::connect(("127.0.0.1", ports[2])).is_err());
-    let _ = c.kill();
-    let _ = c.wait();
+    // Held throughout: an inspector that listened on the proxy's port could not start.
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ports = [free_port(), free_port(), held.local_addr().unwrap().port()];
+    // Another test can take a free port before the inspector does, which then exits: try new ones.
+    let off = (0..5).any(|_| {
+        let mut c = command(&d, [free_port(), free_port(), ports[2]], &[])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(c.stdout.take().unwrap()).lines();
+        let off = lines.any(|l| l.unwrap().contains("proxy    : off"));
+        let _ = c.kill();
+        let _ = c.wait();
+        off
+    });
+    assert!(off, "no inspector started with the proxy off");
     let own = format!("me=http://localhost:{}/x", ports[2]);
     for (spec, says) in [
         ("x", "name=url"),
