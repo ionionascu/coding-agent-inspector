@@ -28,6 +28,10 @@
 // Model calls: an open block of model calls has a note in the same column, with what one of its
 // calls sent and what came back (see `callNote`), read from the bodies by the server
 // (GET /api/digest/<event id>, see src/digest.rs). It closes with its block.
+//
+// Actions: an open block of tool calls, or of questions to you, has such a note too, with what one of
+// its calls was asked to do and what came back (see `actionNote`), read by the server
+// (GET /api/action, see src/action.rs): the start of each text, and a long one whole once you open it.
 
 const Flow = (() => {
   const MAIN = 'main';
@@ -992,12 +996,13 @@ const Flow = (() => {
   // in src/model.rs.
   const resultKey = id => fnv64('r:' + id);
   const flagOn = v => v === true || v === 'true';
-  // Per flow model, its tool spans that carry an output and its request bodies, read once.
+  // Per flow model, its tool spans that carry an output, its request bodies, and by tool call the
+  // response bodies that list it, read once.
   const outputIndex = new WeakMap();
   function outputsOf(m) {
     let ix = outputIndex.get(m);
     if (ix) return ix;
-    ix = { byId: new Map(), spans: new Map(), bodies: [] };
+    ix = { byId: new Map(), spans: new Map(), bodies: [], asking: new Map() };
     for (const e of m.events) {
       ix.byId.set(e.id, e);
       const a = e.attrs;
@@ -1010,6 +1015,8 @@ const Flow = (() => {
         }
       } else if (e.name === 'api_request_body' && e.has_payload !== false && e.summary?.unparsed !== true) {
         ix.bodies.push(e);
+      } else if (e.name === 'api_response_body') {
+        for (const t of e.summary?.tool_uses || []) ix.asking.set(t.id, [...(ix.asking.get(t.id) ?? []), e.id]);
       }
     }
     const order = (x, y) => x.ts_ms - y.ts_ms || x.id - y.id;
@@ -1156,18 +1163,20 @@ const Flow = (() => {
   // Where the notes go: in a column right of the diagram, each level with its block, pushed down
   // only as far as needed to clear the note above. heights: id -> measured height. Returns
   // { x, w, h, notes: [{id, x, y, h, link}] }, or null without notes for blocks in view.
-  // `notes`: explanations and notes of model calls alike, by the id of their block.
+  // `notes`: explanations by the id of their block, and notes of what was captured by `ownNote` of
+  // it. A block with both has its explanation below.
+  const ownNote = id => id + '#';
   function placeNotes(lay, notes, heights = new Map()) {
-    const shown = lay.blocks.filter(b => notes.has(b.id)).sort((a, b) => a.y - b.y || a.x - b.x);
+    const shown = [...lay.blocks].sort((a, b) => a.y - b.y || a.x - b.x).flatMap(b => [ownNote(b.id), b.id].filter(k => notes.has(k)).map(k => ({ b, k })));
     if (!shown.length) return null;
     const x = lay.w - L.PAD + NOTE.GAP;
     let bottom = -Infinity;
     const out = [];
-    for (const b of shown) {
-      const h = heights.get(b.id) ?? noteHeight(notes.get(b.id), b.view?.acts, b.view?.ev);
+    for (const { b, k } of shown) {
+      const h = heights.get(k) ?? noteHeight(notes.get(k), b.view?.acts, b.view?.ev);
       const y = Math.max(b.y, bottom + NOTE.STACK);
       const p = { x: b.x + b.w, y: b.y + NOTE.LINK }, q = { x, y: y + NOTE.LINK };
-      out.push({ id: b.id, x, y, h, link: `M${p.x} ${p.y}C${p.x + 28} ${p.y} ${q.x - 28} ${q.y} ${q.x} ${q.y}` });
+      out.push({ id: k, x, y, h, link: `M${p.x} ${p.y}C${p.x + 28} ${p.y} ${q.x - 28} ${q.y} ${q.x} ${q.y}` });
       bottom = y + h;
     }
     return { x, w: x + NOTE.W + L.PAD, h: Math.max(lay.h, bottom + L.PAD), notes: out };
@@ -1249,8 +1258,12 @@ const Flow = (() => {
     }
     return r;
   }
-  // A failed fetch is tried again at the next click on a note or its block.
-  function retrySaid() { for (const [id, r] of S.said) if (r.retry) S.said.delete(id); }
+  // A failed fetch is tried again at the next click on a note or its block, and so is an action
+  // whose result was not found.
+  function retrySaid() {
+    for (const [id, r] of S.said) if (r.retry) S.said.delete(id);
+    for (const r of S.done.values()) if (r.error || r.data?.missing) r.seen = null;
+  }
   // One text of a note: `more` counts the characters left out at its end.
   const PART_CHARS = 4000;   // of a text the page has whole; the server cuts its own alike
   const part = (key, label, t, o = {}) => ({ key, label, text: t.text, more: t.chars - [...t.text].length, ...o });
@@ -1325,47 +1338,157 @@ const Flow = (() => {
     return { state, parts, lines };
   }
 
-  // The notes of the open blocks of model calls of flow model `m`, by block id. Each shows one call
-  // of its block: the latest when the block was opened, then the one stepped to (F.calls), also
+  // ------------------------------------------------------------ notes of actions
+  const isAction = b => b.kind === 'tool' || b.kind === 'ask';
+  const askAction = (session, id, more = '') => fetch(`/api/action?session=${encodeURIComponent(session)}&call=${encodeURIComponent(id)}${more}`)
+    .then(async res => {
+      if (!res.ok) throw new Error(`the inspector answered HTTP ${res.status}`);
+      return { data: await res.json() };
+    }).catch(err => ({ error: `it could not be fetched: ${err.message}` }));
+  // What tool call `id`, shown in the list as `row`, was asked to do and what came back:
+  // { session, busy, error, data, whole }, `data` as src/action.rs gives it (`preview`). Asked for
+  // again once something that can change the answer was logged: an event of the call, a response that
+  // lists it or, until its result is known whole, any request of its session. A request can hold the
+  // result in its history alone, when the one that first brought it back was not captured or can't be read.
+  function doneOf(m, row, id) {
+    const session = (row.events[0] ?? row.proposal.resp).session_id, key = JSON.stringify([session, id]);
+    let r = S.done.get(key);
+    if (!r) S.done.set(key, r = { session, whole: {}, sent: 0 });
+    if (r.busy) return r;
+    const ix = outputsOf(m), got = r.data?.result;
+    // An output Codex cut is read from its own event, whatever a request holds.
+    if (!got || (got.note && !row.events.some(e => e.rawName))) r.sent = ix.bodies.filter(e => e.session_id === session).length;
+    const seen = JSON.stringify([row.events.map(e => e.id), ix.asking.get(id), r.sent]);
+    if (r.seen === seen) return r;
+    r.seen = seen; r.busy = true;
+    askAction(session, id).then(v => { r.busy = false; r.error = null; Object.assign(r, v); scheduleRender(); });
+    return r;
+  }
+  // Text `key` of an action whole, asked for when you open it. `t`: its start, as the page has it. One
+  // whose start or length changed is another text. `left`: the characters past the limit of what is
+  // shown whole, counted once, as the text can be long.
+  function wholeOf(r, id, key, t) {
+    const of = t.chars + ':' + t.text;
+    let w = r.whole[key];
+    if (w?.of !== of) {
+      const asked = w = r.whole[key] = { of };
+      askAction(r.session, id, '&whole=' + key).then(({ data, error }) => {
+        Object.assign(asked, { error, text: data?.text, left: data && data.chars - [...data.text].length });
+        scheduleRender();
+      });
+    }
+    F.wholes.add(w);
+    return w;
+  }
+  // Lets go of the whole texts that no open note shows: opened again, one is loaded again.
+  function dropWholes() {
+    for (const r of S.done.values()) for (const [k, w] of Object.entries(r.whole)) if (!F.wholes.has(w)) delete r.whole[k];
+  }
+  // Why an action's result is not shown, by the code the server gives (`missing` in src/action.rs).
+  function noResult(why, m, codex) {
+    if (why === 'not_read') return "Not looked up: it was not found before the inspector's lookup limit, so it may have been logged.";
+    if (why !== 'not_logged') return `Not shown: a request that may hold it could not be read (${UNREAD[why] || why}).`;
+    if (codex) return "Not logged: Codex's telemetry holds no output of it.";
+    return outputsOf(m).bodies.length ? 'Not logged: no request captured so far holds it.' : 'Not logged: needs OTEL_LOG_RAW_API_BODIES (see Setup).';
+  }
+  // The note of one action `it` (its tool call, and its row in the list): what was asked for, what ran
+  // when that differs, and the result, after the outcome in the list's words. `open`: its texts open.
+  function actionNote(m, it, row, open) {
+    const id = it.id.slice(2), sent = { parts: [], lines: [] };
+    const got = { state: [{ text: [row?.view.l2, it.running && it.bg ? '⏳ still running in the background' : ''].filter(Boolean).join(' · '), bad: !!row?.view.failed }], parts: [], lines: [] };
+    const shown = { titles: ['Action requested', 'Result'], sent, got };
+    if (!row) {
+      sent.parts.push(part('asked', 'input', logged(it.preview || '')));
+      got.lines.push('Not shown: its events name no call.');
+      return shown;
+    }
+    const r = doneOf(m, row, id), d = r.data, codex = row.events.some(e => e.rawName);
+    if (!d) {
+      const why = r.error ? `Not shown: ${r.error}.` : 'Loading…';
+      sent.lines.push(why); got.lines.push(why);
+      return shown;
+    }
+    const text = (key, label, t, o) => {
+      const p = { key, label, text: t.text, more: 0, mono: true, ...o };
+      if (t.chars > [...t.text].length) {
+        p.long = t.chars;
+        if (open.has(key)) {
+          const w = wholeOf(r, id, key, t);
+          if (w.text != null) {
+            p.left = w.left;
+            // Kept out of the note's plain data, which each redraw compares.
+            Object.defineProperty(p, 'whole', { value: w.text });
+          } else p.wait = w.error ? `The rest is not shown: ${w.error}.` : 'Loading the rest…';
+        }
+      }
+      return p;
+    };
+    // A rejected call never ran, whatever its events name.
+    const ran = it.rejected ? null : d.ran;
+    if (d.asked) sent.parts.push(text('asked', ran ? 'asked for' : 'input', d.asked));
+    else sent.lines.push(`Not logged: ${codex ? "Codex's telemetry holds no input of it" : 'needs OTEL_LOG_TOOL_DETAILS or OTEL_LOG_RAW_API_BODIES (see Setup)'}.`);
+    if (d.asked && !d.from_response && !codex) sent.lines.push("From the agent's logs, which cut long values.");
+    if (ran) {
+      sent.parts.push(text('ran', 'what ran', ran, { head: '↻ It ran with another input than its model asked for (a hook or a permission decision rewrote it).' }));
+      if (d.ran_cut.length) sent.lines.push(`Of what ran, not logged whole: ${d.ran_cut.join(', ')}.`);
+    }
+    // What a rejected call gave back is the denial, no output of its tool or answer of yours.
+    if (d.result?.chars) got.parts.push(text('result', it.rejected ? 'what its model was told instead' : it.kind === 'ask' ? 'answer' : 'output', d.result, { bad: d.result.error }));
+    else if (d.result) got.lines.push('An empty result.');
+    else if (!it.running) got.lines.push(noResult(d.missing, m, codex));
+    if (d.result?.note) got.lines.push(`${d.result.note}.`);
+    if (r.error) got.lines.push(`What was logged since is not shown: ${r.error}.`);
+    return shown;
+  }
+
+  // The notes of the open blocks of model calls and actions of flow model `m`, by block id. Each shows
+  // one call of its block: the latest when the block was opened, then the one stepped to (F.calls), also
   // while more calls join the block. Plain data, so that a note is drawn again when it changes.
   function callNotes(m) {
     const out = new Map(), blocks = [];
-    walk(m.root, b => { if (isModel(b) && F.open.has(b.id)) blocks.push(b); });
+    walk(m.root, b => { if ((isModel(b) || isAction(b)) && F.open.has(b.id)) blocks.push(b); });
     if (!blocks.length) return out;
     const rows = new Map(), calls = m.ctx.f.calls, byId = new Map(calls.map(c => [c.id, c]));
     for (const r of m.ctx.s.rows) if (r.type === 'api' && !r.maybe) {
       for (const k of r.aliases) rows.set(k, r);
       for (const e of r.events) rows.set('ev' + e.id, r);
-    }
+    } else if (r.type === 'tool' && !r.maybe) rows.set(r.key, r);
     const names = id => { const c = byId.get(id), what = c && oneLine(toolParamsPreview(c.a), 80); return c ? `${c.label || c.name}${what ? ` · ${what}` : ''}` : id || 'a tool call'; };
     for (const b of blocks) {
-      if (!F.calls.has(b.id)) F.calls.set(b.id, { at: null, open: new Set() });
+      if (!F.calls.has(b.id)) F.calls.set(b.id, { at: null, open: new Set(), scroll: {} });
       const st = F.calls.get(b.id), n = b.items.length;
       let i = b.items.findIndex(x => x.id === st.at);
       if (i < 0) { i = n - 1; st.at = b.items[i].id; }
       const it = b.items[i], id = it.id.slice(2);
+      const note = { call: true, kind: b.kind, i, n, chip: b.view.chip, open: [...st.open], prev: b.items[i - 1]?.id ?? null, next: b.items[i + 1]?.id ?? null };
+      if (isAction(b)) {
+        out.set(b.id, { ...note, model: it.name, ...actionNote(m, it, rows.get('tool:' + id), st.open),
+          foot: [fmtTime(it.start), it.dur != null ? fmtDur(it.dur) : ''].filter(Boolean).join(' · ') });
+        continue;
+      }
       const row = rows.get('api:rb:' + id) ?? rows.get('api:rq:' + id) ?? rows.get(id) ?? null;
       const codex = !!row?.events.some(e => e.rawName);
       const known = !it.running && !it.noResult;
-      out.set(b.id, { call: true, i, n, chip: b.view.chip, model: Graph.modelShort(it.model), sent: sentOf(row, codex, names), got: gotOf(it, row, codex, calls), open: [...st.open],
-        prev: b.items[i - 1]?.id ?? null, next: b.items[i + 1]?.id ?? null,
+      out.set(b.id, { ...note, model: Graph.modelShort(it.model), titles: ['Request: what is new', 'Response'], sent: sentOf(row, codex, names), got: gotOf(it, row, codex, calls),
         foot: [fmtTime(it.start), known ? `${fmtTok(it.tin)} in / ${fmtTok(it.tout)} out` : '', known && it.cost != null ? fmtCost(it.cost) : '', it.dur != null ? fmtDur(it.dur) : ''].filter(Boolean).join(' · ') });
     }
     return out;
   }
   // Shows call `item` of block `id` in its note, its texts closed.
-  function showCall(id, item) { retrySaid(); F.calls.set(id, { at: item, open: new Set() }); scheduleRender(); }
+  function showCall(id, item) { retrySaid(); F.calls.set(id, { at: item, open: new Set(), scroll: {} }); scheduleRender(); }
   // Shows all of a note's text, or its first lines again.
   function togglePart(id, key) { const o = F.calls.get(id)?.open; if (o && !o.delete(key)) o.add(key); scheduleRender(); }
 
   const PART_CLIP = NOTE.LINES * NOTE.LINE;
+  const WHOLE_H = 24 * NOTE.LINE;   // of a long text opened whole, which scrolls in its box
   const beyond = p => p.more ? `… ${plural(p.more, 'more character')}: the call's row in the session list has it all` : '';
-  const partHeight = (p, open) => noteLines(p.text, true) * NOTE.LINE + (p.more ? noteLines(beyond(p)) * NOTE.LINE : 0) > PART_CLIP && !open
+  const partHeight = (p, open) => open && p.whole != null ? WHOLE_H : noteLines(p.text, true) * NOTE.LINE + (p.more ? noteLines(beyond(p)) * NOTE.LINE : 0) > PART_CLIP && !open
     ? PART_CLIP : (noteLines(p.text, true) + (p.more ? noteLines(beyond(p)) : 0)) * NOTE.LINE;
+  const beyondWhole = p => `… ${plural(p.left, 'more character')}: too long to show whole here`;
   // How tall a call's note is, before the browser measures it.
   function callHeight(n) {
-    const lines = l => l.reduce((h, t) => h + 2 + noteLines(t) * NOTE.LINE, 0);
-    const parts = l => l.reduce((h, p) => h + 22 + (p.head ? lines([p.head]) : 0) + partHeight(p, n.open.includes(p.key)), 0);
+    const lines = l => l.reduce((h, t) => h + 2 + noteLines(t.text ?? t) * NOTE.LINE, 0);
+    const parts = l => l.reduce((h, p) => h + 22 + (p.head ? lines([p.head]) : 0) + partHeight(p, n.open.includes(p.key)) + lines(p.wait ? [p.wait] : p.left ? [beyondWhole(p)] : []), 0);
     return 16 + 20 + 23 + 2 * 23 + parts(n.sent.parts) + lines(n.sent.lines) + lines(n.got.state) + parts(n.got.parts) + lines(n.got.lines);
   }
   function callNoteEl(id, n) {
@@ -1375,39 +1498,49 @@ const Flow = (() => {
       b.addEventListener('click', ev => { ev.stopPropagation(); fn(); });
       return b;
     };
-    const lineEl = t => el('div', { class: 'fn-line' + (/^[✗🚫✂⚠]/u.test(t) ? ' bad' : ''), text: t });
+    const lineEl = t => el('div', { class: 'fn-line' + (t.bad || /^[✗🚫✂⚠]/u.test(t.text ?? t) ? ' bad' : ''), text: t.text ?? t });
+    const scroll = F.calls.get(id)?.scroll ?? {};
+    // A long text whole, in a box that scrolls and keeps its place when the note is drawn again.
+    const wholeEl = p => {
+      const box = el('div', { class: 'fn-t whole', style: `max-height:${WHOLE_H}px`, tabindex: '0', role: 'region', 'aria-label': p.label }, el('div', { class: 'fn-p mono', text: p.whole }));
+      box.addEventListener('scroll', () => { scroll[p.key] = box.scrollTop; });
+      fits.push(() => { if (scroll[p.key]) box.scrollTop = scroll[p.key]; });
+      return box;
+    };
     const partEl = p => {
       const open = n.open.includes(p.key);
-      const t = el('div', { class: 'fn-t' + (open ? '' : ' clip'), style: open ? null : `max-height:${PART_CLIP}px` },
+      const t = open && p.whole != null ? wholeEl(p) : el('div', { class: 'fn-t' + (open ? '' : ' clip'), style: open ? null : `max-height:${PART_CLIP}px` },
         el('div', { class: 'fn-p' + (p.mono ? ' mono' : ''), text: p.text }), p.more ? el('div', { class: 'fn-line', text: beyond(p) }) : null);
-      const more = button(open ? 'less' : 'more…', open ? 'Show less' : 'Show more', { class: 'fn-more', 'aria-expanded': String(open), hidden: !open && partHeight(p, true) <= PART_CLIP }, () => togglePart(id, p.key));
+      const more = button(open ? 'less' : 'more…', open ? 'Show less' : 'Show more', { class: 'fn-more', 'aria-expanded': String(open), hidden: !open && !p.long && partHeight(p, true) <= PART_CLIP }, () => togglePart(id, p.key));
       // Once laid out, what overflows decides, not the estimate.
       if (!open) fits.push(() => {
         if (!(t.scrollHeight > 0)) return;   // not laid out: the estimate stands
         const over = t.scrollHeight > t.clientHeight + 1;
         t.classList.toggle('over', over);
-        more.hidden = !over;
+        more.hidden = !over && !p.long;
       });
-      return [p.head ? lineEl(p.head) : null, el('div', { class: 'fn-ph' + (p.bad ? ' bad' : '') }, el('span', { text: p.label, title: p.label }), more), t];
+      return [p.head ? lineEl(p.head) : null, el('div', { class: 'fn-ph' + (p.bad ? ' bad' : '') }, el('span', { text: p.label, title: p.label }), more), t, p.wait ? lineEl(p.wait) : p.left ? lineEl(beyondWhole(p)) : null];
     };
+    const what = isAction(n) ? 'action' : 'call';
     const nav = n.n > 1 ? el('span', { class: 'fn-nav' },
-      button('‹', 'Previous call', { class: 'fn-prev', disabled: !n.prev }, () => showCall(id, n.prev)),
+      button('‹', `Previous ${what}`, { class: 'fn-prev', disabled: !n.prev }, () => showCall(id, n.prev)),
       `${(n.i + 1).toLocaleString()} of ${n.n.toLocaleString()}`,
-      button('›', 'Next call', { class: 'fn-next', disabled: !n.next }, () => showCall(id, n.next))) : null;
-    const e = el('div', { class: 'fn call', 'data-note': id, role: 'note' },
+      button('›', `Next ${what}`, { class: 'fn-next', disabled: !n.next }, () => showCall(id, n.next))) : null;
+    const e = el('div', { class: `fn call k-${n.kind}`, 'data-note': id, role: 'note' },
       el('div', { class: 'fn-h' }, el('span', { class: 'fn-chip', text: n.chip }), el('span', { class: 'fn-m', text: n.model, title: n.model }), nav,
         button('✕', 'Close, with its block', { class: 'fn-close' }, () => toggle(id))),
-      el('div', { class: 'fn-sec', text: 'Request: what is new' }), n.sent.parts.map(partEl), n.sent.lines.map(lineEl),
-      el('div', { class: 'fn-sec', text: 'Response' }), n.got.state.map(lineEl), n.got.parts.map(partEl), n.got.lines.map(lineEl),
+      el('div', { class: 'fn-sec', text: n.titles[0] }), n.sent.parts.map(partEl), n.sent.lines.map(lineEl),
+      el('div', { class: 'fn-sec', text: n.titles[1] }), n.got.state.map(lineEl), n.got.parts.map(partEl), n.got.lines.map(lineEl),
       el('div', { class: 'fn-f' }, el('span', { class: 'fn-meta', text: n.foot, title: n.foot })));
     e.fit = () => fits.forEach(f => f());
     return e;
   }
 
   // ------------------------------------------------------------ drawing
-  // calls: block id -> which of its calls its note shows, and which of that call's texts are open;
-  // callNotes: those notes as last read (`callNotes`).
-  const F = { calls: new Map(), callNotes: new Map(), sid: null, open: new Set(), provOpen: new Set(), sig: '', bound: false, side: false, model: null, notes: new Map(), info: null };
+  // calls: block id -> which of its calls its note shows, which of that call's texts are open, and
+  // how far those are scrolled;
+  // callNotes: those notes as last read (`callNotes`); wholes: the whole texts they show (`wholeOf`).
+  const F = { calls: new Map(), callNotes: new Map(), wholes: new Set(), sid: null, open: new Set(), provOpen: new Set(), sig: '', bound: false, side: false, model: null, notes: new Map(), info: null };
   try { F.side = localStorage.getItem(SIDE_KEY) === '1'; } catch { /* storage disabled: off */ }
 
   function sv(tag, attrs) {
@@ -1515,15 +1648,17 @@ const Flow = (() => {
   // Placed twice: first with the notes' estimated heights, then with the heights the browser
   // measured, so long notes push the ones below them down.
   function drawNotes(lay, canvas, svg) {
-    const asked = notesOf(F.sid), notes = new Map([...asked, ...F.callNotes]), first = placeNotes(lay, notes);
+    const own = new Map([...F.callNotes].map(([id, n]) => [ownNote(id), { id, n }]));
+    const notes = new Map([...notesOf(F.sid), ...[...own].map(([k, o]) => [k, o.n])]), first = placeNotes(lay, notes);
     if (!first) return;
     const views = new Map(lay.blocks.map(b => [b.id, b.view]));
-    const els = new Map(first.notes.map(p => [p.id, F.callNotes.has(p.id) ? callNoteEl(p.id, notes.get(p.id)) : noteEl(p.id, notes.get(p.id), views.get(p.id)?.acts, views.get(p.id)?.ev)]));
-    // Explanations are a model's word, a call's note what was captured: the column says which it holds.
-    const nCalls = first.notes.filter(p => F.callNotes.has(p.id)).length, only = nCalls === first.notes.length;
+    const els = new Map(first.notes.map(p => [p.id, own.has(p.id) ? callNoteEl(own.get(p.id).id, notes.get(p.id)) : noteEl(p.id, notes.get(p.id), views.get(p.id)?.acts, views.get(p.id)?.ev)]));
+    // Explanations are a model's word, the others what was captured: the column says which it holds.
+    const kinds = first.notes.map(p => !own.has(p.id) ? 'Explanations' : isAction(own.get(p.id).n) ? 'Actions' : 'Model calls');
+    const only = !kinds.includes('Explanations');
     const band = sv('rect', { class: 'fn-band' + (only ? ' calls' : ''), x: first.x - NOTE.BAND, y: 0, width: NOTE.W + 2 * NOTE.BAND, height: first.h, rx: 10 });
-    const label = el('div', { class: 'fn-title' + (only ? ' calls' : ''), style: `left:${first.x}px;top:4px;width:${NOTE.W}px`, text: only ? 'Model calls' : nCalls ? 'Model calls · Explanations' : 'Explanations' });
-    const links = first.notes.map(p => sv('path', { class: 'fn-link' + (F.callNotes.has(p.id) ? ' call' : ''), d: p.link }));
+    const label = el('div', { class: 'fn-title' + (only ? ' calls' : ''), style: `left:${first.x}px;top:4px;width:${NOTE.W}px`, text: ['Model calls', 'Actions', 'Explanations'].filter(k => kinds.includes(k)).join(' · ') });
+    const links = first.notes.map(p => sv('path', { class: 'fn-link' + (own.has(p.id) ? ` call k-${own.get(p.id).n.kind}` : ''), d: p.link }));
     svg.insertBefore(band, svg.firstChild.nextSibling);   // after the arrowheads' defs, under all lines
     svg.append(...links);
     for (const p of first.notes) els.get(p.id).setAttribute('style', `left:${p.x}px;top:${p.y}px;width:${NOTE.W}px`);
@@ -1601,7 +1736,9 @@ const Flow = (() => {
     for (const id of notesOf(sid).keys()) { const b = findBlock(model.root, id); if (b?.view) b.view.ev = evidence(model, id); }
     const lay = layout(model.root, F.open, F.provOpen);
     const notes = [...notesOf(sid)].map(([id, n]) => [id, n.state, n.open, n.error, n.data, n.acts, n.ev]);
+    F.wholes.clear();
     F.callNotes = callNotes(model);
+    dropWholes();
     const sig = JSON.stringify([lay, notes, S.explain, [...F.callNotes]]);
     if (sig === F.sig) return;
     F.sig = sig;

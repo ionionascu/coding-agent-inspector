@@ -372,9 +372,12 @@ body.route-flow #gStage, body.route-flow .graph-only, body:not(.route-flow) #fSt
 .fn-c { margin: 4px 0 0; padding-left: 16px; color: var(--red); }
 .fn-c li { word-break: break-word; }
 .fn.changed { border-left-color: var(--yellow); }
-/* Notes of model calls, in the same column: captured content, so in the colour of the thinking blocks and with a solid edge. */
-.fn.call { --note: var(--accent); border-style: solid; background: var(--panel); }
-.fn-link.call { stroke: var(--accent); stroke-dasharray: none; }
+/* Notes of model calls and actions, in the same column: captured content, so in the colour of their blocks and with a solid edge. */
+.fn.call, .fn-link.call { --note: var(--accent); }
+.fn.call.k-tool, .fn-link.k-tool { --note: var(--purple); } .fn.call.k-ask, .fn-link.k-ask { --note: var(--cyan); }
+.fn.call { border-style: solid; background: var(--panel); }
+.fn-link.call { stroke: var(--note); stroke-dasharray: none; }
+.fn-t.whole { overflow: auto; overscroll-behavior: contain; }
 .fn-band.calls { fill: color-mix(in srgb, var(--accent) 4%, transparent); stroke: color-mix(in srgb, var(--accent) 30%, transparent); }
 .fn-title.calls { color: var(--accent); }
 .fn-nav { flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--muted); }
@@ -461,7 +464,7 @@ body.route-flow #gStage, body.route-flow .graph-only, body:not(.route-flow) #fSt
       <span><i style="--k:var(--you)"></i>your prompt</span><span><i style="--k:var(--accent)"></i>thinking (model calls)</span>
       <span><i style="--k:var(--purple)"></i>action (tool calls)</span><span><i style="--k:var(--cyan)"></i>question to you</span>
       <span><i style="--k:var(--yellow)"></i>subagent and its result</span><span><i class="jl"></i>parallel steps join</span><span><i class="fr"></i>⇣ asked for together, ran one at a time</span><span><i class="cl"></i>⧉ copied from</span>
-      <span>· click a block for its calls, a thinking block also for what was sent and answered · steps in a row that do the same are merged · new steps never scroll the view</span>
+      <span>· click a block for its calls, a thinking or action block, or a question, also for what was sent and what came back · steps in a row that do the same are merged · new steps never scroll the view</span>
     </div>
     <div id="fCanvas"></div>
     <div id="fEmpty" class="empty" hidden></div>
@@ -483,6 +486,7 @@ const S = {
   tabs: new Map(),            // row key -> active tab
   full: new Map(),            // id -> full event (promise or value)
   said: new Map(),            // body event id -> { busy } | { data } | { error }: what its body says, from /api/digest (see flow.js)
+  done: new Map(),            // [session, tool call id] as JSON -> what it was asked to do and what came back, from /api/action (see `doneOf` in flow.js)
   q: '', showSpans: false, showAll: false, live: false,
   revealed: new Set(),        // sid|row key: rows a click on a tag showed though the filter hides them (see jumpToRow)
   limit: 20,                  // the list shows at most this many sessions (newest first); "Show more" raises it
@@ -2582,7 +2586,7 @@ function connect() {
     const msg = JSON.parse(m.data);
     if (msg.type === 'snapshot') {
       S.live = false; S.loaded = true;
-      S.events.clear(); S.sessions.clear(); S.full.clear(); S.said.clear(); S.threadParent.clear(); S.msgThread.clear(); S.strayReceives.clear(); rowEls.clear();
+      S.events.clear(); S.sessions.clear(); S.full.clear(); S.said.clear(); S.done.clear(); S.threadParent.clear(); S.msgThread.clear(); S.strayReceives.clear(); rowEls.clear();
       S.toolSpans.clear(); S.blockedSpans.clear();
       forgetProv();
       for (const se of sessEls.values()) se.el.remove();

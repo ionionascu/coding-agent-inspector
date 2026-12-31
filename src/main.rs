@@ -24,7 +24,9 @@ use coding_agent_inspector::proxy::record::Recorder;
 use coding_agent_inspector::proxy::relay::{self, Relay, Upstreams};
 use coding_agent_inspector::store::Store;
 use coding_agent_inspector::web::{self, check_host};
-use coding_agent_inspector::{codex, data_dir, digest, explain, model, otlp, provenance, proxy};
+use coding_agent_inspector::{
+    action, codex, data_dir, digest, explain, model, otlp, provenance, proxy,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -310,6 +312,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/ws", get(ws_handler))
         .route("/api/events/{id}", get(get_event))
         .route("/api/digest/{id}", get(digest_handler))
+        .route("/api/action", get(action_handler))
         .route("/api/info", get(info))
         .route("/api/provenance", get(provenance_handler))
         .route("/api/explain", post(explain_handler))
@@ -694,6 +697,40 @@ async fn digest_handler(State(st): St, AxPath(id): AxPath<u64>) -> Response {
     // Reading that panicked read nothing.
     let v = v.unwrap_or(Err(provenance::Reason::Unparsed));
     Json(v.unwrap_or_else(|why| json!({"error": why.code()}))).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct ActionQuery {
+    session: String,
+    call: String,
+    whole: Option<action::Part>,
+}
+
+/// What a tool call was asked to do and what came back, for the flow's note of its action (see
+/// action.rs): the start of each text, or one of them `whole`.
+async fn action_handler(State(st): St, Query(q): Query<ActionQuery>) -> Response {
+    // All of it on a blocking thread: going through a long session and reading bodies both take time.
+    let shown = tokio::task::spawn_blocking(move || {
+        let load = |e: Arc<Event>| -> futures_util::future::BoxFuture<
+            'static,
+            Result<Value, provenance::Reason>,
+        > {
+            let max = provenance::Limits::default().body_bytes;
+            Box::pin(std::future::ready(load_body(&e, st.dirs.of(&e), max)))
+        };
+        let read = action::Action::read(&st.store, &load, &q.session, &q.call);
+        let a = tokio::runtime::Handle::current().block_on(read)?;
+        match q.whole {
+            Some(part) => a.whole(part),
+            None => Some(a.preview()),
+        }
+    })
+    .await;
+    match shown {
+        Ok(Some(v)) => Json(v).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "no such action").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "reading it failed").into_response(),
+    }
 }
 
 /// Most response bodies one /api/provenance request asks about.

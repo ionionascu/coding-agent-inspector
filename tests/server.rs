@@ -1251,6 +1251,55 @@ async fn a_body_is_summed_up_for_the_flows_note_without_being_sent_whole() {
     assert_eq!(http(srv.ui, "GET", &path, &host, b"").status, 403);
 }
 
+#[tokio::test]
+async fn an_action_gives_its_input_and_result_and_a_long_one_whole_only_when_asked() {
+    let srv = Server::start();
+    let raw = srv.raw_dir();
+    let long = "line of output\n".repeat(20_000);
+    let long = long.trim_end();
+    let answer = json!({"content": [{"type": "tool_use", "id": "t & 1", "name": "Bash", "input": {"command": "make"}}]});
+    let back = json!({"model": "m", "system": "secret system", "messages": [{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t & 1", "content": long}]}]});
+    std::fs::write(raw.join("a.json"), answer.to_string()).unwrap();
+    std::fs::write(raw.join("q.json"), back.to_string()).unwrap();
+    let call = [
+        ("tool_name", "Bash"),
+        ("tool_use_id", "t & 1"),
+        ("success", "true"),
+    ];
+    let b = logs(vec![
+        log_record("s", "api_response_body", 1, &[("body_ref", "a.json")]),
+        log_record("s", "tool_result", 2, &call),
+        log_record("s", "api_request_body", 3, &[("body_ref", "q.json")]),
+    ]);
+    assert_eq!(post_json(srv.otlp, "/v1/logs", &b).status, 200);
+    let path = "/api/action?session=s&call=t%20%26%201";
+    let get = |more: &str| http(srv.ui, "GET", &format!("{path}{more}"), &[], b"");
+    let v = get("");
+    assert!(v.body.len() < 3_000, "{} bytes", v.body.len());
+    let v = v.json();
+    assert_eq!(v["asked"]["text"], "command: make");
+    assert_eq!(v["result"]["chars"], long.len());
+    assert!(long.starts_with(v["result"]["text"].as_str().unwrap()));
+    assert!(!v.to_string().contains("secret system"));
+    let whole = get("&whole=result").json();
+    assert_eq!(whole, json!({"text": long, "chars": long.len()}));
+    // What isn't there, and what is asked for wrongly.
+    assert_eq!(get("&whole=ran").status, 404);
+    assert_eq!(get("&whole=other").status, 400);
+    let none = "/api/action?session=s2&call=t%20%26%201";
+    assert_eq!(http(srv.ui, "GET", none, &[], b"").status, 404);
+    let host = [("Host", "evil.example")];
+    assert_eq!(http(srv.ui, "GET", path, &host, b"").status, 403);
+    // A body file deleted since says so.
+    std::fs::remove_file(raw.join("q.json")).unwrap();
+    let v = get("").json();
+    assert_eq!(
+        (&v["result"], &v["missing"]),
+        (&Value::Null, &json!("body_missing"))
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn ctrl_c_finishes_writes_and_exits_cleanly() {

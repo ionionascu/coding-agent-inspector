@@ -83,7 +83,7 @@ pub fn for_page(request: bool, body: &Value) -> Option<Value> {
 }
 
 /// A tool call's input to read: a field a line, its texts as they are, not escaped as in JSON.
-fn input_text(input: &Value) -> String {
+pub(crate) fn input_text(input: &Value) -> String {
     let plain = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
     match input {
         Value::Object(o) => o
