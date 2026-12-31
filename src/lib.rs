@@ -2,6 +2,7 @@
 //! shows the telemetry, and session-compare (`src/compare/main.rs`), which puts stored sessions side
 //! by side. The library is internal: it has no stable interface.
 
+pub mod action;
 pub mod bodies;
 pub mod codex;
 pub mod data_dir;

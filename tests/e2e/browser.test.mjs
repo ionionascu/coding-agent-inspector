@@ -1567,6 +1567,54 @@ test('a click on a thinking block shows what its calls sent and got in a note be
   assert.deepEqual(page.errors, []);
 });
 
+test('a click on an action block shows what was asked for and its result in a note beside the flow, live', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const now = Date.now() - 60000, sid = 'sess-action-note', opus = { model: 'claude-opus-5-5', query_source: 'repl_main_thread' };
+  const long = Array.from({ length: 3000 }, (_, i) => `line ${i} of <b>output</b>`).join('\n') + '\nTHE END', messages = [{ role: 'user', content: 'Run them' }];
+  // Turn i: its model asks for a command, which prints `out`; the next request brings that back.
+  const run = (i, ts, command, out, ok = true) => {
+    const id = 'at' + i, request_id = 'ar' + i, a = { tool_use_id: id, request_id, tool_name: 'Bash', tool_parameters: JSON.stringify({ full_command: command }) };
+    const content = [{ type: 'tool_use', id, name: 'Bash', input: { command, description: 'Step ' + i } }];
+    messages.push({ role: 'assistant', content }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: out, is_error: !ok }] });
+    return [rec(sid, 'api_response_body', ts, { ...opus, request_body_id: 'ab' + i, request_id, body: JSON.stringify({ model: opus.model, content }) }), rec(sid, 'api_request', ts + 1, { ...opus, request_id, duration_ms: 900 }),
+      rec(sid, 'tool_decision', ts + 10, { ...a, decision: 'accept', source: 'config' }), rec(sid, 'tool_result', ts + 500, { ...a, success: String(ok), duration_ms: 490, ...(!ok && { error: 'Shell command failed' }) })];
+  };
+  const send = (i, ts) => rec(sid, 'api_request_body', ts, { ...opus, request_body_id: 'ab' + i, body: JSON.stringify({ model: opus.model, messages }) });
+  await post(rec(sid, 'user_prompt', now, { prompt: 'Run them' }), send(1, now + 1000), ...run(1, now + 2000, 'make all', long), send(2, now + 5000), ...run(2, now + 6000, 'make test', 'Exit code 2\nno rule', false));
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 1300, height: 900, deviceScaleFactor: 1, mobile: false });
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/flow/${sid}` });
+  const block = `document.querySelector('#fCanvas .fb[data-id="t:at1"]')`, note = `document.querySelector('#fCanvas .fn.call')`, texts = `[...${note}.querySelectorAll('.fn-p')].map(t => t.textContent)`;
+  await waitFor(`${block}?.querySelector('.fb-n')?.textContent === '×2'`, 'the merged block');
+  await page.evaluate(`${block}.click()`);
+  await waitFor(`${note}?.textContent.includes('2 of 2') && ${texts}[0] === 'command: make test\\ndescription: Step 2' && /failed/.test(${note}.textContent)`, 'the latest action');
+  assert.equal(await page.evaluate(`${note}.textContent.includes('no request captured so far holds it')`), true, 'its result was not sent back yet');
+  // The next request brings its result.
+  await post(send(3, now + 9000));
+  await waitFor(`${texts}[1] === 'Exit code 2\\nno rule'`, 'its result');
+  // Back to the first, whose long output comes as its start, as text, never as markup.
+  await page.evaluate(`${note}.querySelector('.fn-prev').click()`);
+  await waitFor(`${note}.textContent.includes('1 of 2') && ${texts}[1]?.startsWith('line 0 of <b>output</b>\\n')`, 'the first action');
+  const geo = await page.evaluate(`(() => { const n = ${note}.getBoundingClientRect(), b = ${block}.getBoundingClientRect(), t = ${note}.querySelectorAll('.fn-t')[1];
+    return [n.left > b.right, n.top === b.top, n.right <= document.getElementById('fStage').clientWidth, t.clientHeight, ${note}.scrollWidth <= ${note}.clientWidth, ${texts}[1].length, !!${note}.querySelector('.fn-p b')]; })()`);
+  assert.deepEqual(geo, [true, true, true, 85, true, 1000, false], 'beside its block, in view, its long text trimmed');
+  // Opened, it is loaded whole, in a box that scrolls.
+  await page.evaluate(`${note}.querySelectorAll('.fn-more')[1].click()`);
+  const box = `${note}.querySelector('.fn-t.whole')`;
+  await waitFor(`${box}?.textContent.endsWith('THE END')`, 'the whole output');
+  assert.equal(await page.evaluate(`${box}.textContent.length`), long.length);
+  assert.ok(await page.evaluate(`${box}.clientHeight < 500 && ${box}.scrollHeight > 10000`), 'it scrolls in its box');
+  await page.evaluate(`(() => { ${box}.scrollTop = 1200; document.getElementById('fStage').scrollTop = 30; })()`);
+  const at = `[${box}.scrollTop, document.getElementById('fStage').scrollTop]`, was = await page.evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(${at}))))`);
+  assert.equal(was[0], 1200);
+  // A new action joins the block: the note stays on its own, and nothing in it or the view moves.
+  await post(...run(3, now + 10000, 'make clean', 'ok'), send(4, now + 12000));
+  await waitFor(`${note}.textContent.includes('1 of 3')`, 'the third action');
+  assert.deepEqual(await page.evaluate(at), was);
+  await page.evaluate(`${note}.querySelector('.fn-close').click()`);
+  await waitFor(`!${note} && !${block}.classList.contains('open')`, 'both closed');
+  await page.send('Emulation.clearDeviceMetricsOverride');
+  assert.deepEqual(page.errors, []);
+});
+
 test('Explain asks the model about terminal commands and shows its answer in a note beside the flow', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   // A stand-in for the Messages API that answers each request only when the test says so.
   const asked = [], held = [];

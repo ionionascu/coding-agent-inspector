@@ -77,7 +77,7 @@ To ask questions, start it with your key: `INSPECTOR_ANTHROPIC_API_KEY=... sessi
 The agents already export OpenTelemetry, and a collector with Grafana can chart it. The inspector reads the same events and puts each session back together:
 
 - **Every model call, whole.** The request, the response, tokens, cost and duration in one row you can open, beside the tool calls it asked for. A tag on each row names the model call it belongs to.
-- **Who talks to whom, and when.** A graph of the agent, its models, tools and subagents, and a flow of the session from top to bottom, with parallel calls and subagents side by side. Click a model call in the flow to see, beside it, what its request added and what its response said.
+- **Who talks to whom, and when.** A graph of the agent, its models, tools and subagents, and a flow of the session from top to bottom, with parallel calls and subagents side by side. Click a model call in the flow to see, beside it, what its request added and what its response said, or an action to see what was asked for and its result.
 - **Asked together, ran one at a time.** When one response asks for several tool calls and the agent runs them one after another, the list, the flow and Session Compare mark it. They say what the logged times show, not why.
 - **What the telemetry doesn't say outright.** Refusals, model fallbacks, responses cut off or silently discarded, interrupted calls, failed tool calls, and the files a command read or wrote.
 - **Who decided what.** Whether each tool call was approved or rejected, and the rule Claude Code's auto-mode reviewer cited when it refused one. When a hook or permission decision rewrote a call's input, what ran is shown beside what the model asked for.

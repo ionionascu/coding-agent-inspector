@@ -9,7 +9,7 @@ One Cargo package: two programs and an internal library (`src/lib.rs`). The page
 | Path | What it holds |
 | --- | --- |
 | `src/main.rs` | The inspector: the OTLP port, the UI port with its WebSocket and `/api/*`. |
-| `src/{otlp,model,store,bodies,digest,codex,web}.rs` | Decoding, the stored event and body summaries, storage, body files, what a request adds and a response says, filing Codex events, the `Host` and `Origin` checks. |
+| `src/{otlp,model,store,bodies,digest,action,codex,web}.rs` | Decoding, the stored event and body summaries, storage, body files, what a request adds and a response says, a tool call's input and result, filing Codex events, the `Host` and `Origin` checks. |
 | `src/data_dir.rs` | The default data folder, and moving a local one there. |
 | `src/launch.rs` | [One command](#one-command): `claude`, `codex` and `stop`. |
 | `src/{shell,rules,effects}.rs`, `rules/` | [Terminal command targets](#terminal-command-targets). |
@@ -66,6 +66,7 @@ Never show an inference as a fact, anywhere: show what was not logged as unknown
 - A message from another agent (a `user_prompt` that starts `<agent-message from="…">`) is not your prompt, in the flow or the graph. A subagent's `SubagentHandback` call is its result, not an action or a tool icon: show its report (the call's `message`, else the text of the last message it sent, not an update on the way) in the result block's details. A question with no answer logged does not read as answered. A rejected hand-back stays an action.
 - Draw an arrow back from a block of calls that provenance found copied from untrusted content to each block they copied from: the source call's block, or the result block of the subagent whose message (or Agent call result) it was. None to a source in the copying block itself, merged with it.
 - An open block of model calls has a note in the explanations' column (`callNotes` in `assets/flow.js`): one call at a time, what its request added since the model's last answer, and its response. The note closes with its block and stays on its call while others join. Explanations and these notes never cover each other, and look different: one is a model's word, the other what was captured. `src/digest.rs` reads the bodies, for compare too, and the page gets the cut texts (`/api/digest/<event id>`), never the whole body. Say what was left out or not captured, never that it was empty.
+- An open block of actions, or of questions to you, has a note too (`actionNote`), with the same arrows: one call at a time, what its model asked for, what ran when that was rewritten, and the result, after the outcome in the list's words (`rowView`). `src/action.rs` reads them (`/api/action`) as Explain and compare do (`Outputs`, `Inputs`, `executed_input`). The page gets the start of each text, and a long one whole only when you open it: never load it before. Say why a result is missing, and never show a rejected call as one that ran. When a block has a note and an explanation, both show, the explanation below.
 - Never scroll the flow by itself: keep the scroll position across live updates, and open a session at the top, also when coming back to it from the list or the graph. Keep a block's id while its steps go on, also a Codex call's from its request to its end, so an open block stays open.
 
 ## Session compare

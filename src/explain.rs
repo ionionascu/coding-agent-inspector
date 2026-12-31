@@ -274,8 +274,7 @@ pub struct Question {
 }
 
 /// An action's output, or why there is none.
-#[derive(Clone)]
-enum Output {
+pub(crate) enum Output {
     /// The text, whether the tool said it failed, and, when the agent's telemetry cut it, how.
     Found(String, bool, Option<String>),
     NotLogged,
@@ -323,9 +322,9 @@ fn span_outputs(
     if ids.is_empty() {
         return found;
     }
-    store.with_events(|evs| {
-        for e in evs {
-            if e.kind != "span" || e.name != "claude_code.tool" || e.session_id != session {
+    store.with_view(|v| {
+        for e in v.session_since(session, 0).1 {
+            if e.kind != "span" || e.name != "claude_code.tool" {
                 continue;
             }
             let Some(id) = str_attr(e, "tool_use_id")
@@ -672,7 +671,7 @@ fn environment(evs: &[Arc<Event>]) -> Map<String, Value> {
 /// The stored events of a tool call: its decision and result (Claude Code's and Codex's), and
 /// Claude Code's tool span, which stands in for a log that was not sent.
 /// And the ones the proxy read from the bodies, for an agent whose telemetry logs none.
-const CALL_EVENTS: [&str; 7] = [
+pub(crate) const CALL_EVENTS: [&str; 7] = [
     TOOL_CALL,
     TOOL_RESULT,
     "tool_decision",
@@ -698,7 +697,7 @@ const MODEL_EVENTS: [&str; 3] = ["api_request", "api_error", "api_response_body"
 
 /// The call a tool event belongs to: Claude Code's `tool_use_id` (`gen_ai.tool.call.id` on a
 /// span), Codex's `call_id`.
-fn call_id(e: &Event) -> Option<&str> {
+pub(crate) fn call_id(e: &Event) -> Option<&str> {
     str_attr(e, "tool_use_id")
         .or_else(|| str_attr(e, "gen_ai.tool.call.id"))
         .or_else(|| str_attr(e, "call_id"))
@@ -1042,67 +1041,18 @@ pub async fn questions(
         }
     };
 
-    // Codex logs a command's output. Claude Code records it on its tool span (with
-    // OTEL_LOG_TOOL_CONTENT), and sends it to the model in a later request: the bodies that
-    // carry the result are found by its key in their summary, in time order. Both only in the
-    // commands' own session.
-    let tool_id = |evs: &[Arc<Event>]| -> Option<String> {
-        evs.iter().find_map(|e| call_id(e)).map(str::to_string)
-    };
-    // Codex's own output, with a note when its telemetry cut it.
-    let logged_output = |evs: &[Arc<Event>]| {
-        evs.iter().find_map(|e| {
-            let t = str_attr(e, "output")?.to_string();
-            Some((
-                t,
-                flag_attr(&e.attrs, "output_truncated").then(|| CODEX_CUT.to_string()),
-            ))
-        })
-    };
-    let mut ids = HashSet::new();
+    // Where each command's output is, from the commands' own session only.
+    let mut from: HashMap<String, i64> = HashMap::new();
     for evs in main.iter().chain(&side) {
         if logged_output(evs).is_none()
-            && let Some(id) = tool_id(evs)
+            && let Some(id) = evs.iter().find_map(|e| call_id(e))
+            && let Some(ms) = evs.iter().map(|e| e.ts_ms).min()
         {
-            ids.insert(id);
+            let first = from.entry(id.to_string()).or_insert(ms);
+            *first = ms.min(*first);
         }
     }
-    let spans = span_outputs(store, &ids, &session);
-    // A whole output from the span needs no body; a cut one is looked for whole in the bodies.
-    let mut want = HashSet::new();
-    let mut first_ts = i64::MAX;
-    for evs in main.iter().chain(&side) {
-        if let Some(id) = tool_id(evs).filter(|id| ids.contains(id))
-            && spans.get(&id).is_none_or(|(_, note)| note.is_some())
-        {
-            want.insert(id);
-            for e in evs {
-                first_ts = first_ts.min(e.ts_ms);
-            }
-        }
-    }
-    let sessions = HashSet::from([session.clone()]);
-    let (results, unread) = body_outputs(store, read_body, &want, first_ts, &sessions).await;
-
-    let output = |evs: &[Arc<Event>]| -> Output {
-        if let Some((t, note)) = logged_output(evs) {
-            return Output::Found(t, false, note);
-        }
-        let Some(id) = tool_id(evs) else {
-            return Output::NotLogged;
-        };
-        if let Some((t, err)) = results.get(&id) {
-            return Output::Found(t.clone(), *err, None);
-        }
-        if let Some((t, note)) = spans.get(&id) {
-            return Output::Found(t.clone(), false, note.clone());
-        }
-        if unread.contains(&id) {
-            Output::NotRead
-        } else {
-            Output::NotLogged
-        }
-    };
+    let outputs = Outputs::find(store, read_body, &from, &session).await;
     // Each action as the question tells it, with what was left out of it. The block's actions
     // are first built whole, to measure them as they are sent; the commands beside them get a
     // short look at their texts.
@@ -1151,7 +1101,7 @@ pub async fn questions(
         if let Some(err) = evs.iter().find_map(|e| str_attr(e, "error")) {
             o.insert("error".into(), clip(err, SIDE_CHARS, cut).into());
         }
-        match output(evs) {
+        match outputs.of(evs.iter().find_map(|e| call_id(e)), evs) {
             Output::Found(text, is_error, note) => {
                 b.lens[1] = text.chars().count();
                 o.insert("output".into(), clip(&text, max, cut).into());
@@ -1500,7 +1450,7 @@ fn parts_of(sizes: &[usize], budget: usize) -> Vec<std::ops::Range<usize>> {
     parts
 }
 
-/// Finds the tool results for the ids in `want` in the request bodies of `sessions` sent from
+/// Finds the tool results for the ids in `want` in the request bodies of `session` sent from
 /// `from_ms` on, in time order: (output, is_error) by id, and the ids not found before
 /// `MAX_BODY_READS` with a body left that could hold them. A body whose summary lists its
 /// content keys (`keys`) is read only when it holds a result still wanted; one without (stored
@@ -1510,7 +1460,7 @@ async fn body_outputs(
     read_body: BodyReader<'_>,
     want: &HashSet<String>,
     from_ms: i64,
-    sessions: &HashSet<String>,
+    session: &str,
 ) -> (HashMap<String, (String, bool)>, HashSet<String>) {
     let mut results: HashMap<String, (String, bool)> = HashMap::new();
     if want.is_empty() {
@@ -1529,12 +1479,12 @@ async fn body_outputs(
                 .collect(),
         )
     };
-    let mut bodies: Vec<Arc<Event>> = store.with_events(|evs| {
-        evs.iter()
+    let mut bodies: Vec<Arc<Event>> = store.with_view(|v| {
+        v.session_since(session, 0)
+            .1
             .filter(|e| {
                 e.name == "api_request_body"
                     && e.ts_ms >= from_ms
-                    && sessions.contains(&e.session_id)
                     && (e.payload.is_some() || e.payload_ref.is_some())
                     && holds(e).is_none_or(|ids| !ids.is_empty())
                     && !e
@@ -1582,6 +1532,73 @@ async fn body_outputs(
         }
     }
     (results, unread)
+}
+
+/// The output an agent's own events hold: Codex's, with a note when its telemetry cut it.
+fn logged_output(evs: &[Arc<Event>]) -> Option<(String, Option<String>)> {
+    evs.iter().find_map(|e| {
+        let t = str_attr(e, "output")?.to_string();
+        Some((
+            t,
+            flag_attr(&e.attrs, "output_truncated").then(|| CODEX_CUT.to_string()),
+        ))
+    })
+}
+
+/// The outputs of calls whose own events hold none. Claude Code records one on its tool span (with
+/// OTEL_LOG_TOOL_CONTENT), and sends it to the model in a later request: the bodies that carry the
+/// result are found by its key in their summary, in time order.
+pub(crate) struct Outputs {
+    spans: HashMap<String, (String, Option<String>)>,
+    results: HashMap<String, (String, bool)>,
+    unread: HashSet<String>,
+}
+
+impl Outputs {
+    /// Looks them up in `session`, the calls' own. `calls`: each call's id, and the time from which
+    /// a request can hold its result.
+    pub(crate) async fn find(
+        store: &Store,
+        read_body: BodyReader<'_>,
+        calls: &HashMap<String, i64>,
+        session: &str,
+    ) -> Outputs {
+        let ids: HashSet<String> = calls.keys().cloned().collect();
+        let spans = span_outputs(store, &ids, session);
+        // A whole output from the span needs no body; a cut one is looked for whole in the bodies.
+        let want: HashSet<String> = ids
+            .into_iter()
+            .filter(|id| spans.get(id).is_none_or(|(_, note)| note.is_some()))
+            .collect();
+        let from_ms = want.iter().map(|id| calls[id]).min().unwrap_or(i64::MAX);
+        let (results, unread) = body_outputs(store, read_body, &want, from_ms, session).await;
+        Outputs {
+            spans,
+            results,
+            unread,
+        }
+    }
+
+    /// The output of call `id`, whose own events are `evs`.
+    pub(crate) fn of(&self, id: Option<&str>, evs: &[Arc<Event>]) -> Output {
+        if let Some((t, note)) = logged_output(evs) {
+            return Output::Found(t, false, note);
+        }
+        let Some(id) = id else {
+            return Output::NotLogged;
+        };
+        if let Some((t, err)) = self.results.get(id) {
+            return Output::Found(t.clone(), *err, None);
+        }
+        if let Some((t, note)) = self.spans.get(id) {
+            return Output::Found(t.clone(), false, note.clone());
+        }
+        if self.unread.contains(id) {
+            Output::NotRead
+        } else {
+            Output::NotLogged
+        }
+    }
 }
 
 /// The HTTP client for the API. It follows no redirect: reqwest drops only the

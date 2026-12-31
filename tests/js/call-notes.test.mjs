@@ -1,5 +1,6 @@
-// Notes of model calls in the flow view (assets/flow.js): an open block of model calls has a note in
-// the explanations' column, with what one of its calls sent and what came back.
+// Notes of model calls and actions in the flow view (assets/flow.js): an open block of model calls has a
+// note in the explanations' column, with what one of its calls sent and what came back, and an open block
+// of tool calls or questions one with what a call was asked to do and its result.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { load, log, reset, fakeDom } from './harness.mjs';
@@ -25,10 +26,18 @@ const turn = (s, n, { tool = true } = {}) => [
 ];
 
 // The flow page of session f1. `answers`: event id -> what /api/digest answers (else it never does);
-// `full`: event id -> what /api/events answers.
-function page(events, answers = new Map(), full = {}) {
-  const asked = [], dom = fakeDom();
+// `full`: event id -> what /api/events answers; `acts`: tool call id -> what /api/action answers, by
+// what is asked for ('start', or the text to have whole), else it never does.
+function page(events, answers = new Map(), full = {}, acts = {}) {
+  const asked = [], actions = [], dom = fakeDom();
   const fetch = url => {
+    const act = /^\/api\/action\?session=([^&]*)&call=([^&]*)(?:&whole=(\w+))?$/.exec(url)?.slice(1).map(x => x && decodeURIComponent(x));
+    if (act) {
+      const [session, call, whole = 'start'] = act, a = acts[call]?.[whole];
+      actions.push([session, call, whole].join(' '));
+      return a === undefined ? new Promise(() => {}) : a instanceof Error ? Promise.reject(a)
+        : Promise.resolve(typeof a === 'number' ? { ok: false, status: a } : { ok: true, status: 200, json: () => Promise.resolve(a) });
+    }
     const id = /^\/api\/digest\/(\d+)$/.exec(url)?.[1];
     const whole = full[/^\/api\/events\/(\d+)$/.exec(url)?.[1]];
     if (whole) return Promise.resolve({ ok: true, json: () => Promise.resolve(whole) });
@@ -52,7 +61,7 @@ function page(events, answers = new Map(), full = {}) {
   const texts = n => n.findAll('fn-p').map(t => t.textContent);
   const lines = n => n.findAll('fn-line').map(t => t.textContent);
   draw();
-  return { pg, add, asked, answers, draw, settle, canvas, block, note, labels, texts, lines };
+  return { pg, add, asked, actions, answers, draw, settle, canvas, block, note, labels, texts, lines };
 }
 
 test('a click on a thinking block opens it and a note of its call: what the request added, and the answer', async () => {
@@ -89,10 +98,15 @@ test('a click on a thinking block opens it and a note of its call: what the requ
   assert.equal(p.asked.length, 2, 'not read again');
 });
 
-test('only blocks of model calls get such a note', () => {
-  const p = page([log('user_prompt', { prompt: 'go' }, at(0)), ...turn(2, 1)]);
-  for (const id of ['p:1', 't:u1']) p.block(id).click();
+test('a prompt, a subagent, its result and the end of the session get no note', () => {
+  const p = page([log('user_prompt', { prompt: 'go' }, at(0)), log('tool_decision', { tool_use_id: 'g1', tool_name: 'Agent', decision: 'accept' }, at(1)),
+    log('api_request', { model: Q.model, query_source: 'agent:custom', agent_id: 'a1111111111111111', request_id: 'q1' }, at(2)),
+    log('subagent_completed', { agent_id: 'a1111111111111111', agent_type: 'general-purpose' }, at(3)), log('tool_result', { tool_use_id: 'g1', tool_name: 'Agent', success: 'true' }, at(3)),
+    log('user_prompt', { prompt: '/exit', command_name: 'exit', command_source: 'builtin' }, at(5))]);
+  const kinds = ['k-prompt', 'k-agent', 'k-merge', 'k-end'];
+  for (const k of kinds) { const b = p.canvas.findAll('fb').find(x => x.classList.contains(k)); assert.ok(b, k); b.click(); }
   p.draw();
+  assert.equal(p.canvas.findAll('fb').filter(b => b.classList.contains('open')).length, 4);
   assert.equal(p.canvas.findAll('fn').length, 0);
 });
 
@@ -465,4 +479,224 @@ test('subagents started together count by their whole runs', async () => {
     log('api_request', { ...Q, request_id: 'r1', duration_ms: 1000 }, at(2)), ...agent('g1', 'a1111111111111111', 3, 9), ...agent('g2', 'a2222222222222222', 3.2, 12)];
   const p = page(evs);
   assert.match(p.block('m:b1').findAll('fb-x')[0].textContent, /asked together, ran at the same time$/);
+});
+
+// ------------------------------------------------------------------ actions
+const did = (asked, result, o = {}) => ({ asked: asked == null ? null : said(asked), from_response: true, ran: null, ran_cut: [],
+  result: result == null ? null : { ...said(result), error: false, note: null }, missing: result == null ? 'not_logged' : null, ...o });
+const secs = n => n.findAll('fn-sec').map(x => x.textContent);
+// Terminal commands [id, attributes of its result, or null while it runs], each asked for by a turn of its own.
+const commands = (...cmds) => [log('user_prompt', { prompt: 'go' }, at(0)), ...cmds.flatMap(([id, end], i) => {
+  const a = { tool_use_id: id, tool_name: 'Bash', tool_parameters: JSON.stringify({ full_command: 'run ' + id }) };
+  return [log('tool_decision', { ...a, decision: 'accept', source: 'config' }, at(2 + 4 * i)), ...(end ? [log('tool_result', { ...a, success: 'true', duration_ms: 1000, ...end }, at(3 + 4 * i))] : [])];
+})];
+
+test('a click on an action block opens it and a note of its latest call: what was asked for, and the result', async () => {
+  const p = page(commands(['a', {}], ['b', {}], ['c', { success: 'false', error: 'Shell command failed', exit_code: '2' }]), undefined, {},
+    { a: { start: did('command: run a', 'first') }, b: { start: did('command: run b', '') }, c: { start: did('command: run c\ndescription: Try', 'boom', { result: { ...said('boom'), error: true, note: null } }) } });
+  assert.deepEqual(p.actions, [], 'nothing is read before the click');
+  p.block('t:a').click();
+  p.draw();
+  assert.ok(p.block('t:a').classList.contains('open'), 'the block still lists its calls');
+  assert.equal(p.block('t:a').findAll('fb-d')[0].children.length, 3);
+  assert.equal(p.lines(p.note('t:a')).filter(t => t === 'Loading…').length, 2);
+  await p.settle();
+  let n = p.note('t:a');
+  assert.deepEqual(p.actions, ['f1 c start'], 'only the call shown is read');
+  assert.deepEqual([secs(n), p.labels(n), p.texts(n)], [['Action requested', 'Result'], ['input', 'output'], ['command: run c\ndescription: Try', 'boom']]);
+  const outcome = n.findAll('fn-line')[0];
+  assert.equal(outcome.textContent, 'accept (config) · ✗ failed: exit code 2 (Shell command failed)', 'the outcome in the words of the list');
+  assert.ok(outcome.classList.contains('bad') && n.findAll('fn-ph')[1].classList.contains('bad'));
+  assert.equal(n.findAll('fn-m')[0].textContent, 'Bash');
+  assert.match(n.findAll('fn-meta')[0].textContent, / · 1\.0s$/);
+  assert.equal(p.canvas.findAll('fn-title')[0].textContent, 'Actions');
+  // The arrows step through the block's calls.
+  const step = c => p.note('t:a').findAll(c)[0], nav = () => step('fn-nav').textContent;
+  assert.deepEqual([nav(), step('fn-next').getAttribute('disabled'), step('fn-prev').getAttribute('title')], ['‹3 of 3›', '', 'Previous action']);
+  step('fn-prev').click();
+  await p.settle();
+  assert.deepEqual([nav(), p.texts(p.note('t:a'))], ['‹2 of 3›', ['command: run b']]);
+  assert.deepEqual(p.lines(p.note('t:a')), ['accept (config) · ✓ success', 'An empty result.']);
+  step('fn-prev').click();
+  await p.settle();
+  assert.deepEqual([nav(), step('fn-prev').getAttribute('disabled'), p.texts(p.note('t:a'))[1]], ['‹1 of 3›', '', 'first']);
+  // A call that joins the block leaves the note on its own.
+  p.add(commands(['d', {}]).slice(1).map(e => ({ ...e, ts_ms: e.ts_ms + 12_000 })));
+  await p.settle();
+  assert.equal(nav(), '‹1 of 4›');
+  step('fn-close').click();
+  p.draw();
+  assert.equal(p.note('t:a'), undefined);
+  assert.equal(p.block('t:a').classList.contains('open'), false);
+});
+
+test('a long text is loaded whole only once it is opened, and keeps its place in its box', async () => {
+  const whole = 'x'.repeat(5000), start = { text: 'x'.repeat(1000), chars: 5000 };
+  const acts = { a: { start: did('command: run a', '', { result: { ...start, error: false, note: null } }), result: new Error('offline') } };
+  const p = page(commands(['a', {}]), undefined, {}, acts);
+  p.block('t:a').click();
+  await p.settle();
+  const more = () => p.note('t:a').findAll('fn-more'), box = () => p.note('t:a').findAll('whole')[0];
+  assert.deepEqual(more().map(b => b.getAttribute('hidden')), ['', null], 'only the long text offers more');
+  assert.deepEqual(p.actions, ['f1 a start']);
+  more()[1].click();
+  p.draw();
+  assert.ok(p.lines(p.note('t:a')).includes('Loading the rest…'));
+  await p.settle();
+  assert.ok(p.lines(p.note('t:a')).includes('The rest is not shown: it could not be fetched: offline.'));
+  // Closed and opened again, it is tried again.
+  acts.a.result = { text: whole, chars: 5000 };
+  more()[1].click(); p.draw(); more()[1].click();
+  await p.settle();
+  assert.equal(box().textContent, whole);
+  assert.deepEqual(p.actions, ['f1 a start', 'f1 a result', 'f1 a result']);
+  assert.equal(p.lines(p.note('t:a')).length, 1, 'nothing is left out');
+  box().scrollTop = 300; for (const fn of box().listeners.scroll) fn();
+  p.add(commands(['z', {}]).slice(1).map(e => ({ ...e, ts_ms: e.ts_ms + 8_000 })));
+  p.draw();
+  assert.equal(box().scrollTop, 300, 'drawn again where it was');
+  assert.equal(p.actions.length, 3, 'while it is open it is not loaded again');
+  // Closed, stepped away from or closed with its block, its whole text is let go.
+  const kept = () => [...p.pg.S.done.values()].flatMap(r => Object.keys(r.whole)).length;
+  const reopen = async () => { more()[1].click(); await p.settle(); assert.equal(box().textContent, whole); assert.equal(kept(), 1); };
+  assert.equal(kept(), 1);
+  more()[1].click(); p.draw();
+  assert.equal(kept(), 0);
+  await reopen();
+  p.note('t:a').findAll('fn-next')[0].click(); p.draw();
+  assert.equal(kept(), 0);
+  p.note('t:a').findAll('fn-prev')[0].click(); p.draw();
+  await reopen();
+  p.block('t:a').click(); p.draw();
+  assert.equal(kept(), 0);
+});
+
+test('a text past the limit of what is shown whole says how much is left out', async () => {
+  const start = { text: 'y'.repeat(1000), chars: 3000 };
+  const p = page(commands(['a', {}]), undefined, {}, { a: { start: did('', 'ok', { asked: start }), asked: { text: 'y'.repeat(2000), chars: 3000 } } });
+  p.block('t:a').click();
+  await p.settle();
+  p.note('t:a').findAll('fn-more')[0].click();
+  await p.settle();
+  assert.ok(p.lines(p.note('t:a')).includes('… 1,000 more characters: too long to show whole here'));
+});
+
+test('a running action says so, and its result comes in with the request that brings it back', async () => {
+  const acts = { a: { start: did('command: run a', null) } }, evs = commands(['a', null]);
+  const p = page(evs, undefined, {}, acts);
+  p.block('t:a').click();
+  await p.settle();
+  assert.deepEqual(p.lines(p.note('t:a')), ['accept (config) · running…'], 'nothing is missing yet');
+  p.add(commands(['a', {}]).slice(2));
+  await p.settle();
+  assert.equal(p.lines(p.note('t:a'))[1], 'Not logged: needs OTEL_LOG_RAW_API_BODIES (see Setup).');
+  const back = n => body(log('api_request_body', { ...Q, request_body_id: n }, at(5, { summary: { anchor: [p.pg.Flow.fnv64('r:a')], keys: [] } })));
+  // The request that brings it back can't be read.
+  acts.a.start = did('command: run a', null, { missing: 'body_missing' });
+  p.add([back('x')]);
+  await p.settle();
+  assert.match(p.lines(p.note('t:a'))[1], /^Not shown: a request that may hold it could not be read/);
+  p.draw();
+  assert.equal(p.actions.length, 3, 'nothing new was logged');
+  // A later one that holds it only in its history does, without a click.
+  acts.a.start = did('command: run a', 'done');
+  p.add([body(log('api_request_body', { ...Q, request_body_id: 'y' }, at(6, { summary: { anchor: ['other'], keys: [p.pg.Flow.fnv64('r:a'), 'other'] } })))]);
+  await p.settle();
+  assert.equal(p.texts(p.note('t:a'))[1], 'done');
+  assert.equal(p.actions.length, 4);
+  p.add([back('z')]);
+  await p.settle();
+  assert.equal(p.actions.length, 4, 'a result known whole is not read again');
+});
+
+test('a result that is not there says why, and is looked for again at the next click', async () => {
+  const acts = { a: { start: did(null, null, { from_response: false, missing: 'body_missing' }) } };
+  const p = page(commands(['a', {}]), undefined, {}, acts), lines = () => p.lines(p.note('t:a'));
+  const again = async v => { acts.a.start = v; p.block('t:a').click(); p.block('t:a').click(); await p.settle(); };
+  p.block('t:a').click();
+  await p.settle();
+  assert.deepEqual(lines(), ['Not logged: needs OTEL_LOG_TOOL_DETAILS or OTEL_LOG_RAW_API_BODIES (see Setup).', 'accept (config) · ✓ success',
+    'Not shown: a request that may hold it could not be read (its body is no longer in the data folder).']);
+  await again(did('command: ru…[900 chars]', null, { from_response: false, missing: 'not_read' }));
+  assert.deepEqual([lines()[0], lines()[2]], ["From the agent's logs, which cut long values.", "Not looked up: it was not found before the inspector's lookup limit, so it may have been logged."]);
+  // A failed fetch keeps what was shown, and says so.
+  await again(500);
+  assert.equal(lines()[3], 'What was logged since is not shown: it could not be fetched: the inspector answered HTTP 500.');
+  await again(did('command: run a', 'part', { result: { ...said('part'), error: false, note: 'Cut by telemetry' } }));
+  assert.deepEqual([p.texts(p.note('t:a')), lines()], [['command: run a', 'part'], ['accept (config) · ✓ success', 'Cut by telemetry.']]);
+  reset();
+  const q = page(commands(['a', {}]), undefined, {}, { a: { start: 404 } });
+  q.block('t:a').click();
+  await q.settle();
+  assert.equal(q.lines(q.note('t:a'))[0], 'Not shown: it could not be fetched: the inspector answered HTTP 404.');
+});
+
+test('an action rewritten before it ran shows what was asked for and what ran; a rejected one never ran', async () => {
+  const rewritten = did('command: rm x', 'ok', { ran: said('command: ls'), ran_cut: ['content'] });
+  const p = page(commands(['a', {}]), undefined, {}, { a: { start: rewritten } });
+  p.block('t:a').click();
+  await p.settle();
+  assert.deepEqual([p.labels(p.note('t:a')), p.texts(p.note('t:a'))], [['asked for', 'what ran', 'output'], ['command: rm x', 'command: ls', 'ok']]);
+  assert.match(p.lines(p.note('t:a'))[0], /^↻ It ran with another input than its model asked for/);
+  assert.equal(p.lines(p.note('t:a'))[1], 'Of what ran, not logged whole: content.');
+  reset();
+  const evs = commands(['a', null]);
+  evs[1].attrs.decision = 'reject';
+  const q = page(evs, undefined, {}, { a: { start: rewritten } });
+  q.block('t:a').click();
+  await q.settle();
+  assert.deepEqual(q.labels(q.note('t:a')), ['input', 'what its model was told instead']);
+});
+
+test('a question to you shows what was asked and your answer', async () => {
+  const a = { tool_use_id: 'q', tool_name: 'AskUserQuestion', tool_input: '{"question":"Which?"}' };
+  const p = page([log('user_prompt', { prompt: 'go' }, at(0)), log('tool_decision', { ...a, decision: 'accept' }, at(2)), log('tool_result', { ...a, success: 'true' }, at(9))],
+    undefined, {}, { q: { start: did('question: Which?', 'This one') } });
+  p.block('t:q').click();
+  await p.settle();
+  const n = p.note('t:q');
+  assert.ok(n.classList.contains('k-ask'));
+  assert.deepEqual([p.labels(n), p.texts(n)], [['input', 'answer'], ['question: Which?', 'This one']]);
+});
+
+test('an action and its explanation are both shown, the explanation below', async () => {
+  const p = page(commands(['a', {}]), undefined, {}, { a: { start: did('command: run a', 'done') } });
+  p.pg.Flow.F.notes.set('f1', new Map([['t:a', { state: 'done', open: false, model: 'claude-haiku-5-5', data: { summary: 'Runs a step.', explanation: '', risk: 'none', concerns: [] } }]]));
+  p.block('t:a').click();
+  await p.settle();
+  const [own, explained] = p.canvas.findAll('fn'), top = n => Number(/top:(\d+)/.exec(n.getAttribute('style'))[1]);
+  assert.deepEqual([own.classList.contains('call'), explained.classList.contains('call')], [true, false]);
+  assert.ok(top(explained) >= top(own) + p.pg.Flow.noteHeight(p.pg.Flow.F.callNotes.get('t:a')), 'neither covers the other');
+  assert.equal(p.canvas.findAll('fn-title')[0].textContent, 'Actions · Explanations');
+  p.block('t:a').click();
+  p.draw();
+  assert.deepEqual(p.canvas.findAll('fn').map(n => n.classList.contains('call')), [false]);
+});
+
+test('a Codex action is asked for in its own thread, and one that no call id names is not asked for', async () => {
+  const cx = (name, attrs, s) => log(name, { 'conversation.id': 'f1', ...attrs }, at(s));
+  const p = page([cx('codex.user_prompt', { prompt: 'go' }, 0),
+    cx('codex.tool_result', { tool_name: 'exec_command', call_id: 'c1', arguments: '{"cmd":"ls"}', output: '', success: 'true' }, 3)], undefined, {}, { c1: { start: did(null, null) } });
+  p.block('t:c1').click();
+  await p.settle();
+  assert.deepEqual(p.actions, ['f1 c1 start']);
+  assert.deepEqual(p.lines(p.note('t:c1')).filter(t => /^Not/.test(t)), ["Not logged: Codex's telemetry holds no input of it.", "Not logged: Codex's telemetry holds no output of it."]);
+  reset();
+  const q = page([log('user_prompt', { prompt: 'go' }, at(0)), log('tool_result', { tool_name: 'Bash', success: 'true', tool_parameters: '{"full_command":"ls"}' }, at(2))]);
+  const b = q.canvas.findAll('fb').find(x => x.classList.contains('k-tool'));
+  b.click();
+  await q.settle();
+  assert.deepEqual([q.actions, q.texts(q.note(b.dataset.id)), q.lines(q.note(b.dataset.id)).at(-1)], [[], ['ls'], 'Not shown: its events name no call.']);
+});
+
+test('an output Codex cut is not looked for again in later requests, which can\'t complete it', async () => {
+  const cx = (name, attrs, s) => log(name, { 'conversation.id': 'f1', ...attrs }, at(s));
+  const p = page([cx('codex.user_prompt', { prompt: 'go' }, 0), cx('codex.tool_result', { tool_name: 'exec_command', call_id: 'c1', arguments: '{"cmd":"ls"}', output: 'a', success: 'true' }, 3)],
+    undefined, {}, { c1: { start: did('cmd: ls', '', { from_response: false, result: { ...said('a'), error: false, note: 'Cut' } }) } });
+  p.block('t:c1').click();
+  await p.settle();
+  p.add([body(log('api_request_body', { 'inspector.source': 'proxy', request_body_id: 'p1' }, at(5, { summary: {} })))]);
+  await p.settle();
+  assert.ok(p.lines(p.note('t:c1')).includes('Cut.'));
+  assert.equal(p.actions.length, 1);
 });
