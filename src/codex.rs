@@ -11,7 +11,7 @@
 
 use crate::model::{Event, PREVIEW_CHARS, UNKNOWN_SESSION, truncate_strings};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 pub const AGENT_COMMUNICATION: &str = "codex.agent_communication";
@@ -86,6 +86,102 @@ fn thread_of(e: &Event) -> &str {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or(&e.session_id)
+}
+
+/// How Codex's request for a session's title starts, what comes before the prompt it quotes, the most
+/// bytes of the whole request, and how long after that prompt it can be sent. `titleRequest` in
+/// assets/codex.js reads such a request alike, and says where the format is from.
+const TITLE_ASK: &str = "Generate a concise, single-line task title of at most ";
+const TITLE_QUOTE: &str = "\n\nUser prompt:\n";
+const TITLE_BYTES: usize = 960;
+const TITLE_WAIT_MS: i64 = 60_000;
+
+/// A prompt a Codex thread was given: yours, or the request for a title that quotes yours.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prompt {
+    pub thread: String,
+    pub ts_ms: i64,
+    /// Of a title request, what it quotes. Of yours, no more than such a request can quote.
+    text: String,
+    /// The bytes a title request had for your prompt; none for a prompt of yours.
+    room: Option<usize>,
+}
+
+/// The start of `s` that fits in `max` bytes, without half a character.
+fn fit(s: &str, max: usize) -> &str {
+    let mut end = max.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// What a prompt event says for matching titles; none for another event or a hidden prompt.
+pub fn prompt(e: &Event) -> Option<Prompt> {
+    let text = |k: &str| e.attrs.get(k).and_then(Value::as_str);
+    let p = text("prompt").filter(|_| e.name == "codex.user_prompt")?;
+    let thread = text("conversation.id").filter(|t| !t.is_empty())?;
+    let (text, room) = if p.starts_with(TITLE_ASK) {
+        let from = p.find(TITLE_QUOTE)? + TITLE_QUOTE.len();
+        (p[from..].trim(), Some(TITLE_BYTES.saturating_sub(from)))
+    } else {
+        (fit(p.trim(), TITLE_BYTES), None)
+    };
+    let hidden = ["", "redacted", "[redacted]"].contains(&text.to_lowercase().as_str());
+    (!hidden).then(|| Prompt {
+        thread: thread.to_string(),
+        ts_ms: e.ts_ms,
+        text: text.to_string(),
+        room,
+    })
+}
+
+impl Prompt {
+    /// Whether it asks for a title.
+    pub fn is_title_request(&self) -> bool {
+        self.room.is_some()
+    }
+
+    /// Whether this title request quotes `p`, a prompt of yours sent shortly before it.
+    fn quotes(&self, p: &Prompt) -> bool {
+        self.room.is_some_and(|room| {
+            p.thread != self.thread
+                && (0..=TITLE_WAIT_MS).contains(&(self.ts_ms - p.ts_ms))
+                && fit(&p.text, room).trim() == self.text
+        })
+    }
+}
+
+/// The threads that asked for a title, each with the thread whose prompt it quotes, when only one
+/// fits (`pairTitle` in assets/index.html). `prompts`: in the order they arrived.
+pub fn title_links<'a>(prompts: impl IntoIterator<Item = &'a Prompt>) -> Vec<(String, String)> {
+    let (asks, yours): (Vec<_>, Vec<_>) = prompts.into_iter().partition(|p| p.is_title_request());
+    // By how they start, which a request always quotes.
+    let start = |p: &Prompt| {
+        p.text
+            .chars()
+            .take(40)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let mut by_start: HashMap<String, Vec<&Prompt>> = HashMap::new();
+    for p in yours {
+        by_start.entry(start(p)).or_default().push(p);
+    }
+    let (mut links, mut titled) = (vec![], HashSet::new());
+    for ask in asks {
+        let near = by_start.get(&start(ask)).into_iter().flatten();
+        let fits: HashSet<&str> = near
+            .filter(|p| !titled.contains(p.thread.as_str()) && ask.quotes(p))
+            .map(|p| p.thread.as_str())
+            .collect();
+        if let (1, Some(&thread)) = (fits.len(), fits.iter().next()) {
+            titled.insert(thread);
+            links.push((ask.thread.clone(), thread.to_string()));
+        }
+    }
+    links
 }
 
 /// The subagent whose thread an event of the session `root` belongs to; none for the main agent's
@@ -424,6 +520,94 @@ mod tests {
             assert_eq!(call_duration([&sent(failed)]), Some(40));
         }
         assert_eq!(call_duration([&done]), None, "its request was not captured");
+    }
+
+    fn asked(thread: &str, ts: i64, text: &str) -> Option<Prompt> {
+        let mut e = codex_log(
+            json!({"event.name": "codex.user_prompt", "conversation.id": thread, "prompt": text}),
+        );
+        e.ts_ms = ts;
+        prompt(&e)
+    }
+    /// A title request as Codex writes it: at most `TITLE_BYTES`, your prompt cut to fit.
+    fn title_ask(text: &str) -> String {
+        let head = format!("{TITLE_ASK}36 characters. Do not answer the request.{TITLE_QUOTE}");
+        format!("{head}{}", fit(text.trim(), TITLE_BYTES - head.len()))
+    }
+    fn links(prompts: &[Option<Prompt>]) -> Vec<(String, String)> {
+        title_links(prompts.iter().flatten())
+    }
+
+    #[test]
+    fn a_title_request_is_linked_to_the_thread_whose_prompt_it_quotes() {
+        let of = |yours: &str, quoted: &str, after: i64| {
+            links(&[
+                asked("root", 100_000, yours),
+                asked("names", 100_000 + after, &title_ask(quoted)),
+            ])
+        };
+        let linked = [("names".to_string(), "root".to_string())];
+        assert_eq!(of(" Fix it\n", "Fix it", 500), linked);
+        // Cut by bytes, never inside a character.
+        let long = format!("x{}", "é".repeat(900));
+        assert_eq!(of(&long, &long, 500), linked);
+        assert_eq!(of("Fix it", "Fix it", TITLE_WAIT_MS), linked);
+        let none: [(String, String); 0] = [];
+        for (yours, quoted, after) in [
+            ("Fix it now", "Fix it", 500),
+            ("Fix", "Fix it", 500),
+            ("Fix it", "Fix it", -1),
+            ("Fix it", "Fix it", TITLE_WAIT_MS + 1),
+            ("[REDACTED]", "[REDACTED]", 500),
+        ] {
+            assert_eq!(
+                of(yours, quoted, after),
+                none,
+                "{yours} / {quoted} / {after}"
+            );
+        }
+        // The name suggested on /rename quotes a conversation: none of this.
+        assert_eq!(
+            asked(
+                "names",
+                1,
+                &format!("{TITLE_ASK}36.\n\nRecent conversation messages:\nFix it")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_title_request_that_fits_two_threads_is_linked_to_neither() {
+        let ask = |t: &str, ts| asked(t, ts, &title_ask("go"));
+        let both = [asked("a", 1, "go"), asked("b", 2, "go"), ask("n", 3)];
+        assert!(links(&both).is_empty());
+        // One that has its title already is out of the question.
+        let turns = [
+            asked("a", 1, "go"),
+            ask("n1", 2),
+            asked("b", 3, "go"),
+            ask("n2", 4),
+        ];
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(links(&turns), [pair("n1", "a"), pair("n2", "b")]);
+    }
+
+    #[test]
+    fn a_title_request_reaches_the_page_whole_and_any_other_prompt_cut() {
+        let sent = |text: &str| {
+            let e = codex_log(
+                json!({"event.name": "codex.user_prompt", "conversation.id": "t", "prompt": text}),
+            );
+            e.lite_json()["attrs"]["prompt"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+        };
+        let long = "x".repeat(2_000);
+        assert_eq!(sent(&title_ask(&long)), TITLE_BYTES);
+        assert_eq!(sent(&long), PREVIEW_CHARS + 1);
     }
 
     #[test]

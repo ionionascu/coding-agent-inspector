@@ -158,7 +158,9 @@ impl Outcome {
             Outcome::Retried => "no response logged: the same request was sent again",
             Outcome::Cancelled => "no response logged: likely cancelled by the user",
             Outcome::Dropped => "no response logged: suggestion dropped at the next prompt",
-            Outcome::Interrupted => "no response logged: interrupted by a new request",
+            Outcome::Interrupted => {
+                "no response logged: interrupted by a new request, or by a stop of its subagent"
+            }
             Outcome::Superseded => "no response logged: a later call has already ended",
             Outcome::Exited => "no end logged before the session exited",
             Outcome::Waiting => "no response logged yet",
@@ -345,6 +347,8 @@ struct Session {
     id: String,
     /// The names of Codex's subagents, by thread.
     names: HashMap<String, String>,
+    /// The Codex threads that asked for a title.
+    titles: HashSet<String>,
     by_at: HashMap<String, Stored>,
     results: HashMap<String, String>,
     /// What recorded it, and what its agent calls itself: name and version.
@@ -378,6 +382,11 @@ impl Session {
         Ok(Session {
             id: id.to_string(),
             names: codex::agent_names(events.iter().map(|s| &*s.event)),
+            titles: events
+                .iter()
+                .filter_map(|s| codex::prompt(&s.event).filter(codex::Prompt::is_title_request))
+                .map(|p| p.thread)
+                .collect(),
             results: capture.results(&events, apart),
             recorded_by: match source(events.iter().map(|s| &*s.event)) {
                 "both" => "telemetry and the proxy",
@@ -429,8 +438,13 @@ impl Session {
                 put("subagent", Some(name.into()));
             }
             if let Some(t) = codex::subagent_thread(e, &self.id) {
-                let name = self.names.get(t).map_or(t, String::as_str);
-                put("subagent", Some(name.into()));
+                // The thread that asked for the session's title is no subagent.
+                if self.titles.contains(t) {
+                    put("purpose", Some("generate_session_title".into()));
+                } else {
+                    let name = self.names.get(t).map_or(t, String::as_str);
+                    put("subagent", Some(name.into()));
+                }
             }
             put("model", attr(e, "model").map(Into::into));
             put("purpose", attr(e, "query_source").map(Into::into));

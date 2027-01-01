@@ -13,6 +13,8 @@
 // - Subagents run in threads of their own (their own conversation.id). The page files each
 //   thread's events with the conversation that spawned it (threadLink); here a subagent's events
 //   get its thread id as agent_id, and the spawning thread as parent_agent_id (none for the root).
+// - The title of a session is asked for in a thread of its own too (titleRequest), which no event links
+//   to the session. Filed there, its call is a side call of the main agent, as Claude Code's is.
 // Codex event names and attributes as logged by Codex CLI 0.174 (see the README).
 
 const Codex = (() => {
@@ -21,6 +23,7 @@ const Codex = (() => {
   const truthy = v => v === true || String(v) === 'true';
   const failed = a => a.success != null && !truthy(a.success);
   const toNum = v => (v == null || v === '' || isNaN(Number(v))) ? null : Number(v);
+  const hiddenPrompt = p => p == null || p === '' || /^\[?redacted\]?$/i.test(String(p));
   const parse = s => { if (typeof s !== 'string') return s; try { return JSON.parse(s); } catch { return null; } };
   // UTF-8 length of a string, as Claude Code's tool_result_size_bytes counts it.
   const utf8Len = s => { let n = 0; for (const ch of String(s)) { const c = ch.codePointAt(0); n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4; } return n; };
@@ -44,6 +47,36 @@ const Codex = (() => {
     return c && p && c !== p ? { child: String(c), parent: String(p) } : null;
   }
 
+  // Codex's terminal UI asks for a session's title in a thread of its own, just after your prompt: fixed
+  // instructions, then your prompt, trimmed and cut so that the whole request is at most TITLE_BYTES
+  // (thread_title_prompt in its source, the same from 0.174.0 to 0.180.0). No event links the two
+  // threads: the quoted prompt does. src/codex.rs reads them alike, for session-compare. The name it
+  // suggests on /rename quotes a conversation instead, and is none until you take it: not read here.
+  const TITLE_ASK = 'Generate a concise, single-line task title of at most ', TITLE_QUOTE = '\n\nUser prompt:\n';
+  const TITLE_BYTES = 960, TITLE_WAIT = 60_000;
+  const TITLE_SOURCE = 'generate_session_title';   // Claude Code's name for such a call
+  // What such a request quotes: { thread, ts, quote, room (bytes it had for your prompt) }, else null.
+  function titleRequest(e) {
+    const p = e?.name === 'codex.user_prompt' ? e.attrs?.prompt : null, thread = e?.attrs?.['conversation.id'];
+    if (typeof p !== 'string' || !thread || !p.startsWith(TITLE_ASK)) return null;
+    const at = p.indexOf(TITLE_QUOTE), from = at + TITLE_QUOTE.length;
+    if (at < 0 || !p.slice(from).trim()) return null;
+    return { thread: String(thread), ts: e.ts_ms, quote: p.slice(from).trim(), room: TITLE_BYTES - utf8Len(p.slice(0, from)) };
+  }
+  // A prompt that such a request can quote, else null: one logged with its text, in a thread it names.
+  function titledPrompt(e) {
+    const p = e?.name === 'codex.user_prompt' ? e.attrs?.prompt : null, thread = e?.attrs?.['conversation.id'];
+    if (typeof p !== 'string' || !p.trim() || !thread || hiddenPrompt(p) || p.startsWith(TITLE_ASK)) return null;
+    return { thread: String(thread), ts: e.ts_ms, text: p.trim() };
+  }
+  // Whether title request `ask` quotes prompt `p`, sent at most TITLE_WAIT before it.
+  function quotes(ask, p) {
+    if (p.thread === ask.thread || p.ts > ask.ts || ask.ts - p.ts > TITLE_WAIT) return false;
+    let end = 0, bytes = 0;
+    for (const ch of p.text) { bytes += utf8Len(ch); if (bytes > ask.room) break; end += ch.length; }
+    return p.text.slice(0, end).trim() === ask.quote;
+  }
+
   // Which tool calls run a terminal command, and the command they run.
   const TERMINAL = new Set(['exec_command', 'shell', 'local_shell', 'shell_command', 'container.exec', 'unified_exec']);
   // Tools whose output can end a terminal command and give its exit code: the command itself, or
@@ -64,6 +97,38 @@ const Codex = (() => {
   const patchFiles = s => [...String(s ?? '').matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)].map(m => m[1].trim());
   // The exit code a terminal call reports in its output (Codex formats it in the text).
   const exitCode = out => { const m = String(out ?? '').match(/(?:Process exited with code|Exit code:) (-?\d+)/); return m ? Number(m[1]) : null; };
+  // The session a terminal command still running when its call returned goes on in, from the header of
+  // its output (above "Output:", so that a command printing the same words names none), else null.
+  const sessionOf = out => String(out ?? '').split(/^Output:/m, 1)[0].match(/^Process running with session ID (\d+)/m)?.[1] ?? null;
+  // What a write_stdin call did, from its arguments: the session it names, and `how`: Ctrl+C (how
+  // Codex was seen to stop a command, in 0.174.0 to 0.179.0), other input, or, sending nothing, a
+  // check on the command. null for any other tool, and when the arguments can't be read.
+  function stdinOf(name, input) {
+    const args = name === 'write_stdin' ? parse(input) : null;
+    if (!args || typeof args !== 'object') return null;
+    const chars = String(args.chars ?? '');
+    return { session: args.session_id == null ? null : String(args.session_id), how: chars.includes('\x03') ? 'interrupt' : chars ? 'input' : 'check' };
+  }
+  // Tools that stop a subagent, or the turn it is in (interrupt_agent seen in Codex 0.180.0, which has
+  // close_agent and stop_agent for its other ways of running subagents).
+  const AGENT_STOPS = new Set(['interrupt_agent', 'close_agent', 'stop_agent']);
+  // The subagent such a call names: a thread id, or the path of its task, which a name alone is
+  // relative to the caller's own path (`agent_name` on its events, seen in 0.180.0). null for any
+  // other tool.
+  function stopTarget(a) {
+    const t = AGENT_STOPS.has(a.tool_name) ? parse(a.tool_input ?? a.arguments)?.target : null;
+    if (typeof t !== 'string' || !t) return null;
+    return { id: t, path: t.startsWith('/') ? t : a.agent_name ? `${a.agent_name}/${t}` : null };
+  }
+  // Whether such a call found its subagent no longer running, so that it stopped nothing, from the status
+  // its output gives (`{"completed": …}` for one that had finished). undefined when it gives none.
+  function wasIdle(a) {
+    const was = parse(a.output)?.previous_status;
+    return was == null ? undefined : was !== 'running' && was !== 'pending_init';
+  }
+  // The path of the task a spawn_agent call started, from its output.
+  const spawnedPath = a => a.tool_name === 'spawn_agent' ? parse(a.output)?.task_name ?? null : null;
+  const commandTool = name => TERMINAL.has(name);
   const lastSegment = p => String(p).split('/').filter(Boolean).pop() || String(p);
 
   // Fields a tool call adds to its events: tool_use_id, tool_input (Codex's arguments),
@@ -133,9 +198,9 @@ const Codex = (() => {
     }
     if (!ctx.role) switch (e.name) {
       case 'codex.user_prompt': {
+        if (ctx.title) break;   // Codex's own request, no prompt of yours
         name = 'user_prompt';
-        const p = a.prompt;
-        x.prompt = p == null || p === '' || /^\[?redacted\]?$/i.test(String(p)) ? '<REDACTED>' : p;
+        x.prompt = hiddenPrompt(a.prompt) ? '<REDACTED>' : a.prompt;
         break;
       }
       case 'codex.agent_response':
@@ -171,6 +236,8 @@ const Codex = (() => {
         } else minor = true;
         break;
     }
+    // Of a title's thread, only its call is of interest: the rest is Codex starting the thread.
+    if (ctx.title && !ctx.role && name !== 'assistant_response') minor = true;
     const out = { ...e, name, attrs: { ...a, ...x }, raw: e, rawName: e.name, ctx };
     if (minor) out.minor = true;
     return out;
@@ -202,17 +269,19 @@ const Codex = (() => {
     if (!events.some(e => isCodex(e) || isRelayed(e) || codexDebug(e))) return events;
     const threadOf = e => String(e.attrs?.['conversation.id'] || e.session_id || root);
     // Thread tree: each subagent thread and its parent, and each thread's agent path (/root/name).
-    const parent = links ?? new Map(), path = new Map();
+    const parent = links ?? new Map(), path = new Map(), titles = new Set();
     const above = t => { const seen = new Set([t]); for (let p = parent.get(t); p != null && !seen.has(p); p = parent.get(p)) seen.add(p); return seen; };
     for (const e of events) {
       const l = !links && threadLink(e);
       if (l && !parent.has(l.child) && !above(l.parent).has(l.child)) parent.set(l.child, l.parent);
       if (!isCodex(e) && !isRelayed(e)) continue;
-      const a = e.attrs || {};
+      const a = e.attrs || {}, ask = titleRequest(e);
+      if (ask && ask.thread !== root) titles.add(ask.thread);
       if (a.agent_name && !path.has(threadOf(e))) path.set(threadOf(e), String(a.agent_name));
     }
     const agentCtx = thread => {
       if (thread === root) return {};
+      if (titles.has(thread)) return { title: true, query_source: TITLE_SOURCE };
       const p = parent.get(thread), nm = path.get(thread);
       return { agent_id: thread, ...(p && p !== root ? { parent_agent_id: p } : {}), ...(nm ? { agent_name: lastSegment(nm) } : {}) };
     };
@@ -220,6 +289,9 @@ const Codex = (() => {
     // belongs to the response that asked for it: the open one (Codex starts a tool while the
     // response still streams), else the last that ended. The final answer follows its call's end.
     const open = new Map(), lastEnded = new Map(), ctxs = new Map(), since = new Map();
+    // The thread of each task path. A subagent that ran no tool names its path nowhere: it is the one its
+    // parent spawned since its last spawn_agent call returned, whose output gives the path.
+    const threadAt = new Map([...path].map(([t, p]) => [p, t])), spawned = new Map();
     for (const e of events) {
       if (!isCodex(e)) continue;
       // A message's sender is the thread that logged it (the event has no conversation.id).
@@ -260,6 +332,16 @@ const Codex = (() => {
           if (t && e.name !== 'codex.agent_response' && !call.tools.includes(t)) call.tools.push(t);
         }
       }
+      const child = message && threadLink(e)?.child;
+      if (child) spawned.set(thread, [...(spawned.get(thread) || []), child]);
+      if (e.name === 'codex.tool_result' && !failed(e.attrs || {})) {
+        const p = spawnedPath(e.attrs), kids = p && spawned.get(thread);
+        if (kids?.length === 1 && !threadAt.has(p)) threadAt.set(p, kids[0]);
+        if (p) spawned.delete(thread);
+        // Codex logs no end for the request a stopped subagent had open (seen in 0.180.0).
+        const to = stopTarget(e.attrs), at = to && [to.id, threadAt.get(to.path)].find(t => open.has(t));
+        if (at) { open.get(at).ctx.interrupted = 'halted'; open.delete(at); }
+      }
       ctxs.set(e.id, ctx);
     }
     // Outside any conversation, Codex's events are about Codex itself (its model list, its
@@ -268,6 +350,7 @@ const Codex = (() => {
     // A relayed call is its thread's too. The rest of it is as the page reads it already.
     const relayed = e => {
       const c = agentCtx(threadOf(e));
+      if (c.title) return { ...e, attrs: { ...e.attrs, query_source: c.query_source } };
       return c.agent_id ? { ...e, attrs: { ...e.attrs, agent_id: c.agent_id, ...(c.parent_agent_id ? { parent_agent_id: c.parent_agent_id } : {}), ...(c.agent_name ? { 'agent.name': c.agent_name } : {}) } } : e;
     };
     return events.map(e => isCodex(e) ? loose(mapOne(e, ctxs.get(e.id))) : isRelayed(e) ? relayed(e) : codexDebug(e) ? { ...e, minor: true } : e);
@@ -278,12 +361,13 @@ const Codex = (() => {
   const codexDebug = e => e.kind === 'log' && /codex/i.test(String(e.resource?.['service.name'] ?? ''))
     && (/^(DEBUG|TRACE)/i.test(String(e.attrs?.['otel.severity'] ?? '')) || e.session_id === UNKNOWN_SESSION);
 
-  // A request a later request of its thread interrupted: it will never see an end.
+  // A request a later request of its thread, or a stop of its subagent, interrupted: it will never see an end.
   const interrupted = e => !!e?.ctx?.interrupted;
+  const halted = e => e?.ctx?.interrupted === 'halted';   // by the stop
 
   // Whether a tool call was made by a code-mode script, not asked for by a response: it has an id of
   // Codex's own (exec-<uuid>, seen in 0.179.0).
   const scripted = id => /^exec-[0-9a-f]{8}-/.test(id);
 
-  return { isCodex, scripted, threadLink, canonical, mapOne, interrupted, commandOf, patchFiles, exitCode, toolFields, MINOR };
+  return { isCodex, scripted, threadLink, titleRequest, titledPrompt, quotes, canonical, mapOne, interrupted, halted, commandOf, patchFiles, exitCode, commandTool, stopTarget, wasIdle, spawnedPath, sessionOf, stdinOf, toolFields, MINOR };
 })();

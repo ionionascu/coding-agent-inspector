@@ -628,10 +628,15 @@ async fn a_codex_subagents_call_has_its_name_duration_and_cost() {
         codex("kid", "codex.sse_event", 4, json!({"event.kind": "response.completed", "output_token_count": "7", "usage.estimated_usd": "0.01"})),
         codex("kid", "codex.tool_result", 5, json!({"call_id": "k", "tool_name": "x", "agent_name": "/root/helper"})),
     ]);
+    // The thread Codex asked for the session's title in is no subagent of it.
+    dir.session("names", &[
+        codex("names", "codex.user_prompt", 6, json!({"prompt": "Generate a concise, single-line task title of at most 36 characters.\n\nUser prompt:\nGo"})),
+        codex("names", "codex.sse_event", 7, json!({"event.kind": "response.completed", "output_token_count": "9"})),
+    ]);
     let srv = Server::start(&dir, &[], &[]);
     let e = srv.json("/api/sessions/root").await["events"].clone();
     let call = |at: Value| json!({"tag": 1, "at": at, "outcome": "completed"});
-    let cell = json!({"column": 0, "session": "root", "calls": [call(json!([e[1]["at"], e[2]["at"]])), call(json!([e[0]["at"]])), call(json!([e[1]["at"]]))]});
+    let cell = json!({"column": 0, "session": "root", "calls": [call(json!([e[1]["at"], e[2]["at"]])), call(json!([e[0]["at"]])), call(json!([e[1]["at"]])), call(json!([e[5]["at"]]))]});
     let (status, v) = srv.post("/api/details", &json!({"cells": [cell]})).await;
     assert_eq!(status, 200, "{v}");
     let r = &v["cells"][0]["requests"];
@@ -643,6 +648,14 @@ async fn a_codex_subagents_call_has_its_name_duration_and_cost() {
     assert!(
         r[2].get("duration_ms").is_none(),
         "a request that waits: how long sending it took is not its duration"
+    );
+    assert_eq!(
+        (
+            &r[3]["purpose"],
+            &r[3]["output_tokens"],
+            r[3].get("subagent")
+        ),
+        (&json!("generate_session_title"), &json!(9), None)
     );
 }
 

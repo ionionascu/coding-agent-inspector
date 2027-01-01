@@ -431,6 +431,14 @@ test('a call whose output only quotes a launch is no background task', () => {
   assert.equal(g.edges.get('main>tool:read').inflight, 0);
 });
 
+test('regression: a TaskStop of a subagent does not end the only background command running', () => {
+  // A subagent's task has its agent id, which no launch line in a request body names.
+  const g = graph([...launch('b1', 'Bash', T(1), { command: 'serve a', run_in_background: true }),
+    log('api_request', { request_id: 'r1', agent_id: 'a1111111111111111', model: 'claude-opus-5-5' }, { ts: T(2) }),
+    ...stop('s1', T(9), 'a1111111111111111')]);
+  same(tasks(g), [['b1', null, true, true]]);
+});
+
 test('a TaskStop changes nothing when it failed, came after the end, or cannot tell which task it stopped', () => {
   const two = [...launch('b1', 'Bash', T(1), { command: 'serve a', run_in_background: true }),
     ...launch('b2', 'Bash', T(2), { command: 'serve b', run_in_background: true })];

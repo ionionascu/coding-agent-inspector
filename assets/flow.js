@@ -165,8 +165,22 @@ const Flow = (() => {
     const handed = new Map();
     // What each tool call worked on, to name the calls provenance gives as sources.
     const callPreview = new Map();
+    // The call behind each running session of a Codex thread. Calls come in time order, so a
+    // write_stdin finds the last command started under its session's id.
+    const sessions = new Map();
+    // What a call did to a call or subagent started earlier (`how`, see BACK), and which one: `call`, or
+    // `agent` (its key), neither when that is not known. null for a call that did nothing of the kind.
+    const backOf = c => {
+      if (c.stops || (c.name === 'TaskStop' && c.ok && !c.rejected)) return { how: c.stops?.idle ? 'idle' : 'stop', ...c.stops };
+      // One that failed without an exit code never reached its command ("Unknown process id 7", seen in
+      // Codex 0.180.0). With one, the command ended, whatever its code.
+      const w = c.ok || c.a.exit_code != null ? Codex.stdinOf(c.name, c.a.tool_input) : null;
+      return w && { how: w.how, call: sessions.get(c.who + ' ' + w.session) };
+    };
     for (const c of f.calls) {
       callPreview.set(c.id, toolParamsPreview(c.a));
+      const opened = Codex.commandTool(c.name) ? Codex.sessionOf(c.a.output) : null;
+      if (opened) sessions.set(c.who + ' ' + opened, c.id);
       if (Graph.AGENT_TOOLS.has(c.name) && !c.rejected) continue;
       if (Graph.HANDBACK_TOOLS.has(c.name) && !c.rejected) {
         const m = Graph.field(c.a.tool_input, 'message');
@@ -189,7 +203,7 @@ const Flow = (() => {
         reported: !!(c.decision ?? c.result)?.reported,
         preview: ask ? question(c) : toolParamsPreview(c.a), dur: c.result ? dur : null,
         // What the list found it copied from untrusted content (toolProvenance in index.html).
-        prov: s.provByTool?.get(c.id) ?? null, ran: s.ranByTool?.get(c.id) ?? null });
+        prov: s.provByTool?.get(c.id) ?? null, ran: s.ranByTool?.get(c.id) ?? null, back: backOf(c) });
     }
     // A call provenance checks that only the response asking for it lists, with no tool event (the
     // list's row of it, buildSession in index.html): an action whose run is unknown, with what was
@@ -214,10 +228,10 @@ const Flow = (() => {
       const status = notice && n.status === 'running' ? (notice.ok ? 'done' : 'failed') : n.status;
       const start = Math.min(r.first, c ? c.ts : Infinity);
       const bg = truthy(Graph.field(c?.a?.tool_input, 'run_in_background'));
-      const ends = [r.completed?.ts_ms, bg ? null : c?.result?.ts_ms, notice?.ts, r.noEvents ? null : r.last].filter(Number.isFinite);
+      const ends = [r.completed?.ts_ms, bg ? null : c?.result?.ts_ms, n.stop ? n.stop.ts_ms : notice?.ts, r.noEvents ? null : r.last].filter(Number.isFinite);
       const join = status === 'running' ? Infinity : Math.max(start, ...ends);
       agents.set(n.key, add({ kind: 'spawn', lane: n.parentKey, id: 'a:' + (c ? c.id : r.id), start, end: join, sort: start, join, key: n.key, node: n, status,
-        running: status === 'running', failed: status === 'failed', stopped: status === 'stopped', bg, ran: c ? s.ranByTool?.get(c.id) ?? null : null, report: handed.get(n.key) ?? reports.get(n.key) ?? null }));
+        running: status === 'running', failed: status === 'failed', stopped: status === 'stopped' && !n.stop, halted: !!n.stop, bg, ran: c ? s.ranByTool?.get(c.id) ?? null : null, report: handed.get(n.key) ?? reports.get(n.key) ?? null }));
     }
 
     // The end of the session: /exit, /quit or /clear with nothing logged after it.
@@ -292,6 +306,7 @@ const Flow = (() => {
     for (const key of ctx.lanes.keys()) if (!ctx.seen.has(key)) { ctx.seen.add(key); root.items.push(...laneItems(key, ctx)); }
     walk(root, b => describe(b, ctx));
     copiedFrom(root, ctx);
+    goesBack(root);
     let blocks = 0, stepsN = 0;
     walk(root, b => { blocks++; if (b.kind !== 'merge' && b.kind !== 'agent') stepsN += b.items.length; });
     const out = { root, blocks, steps: stepsN, agents: ctx.agents.size, noCost: ctx.noCost };
@@ -417,7 +432,9 @@ const Flow = (() => {
   // (see `apart`): merged, it would say so of the other calls too.
   function mergeUnits(list) {
     const isBlock = u => u?.type === 'block';
-    const same = (a, b) => isBlock(a) && isBlock(b) && a.lane === b.lane && ![...a.items, ...b.items].some(isApart) && mergeKey(a.items[0]) != null && mergeKey(a.items[0]) === mergeKey(b.items[0]);
+    // A stop stays out of the block of what it stopped, so that its arrow shows.
+    const stops = (b, a) => b.items.some(i => i.back?.call && BACK[i.back.how].arrow === 'stop' && a.items.some(x => x.id === 't:' + i.back.call));
+    const same = (a, b) => isBlock(a) && isBlock(b) && !stops(b, a) && a.lane === b.lane && ![...a.items, ...b.items].some(isApart) && mergeKey(a.items[0]) != null && mergeKey(a.items[0]) === mergeKey(b.items[0]);
     const adjacent = us => {
       const out = [];
       for (const u of us) { const last = out[out.length - 1]; if (same(last, u)) last.items.push(...u.items); else out.push(u); }
@@ -547,7 +564,7 @@ const Flow = (() => {
           : ['    ↻ ran with another input than its model asked for (a hook or a permission decision rewrote it)',
             ...matchLines(i.prov, ' (in what ran)'), ...matchLines(i.prov.proposed, ' (in what its model asked for)')];
         const groups = its.map(i => ({ copied: isCopied(i.prov) || isCopied(i.prov?.proposed),
-          lines: [`${fmtTime(i.start)} ${mark(i)} ${i.name}: ${oneLine(i.preview, 160)}${i.blocked ? ' · ' + i.blocked : ''}`, ...provLines(i)] }));
+          lines: [`${fmtTime(i.start)} ${mark(i)} ${i.name}: ${oneLine(i.preview, 160)}${i.blocked ? ' · ' + i.blocked : ''}`, ...backLines(i, ctx), ...provLines(i)] }));
         const running = its.filter(i => i.running).length, bg = its.filter(i => i.running && i.bg).length, rejected = its.filter(i => i.rejected).length;
         // Of the rejected, those auto mode's reviewer blocked: said so in the foot and in each detail line.
         const blocked = its.filter(i => i.blocked).length;
@@ -560,7 +577,7 @@ const Flow = (() => {
           foot: [plural(n, 'call'), running - bg ? `${running - bg} running` : '', bg ? `${bg} in background` : '', rejected - blocked ? `${rejected - blocked} rejected` : '',
             blocked ? `${blocked} blocked by auto-mode reviewer` : '', nFailed - rejected ? `${nFailed - rejected} failed` : '',
             unknown ? `${unknown} with no tool event logged (run unknown)` : '',
-            reported ? `${reported === n ? '' : reported + ' '}reported by the agent` : '', dur ? fmtDur(dur) : '', ranFoot(its)].filter(Boolean).join(' · '),
+            reported ? `${reported === n ? '' : reported + ' '}reported by the agent` : '', dur ? fmtDur(dur) : '', its.some(i => i.back?.likely) ? 'which task it stopped is inferred' : '', ranFoot(its)].filter(Boolean).join(' · '),
           detail: fitDetail(groups, MAX_DETAIL), fitted: true };
         if (copied) {
           v.prov = copied; v.foot = [v.foot, `${copied} copied from untrusted content`].join(' · ');
@@ -575,14 +592,14 @@ const Flow = (() => {
         break;
       case 'agent': {
         const sp = last, nd = sp.node, models = lanesModels(sp.key, ctx);
-        const status = { running: '● running', done: '✓ done', failed: '✗ failed', stopped: 'no end event' }[sp.status];
+        const status = { running: '● running', done: '✓ done', failed: '✗ failed', stopped: sp.halted ? '■ stopped by an agent' : 'no end event' }[sp.status];
         v = { chip: 'subagent', title: nd.type + (sp.bg ? ' (background)' : ''), text: nd.desc || oneLine(nd.prompt || '', 300),
           foot: [models.join(' + ') || 'model not known yet', status, apart(its)].filter(Boolean).join(' · '), detail: [] };
         break;
       }
       case 'merge': {
         const running = its.filter(i => i.running).length;
-        const who = sp => `${sp.running ? '⏳' : sp.failed ? '✗' : sp.stopped ? '·' : '✓'} ${sp.node.type}`;
+        const who = sp => `${sp.running ? '⏳' : sp.failed ? '✗' : sp.halted ? '■' : sp.stopped ? '·' : '✓'} ${sp.node.type}`;
         const line = sp => who(sp) + (sp.node.duration != null ? ` · ${fmtDur(sp.node.duration)}` : '');
         // Opened, one line per subagent: what it was asked to do, and the report it handed back.
         const detail = its.map(sp => who(sp) + (sp.node.desc ? ` · ${oneLine(sp.node.desc, 80)}` : '') + (sp.report ? `: ${oneLine(sp.report, 300)}` : ''));
@@ -642,6 +659,37 @@ const Flow = (() => {
     });
   }
 
+  // ------------------------------------------------------------ stops and checks
+  // What a call can do to one started earlier: its mark and words, and the arrow back (`stop`, `check` or,
+  // for a stop of a subagent that was no longer running, none).
+  const BACK = { stop: { text: '■ stopped', arrow: 'stop' }, interrupt: { text: '■ sent Ctrl+C to', arrow: 'stop' },
+    input: { text: '↩ typed into', arrow: 'check' }, check: { text: '↩ checked on', arrow: 'check' }, idle: { text: '· asked to stop' } };
+  // The line under a call in its block's details that names what it stopped, typed into or checked on.
+  function backLines(i, ctx) {
+    if (!i.back) return [];
+    const { how, call, agent, likely } = i.back, nd = (agent ? ctx.agents.get(agent) : (how === 'stop' || how === 'idle') && [...ctx.agents.values()].find(sp => sp.id === 'a:' + call))?.node;
+    const what = nd ? `subagent ${nd.type}${nd.desc && nd.desc !== nd.type ? ` (${nd.desc})` : ''}` : call ? ctx.callPreview.get(call) || call : null;
+    const line = w => `    ${BACK[how].text}${likely ? ' (likely)' : ''} ${w}${how === 'idle' ? ', which was no longer running' : ''}`;
+    return what ? [{ text: line(oneLine(what, 100)), tip: line(what) }] : [line(`${how === 'stop' || how === 'idle' ? 'a task' : 'a command'} whose start is not known`)];
+  }
+  // A block that stopped or checked on what another block started points back at that block: a
+  // command's own, or the first one of a subagent's lane. None for one started in the block itself,
+  // whose details name it. Sets `view.back`: [{ id, arrow }], in the order of the block's calls, one
+  // for each block, a stop's when it was also checked on.
+  function goesBack(root) {
+    const where = new Map();
+    walk(root, b => { if (b.kind !== 'merge') for (const i of b.items) { where.set(i.id, b.id); if (b.kind === 'agent') where.set(i.key, b.id); } });
+    walk(root, b => {
+      if (b.kind !== 'tool') return;
+      const to = new Map();
+      for (const { back } of b.items) if (back && BACK[back.how].arrow) {
+        const id = where.get(back.agent ?? 't:' + back.call) ?? where.get('a:' + back.call), { arrow } = BACK[back.how];
+        if (id != null && id !== b.id && to.get(id) !== 'stop') to.set(id, arrow);
+      }
+      if (to.size) b.view.back = [...to].map(([id, arrow]) => ({ id, arrow }));
+    });
+  }
+
   // ------------------------------------------------------------ layout
   // How many lines a block's text takes: as many as it needs, up to 3 for a prompt and 2 for the
   // rest, or 10 when the block is open.
@@ -668,10 +716,12 @@ const Flow = (() => {
   // group spreads its branches evenly to both sides of it, then joins them at a circle back on the
   // axis. The lines between steps end in arrows. Returns { w, h, blocks: [{id, kind, x, y, w, h,
   // lines, open, prov, detail, tips, view}], edges: [{d, kind, live}], joins: [{id, x, y, r, live}],
-  // lanes: [{id, x, y, w, h}], frames: [{id, x, y, w, h, title, note}] (only when there are any), copies: [{from, to, track, d}] (only when there are any) }. An edge
+  // lanes: [{id, x, y, w, h}], frames: [{id, x, y, w, h, title, note}] (only when there are any), copies and
+  // backs: [{from, to, track, d}] (only when there are any; backs also have `arrow`) }. An edge
   // is live (drawn moving) while the step it leads to runs. A copy arrow runs from a block of
-  // copied calls (`from`) back to a block they copied from (`to`), on a track of a gutter left of
-  // the diagram (see copyArrows).
+  // copied calls (`from`) back to a block they copied from (`to`), a back arrow from a block that
+  // stopped or checked on something (see goesBack) to where that started, each on a track of a gutter
+  // left of the diagram (see gutterArrows).
   // `open`: the blocks open; `provOpen`: those opened from their ⧉ copied mark, which show only
   // what was copied (`prov`).
   function layout(root, open = new Set(), provOpen = new Set()) {
@@ -747,21 +797,24 @@ const Flow = (() => {
     }
     if (root.items.length) {
       const e = measure(root);
-      // Placed again, right of a gutter, when copy arrows need one: the arrows' heights, and so
+      // Placed again, right of a gutter, when arrows back need one: the arrows' heights, and so
       // their tracks, don't depend on where across the diagram goes.
       const run = shift => {
         Object.assign(out, { blocks: [], edges: [], joins: [], lanes: [] });
         delete out.frames;
         return place(root, L.PAD + shift + e.l, L.PAD);
       };
-      let r = run(0), copies = copyArrows(out.blocks), shift = 0;
-      if (copies.length) {
-        const n = Math.max(...copies.map(c => c.track)) + 1;
+      let r = run(0), arrows = gutterArrows(out.blocks, leftOf(out.blocks)), shift = 0;
+      if (arrows.length) {
+        const n = Math.max(...arrows.map(c => c.track)) + 1;
         shift = COPY.GAP + (n - 1) * COPY.TRACK;
         r = run(shift);
-        copies = copyArrows(out.blocks);
-        out.copies = copies.map(c => ({ from: c.from.id, to: c.to.id, track: c.track,
-          d: rounded(copyRoute(c, L.PAD + (n - 1 - c.track) * COPY.TRACK, out.blocks), COPY.R) }));
+        const left = leftOf(out.blocks);
+        arrows = gutterArrows(out.blocks, left);
+        for (const c of arrows) {
+          (c.arrow ? out.backs ||= [] : out.copies ||= []).push({ from: c.from.id, to: c.to.id, track: c.track, ...(c.arrow && { arrow: c.arrow }),
+            d: rounded(copyRoute(c, L.PAD + (n - 1 - c.track) * COPY.TRACK, left), COPY.R) });
+        }
       }
       out.w = e.l + e.r + 2 * L.PAD + shift;
       out.h = r.bottom + L.PAD;
@@ -769,31 +822,46 @@ const Flow = (() => {
     return out;
   }
 
-  // Copy arrows (see copiedFrom): each leaves its copying block on the left, runs up (or down) a
-  // track of a gutter left of the diagram to its source's height, and ends at its source's left
-  // side, the head there. An end whose side something else stands left of (a block of another
-  // branch) is met at its top instead, from the gap above it. TRACK: between two tracks; GAP:
+  // Copy arrows (see copiedFrom), and those of stops and checks (see goesBack): each leaves its
+  // block on the left, runs up (or down) a track of a gutter left of the diagram to its source's
+  // height, and ends at its source's left side, the head there. An end whose side something else
+  // stands left of (a block of another branch) is met at its top instead, from the gap above it. TRACK: between two tracks; GAP:
   // from the innermost track to the diagram; MAX: tracks at most (more arrows share the
   // outermost); IN, OUT: where an arrow meets a block's side, from its top, as head and as tail;
   // TOP_IN, TOP_OUT: where one meets its top, from its left edge; RISE_IN, RISE_OUT: how far above
-  // the block it turns; R: corner radius.
-  const COPY = { TRACK: 10, GAP: 18, MAX: 8, IN: 14, OUT: 30, TOP_IN: 18, TOP_OUT: 30, RISE_IN: 10, RISE_OUT: 5, R: 6 };
-  // Where an arrow meets block b of the placed `blocks`, as its head or its tail.
-  function copyEnd(b, blocks, head) {
-    const y = b.y + Math.min(head ? COPY.IN : COPY.OUT, b.h - 4);
-    const clear = !blocks.some(o => o !== b && o.x + o.w <= b.x && o.y - COPY.RISE_IN <= y && y <= o.y + o.h + COPY.RISE_IN);
-    return clear ? { x: b.x, y, turn: y, side: true }
-      : { x: b.x + (head ? COPY.TOP_IN : COPY.TOP_OUT), y: b.y, turn: b.y - (head ? COPY.RISE_IN : COPY.RISE_OUT), side: false };
+  // the block it turns; R: corner radius. BACK_AT, BACK_RISE: how much further along a side or a top,
+  // and above it, a stop's or a check's arrow meets a block, clear of a copy's.
+  const COPY = { TRACK: 10, GAP: 18, MAX: 8, IN: 14, OUT: 30, TOP_IN: 18, TOP_OUT: 30, RISE_IN: 10, RISE_OUT: 5, R: 6, BACK_AT: 8, BACK_RISE: 3 };
+  // Whether another of the placed `blocks` stands left of block b at height y. It looks only at the
+  // blocks near that height: a long session has thousands, and as many arrows.
+  function leftOf(blocks) {
+    const down = [...blocks].sort((p, q) => p.y - q.y), tallest = blocks.reduce((h, b) => Math.max(h, b.h), 0);
+    return (b, y) => {
+      let lo = 0, hi = down.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (down[mid].y - COPY.RISE_IN <= y) lo = mid + 1; else hi = mid; }
+      for (let i = lo - 1; i >= 0 && down[i].y + tallest + COPY.RISE_IN >= y; i--) {
+        const o = down[i];
+        if (o !== b && o.x + o.w <= b.x && y <= o.y + o.h + COPY.RISE_IN) return true;
+      }
+      return false;
+    };
+  }
+  // Where an arrow meets block b, as its head or its tail. `left`: see leftOf.
+  function copyEnd(b, left, head, arrow) {
+    const at = arrow ? COPY.BACK_AT : 0, rise = arrow ? COPY.BACK_RISE : 0;
+    const y = b.y + Math.min((head ? COPY.IN : COPY.OUT) + at, b.h - 4);
+    return !left(b, y) ? { x: b.x, y, turn: y, side: true }
+      : { x: b.x + (head ? COPY.TOP_IN : COPY.TOP_OUT) + at, y: b.y, turn: b.y - (head ? COPY.RISE_IN : COPY.RISE_OUT) - rise, side: false };
   }
   // The arrows between placed blocks, each on a track (0 nearest the diagram). The shortest go
   // nearest, and arrows share a track when the stretches of it they run along don't overlap.
-  function copyArrows(blocks) {
+  function gutterArrows(blocks, left) {
     const at = new Map(blocks.map(b => [b.id, b])), list = [];
-    for (const b of blocks) for (const id of b.view?.from || []) {
+    for (const b of blocks) for (const { id, arrow } of [...(b.view?.from || []).map(id => ({ id })), ...(b.view?.back || [])]) {
       const s = at.get(id);
       if (!s) continue;
-      const ys = [copyEnd(b, blocks, false).turn, copyEnd(s, blocks, true).turn];
-      list.push({ from: b, to: s, lo: Math.min(...ys), hi: Math.max(...ys), track: 0 });
+      const ys = [copyEnd(b, left, false, arrow).turn, copyEnd(s, left, true, arrow).turn];
+      list.push({ from: b, to: s, arrow, lo: Math.min(...ys), hi: Math.max(...ys), track: 0 });
     }
     const used = [];
     for (const c of [...list].sort((x, y) => (x.hi - x.lo) - (y.hi - y.lo))) {
@@ -805,8 +873,8 @@ const Flow = (() => {
     return list;
   }
   // The corners of arrow c on the track at x.
-  function copyRoute(c, x, blocks) {
-    const t = copyEnd(c.from, blocks, false), h = copyEnd(c.to, blocks, true);
+  function copyRoute(c, x, left) {
+    const t = copyEnd(c.from, left, false, c.arrow), h = copyEnd(c.to, left, true, c.arrow);
     return [[t.x, t.y], ...(t.side ? [] : [[t.x, t.turn]]), [x, t.turn], [x, h.turn], ...(h.side ? [] : [[h.x, h.turn]]), [h.x, h.y]];
   }
   // A line through points joined by straight lines across and down, its corners rounded.
@@ -1634,6 +1702,10 @@ const Flow = (() => {
     // Back from a block of copied calls to where they were copied from.
     for (const c of lay.copies || []) {
       svg.append(sv('path', { class: 'f-edge f-copy', d: c.d, 'data-from': c.from, 'data-to': c.to, 'marker-end': 'url(#fArrowCopy)' }));
+    }
+    // Back from a block that stopped, typed into or checked on something to where that started.
+    for (const c of lay.backs || []) {
+      svg.append(sv('path', { class: `f-edge f-${c.arrow}`, d: c.d, 'data-from': c.from, 'data-to': c.to, 'marker-end': 'url(#fArrow)' }));
     }
     for (const j of lay.joins) svg.append(sv('circle', { class: 'f-joint' + (j.live ? ' live' : ''), cx: j.x, cy: j.y, r: j.r }));
     const frames = (lay.frames || []).map(f => el('div', { class: 'f-frame', 'data-id': f.id, style: `left:${f.x}px;top:${f.y}px;width:${f.w}px;height:${f.h}px` },

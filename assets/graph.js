@@ -14,6 +14,7 @@ const Graph = (() => {
   const NO_RESPONSE = {
     dropped: 'the next prompt was sent, so the suggestion was dropped',
     interrupted: 'interrupted: its thread sent a new request',
+    halted: 'interrupted: its subagent was stopped',
     retried: 'the same request was sent again',
     cancelled: 'you sent a new prompt: likely cancelled',
     superseded: 'a later call has already ended',
@@ -515,6 +516,30 @@ const Graph = (() => {
     }
     return over;
   }
+
+  // When Claude Code's subagents were stopped: [{ who (the agent's id), sent }], in the order of the
+  // log. A successful TaskStop names one by its agent id. For one it names otherwise, or that you
+  // stopped, the notice "killed" does (seen in 2.1.358): only the first, as later requests repeat it.
+  function agentStops(evs) {
+    const out = [], told = new Set();
+    for (const e of evs) {
+      const a = e.attrs || {}, stop = who => out.push({ who: canonAgent(who), sent: [e.ts_ms, e.seq ?? 0, e.id] });
+      if (e.name === 'tool_result' && a.tool_name === 'TaskStop' && truthy(a.success)) {
+        const id = field(a.tool_input, 'task_id');
+        if (typeof id === 'string' && id) stop(id);
+      }
+      for (const n of e.name === 'user_prompt' ? [taskNotice(a.prompt ?? a.prompt_text)] : bodyNotices(e)) {
+        if (n?.taskId && n.status === 'killed' && !told.has(n.taskId)) { told.add(n.taskId); stop(n.taskId); }
+      }
+    }
+    return out;
+  }
+  // The requests a stopped subagent had open. Claude Code 2.1.349 and later log one as cancelled once
+  // its reply had begun; otherwise nothing tells its end. `items` as in cancelledCalls.
+  function haltedCalls(items, stops) {
+    const last = new Map(stops.map(x => [x.who, x.sent]));
+    return new Set(items.filter(c => !c.ended && last.has(c.who) && comesAfter(last.get(c.who), c.sent, false)).map(c => c.id));
+  }
   // A request Claude Code sent again by itself. When a response stream fails before anything
   // usable arrived (cut off before any content or inside a lone tool call, or ended by an error
   // event after only thinking), Claude Code logs nothing for the attempt: no api_request,
@@ -978,7 +1003,7 @@ const Graph = (() => {
     // body: an end event without one (api_error, or api_request when bodies are not paired) closes
     // the open body of the same agent that started nearest to it (end time minus duration_ms).
     const closed = new Set(rb2rq.keys()), answered = new Set(rb2rq.values());
-    // A Codex request that a later request of its thread interrupted never ends.
+    // A Codex request that a later request of its thread, or a stop of its subagent, interrupted never ends.
     const interrupted = new Set(bodies.filter(b => Codex.interrupted(b.e)).map(b => b.id));
     for (const id of interrupted) closed.add(id);
     for (const { e, who } of ends) {
@@ -1009,6 +1034,7 @@ const Graph = (() => {
     // counts; parallel calls that merely share the last user message stay in flight separately.
     const prompts = userPromptTimes(all);
     const superseded = supersededCalls(items), cancelled = cancelledCalls(items, prompts), retried = retriedCalls(items, prompts);
+    const halted = haltedCalls(items, agentStops(all).map(x => ({ ...x, who: keyOf(x.who) })));
     const dropped = dismissedSuggestions(items, evs.filter(e => e.name === 'user_prompt').map(e => e.ts_ms));
     for (const id of [...superseded, ...cancelled, ...dropped, ...retried]) closed.add(id);
     // A sent request is one of its model's calls even before (or without) an end: one that is
@@ -1019,8 +1045,8 @@ const Graph = (() => {
     const inflight = [], lost = [];
     for (const b of bodies) {
       if (endLogged.has(b.id)) continue;
-      const why = dropped.has(b.id) ? 'dropped' : interrupted.has(b.id) ? 'interrupted' : retried.has(b.id) ? 'retried'
-        : cancelled.has(b.id) ? 'cancelled' : superseded.has(b.id) ? 'superseded' : exited ? 'exited'
+      const why = dropped.has(b.id) ? 'dropped' : interrupted.has(b.id) ? (Codex.halted(b.e) ? 'halted' : 'interrupted') : retried.has(b.id) ? 'retried'
+        : halted.has(b.id) ? 'halted' : cancelled.has(b.id) ? 'cancelled' : superseded.has(b.id) ? 'superseded' : exited ? 'exited'
         : now - b.e.ts_ms >= RUNNING_WINDOW ? 'window' : null;
       const up = edge(b.who, modelNode(b.e.attrs.model || b.e.summary?.model, b.e.ts_ms).key, 'mout');
       if (why) { lost.push({ ...b, why, reason: NO_RESPONSE[why] }); up.lost++; g.nodes.get(up.to).lost++; continue; }
@@ -1043,23 +1069,39 @@ const Graph = (() => {
     // A task its agent stopped (a successful TaskStop) ends there, as stopped: no notification
     // comes (see bodyLaunches). The task is the call that started the id TaskStop names. For a
     // launch no body names (summarized before the server listed launches, or no body logged), it
-    // is the agent's only background task running then; with several, which one is unknown.
+    // is the agent's only background task running then; with several, which one is unknown. The task
+    // of a subagent has its agent id (seen in Claude Code 2.1.335 to 2.1.358), and TaskStop takes the
+    // name its Agent call gave it too. Codex stops a subagent by its thread or its task's path.
+    // `stops` says which call or agent (its key) a stop ended, whether that is inferred (`likely`), and
+    // whether the subagent was no longer running, so that nothing was stopped (`idle`).
     const ongoing = c => c && !AGENT_TOOLS.has(c.name) && !c.notices?.some(x => x.end);
     const launchIds = new Set(taskOf.values());
     // A command moved to the background while it ran (at its timeout, by a message of yours or by
     // Ctrl+B) did not ask for it, and its call is logged as a plain success (seen in Claude Code
     // 2.1.358): only the launch its result names tells.
     const moved = c => GROUP_OF.get(c.name)?.key === 'tool:terminal' && launchIds.has(c.id);
+    const started = (s, is) => [...calls.values()].filter(c => AGENT_TOOLS.has(c.name) && c.ts <= s.ts && c.result && is(c)).pop();
     for (const s of calls.values()) {
-      if (s.name !== 'TaskStop' || !truthy(s.result?.attrs?.success)) continue;
+      if (!truthy(s.result?.attrs?.success)) continue;
+      const target = Codex.stopTarget(s.result.attrs);
+      if (target) {
+        const by = target.path && started(s, c => Codex.spawnedPath(c.result.attrs) === target.path);
+        s.stops = { ...(agents.has(target.id) ? { agent: keyOf(target.id) } : by && { call: by.id }), idle: Codex.wasIdle(s.result.attrs) };
+        continue;
+      }
+      if (s.name !== 'TaskStop') continue;
       const tid = inputField(s, 'task_id');
       if (typeof tid !== 'string' || !tid) continue;
+      if (agents.has(canonAgent(tid))) { s.stops = { agent: keyOf(canonAgent(tid)) }; continue; }
+      const named = !taskOf.has(tid) && started(s, c => field(c.result.attrs.tool_input, 'name') === tid);
+      if (named) { s.stops = { call: named.id }; continue; }
       let tc = taskOf.has(tid) ? calls.get(taskOf.get(tid)) : null;
       if (!taskOf.has(tid)) {
         const running = [...calls.values()].filter(c => c.who === s.who && c.ts < s.ts && ongoing(c) && !launchIds.has(c.id)
           && truthy(c.result?.attrs?.success) && launchedInBackground(c));
         if (running.length === 1) tc = running[0];
       }
+      if (tc) s.stops = { call: tc.id, likely: !taskOf.has(tid) };
       if (ongoing(tc)) (tc.notices ||= []).push({ toolUseId: tc.id, taskId: tid, status: 'stopped', summary: null, end: true, stopped: true, e: s.result });
     }
     const agentCalls = [], sendCalls = [];
@@ -1166,6 +1208,12 @@ const Graph = (() => {
       agents.set(r.id, r); ordered.push(r);
     }
 
+    // The stops of each subagent, by its key or its Agent call, and when it sent requests to its model.
+    // One that sent a request after its last stop was resumed.
+    const stopsOf = new Map(), sentBy = new Map();
+    const file = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
+    for (const s of calls.values()) { const k = s.stops?.agent ?? s.stops?.call; if (k != null) file(stopsOf, k, s); }
+    for (const x of sends) file(sentBy, x.who, x.ts);
     for (const r of ordered) {
       const key = keyOf(r.id);
       const c = r.call;
@@ -1173,7 +1221,11 @@ const Graph = (() => {
       Object.assign(n, { kind: 'agent', id: r.id, rec: r, parentKey: r.parentKey });
       n.first = Math.min(n.first, r.first, c ? c.ts : Infinity);
       if (c && !r.noEvents) n.altKey = 'agent:call:' + c.id;   // the placeholder this subagent replaces
-      const comp = r.completed, ca = comp?.attrs || {}, res = c?.result;
+      const comp = r.completed, ca = comp?.attrs || {}, res = c?.result, sent = sentBy.get(key) || [];
+      // A stop whose output gives no status found it idle when its run had ended, with no request since.
+      const stops = [...(stopsOf.get(key) || []), ...(stopsOf.get(c?.id) || [])];
+      for (const { stops: to, result } of stops) to.idle ??= !!comp && comp.ts_ms < result.ts_ms && !sent.some(t => t > comp.ts_ms && t <= result.ts_ms);
+      const stop = stops.filter(s => !s.stops.idle).pop()?.result;
       n.type = [ca.agent_type, ...r.types, c && callType(c)].find(t => t && t !== 'custom') || ca.agent_type || [...r.types][0]
         || (String(r.id).startsWith('name:') ? r.id.slice(5) : 'subagent');
       n.desc = field(c?.a?.tool_input, 'description') || c?.params?.description || '';
@@ -1186,11 +1238,14 @@ const Graph = (() => {
       if (comp && comp.ts_ms >= r.active) n.status = 'done';
       else if (res && !c.ok && r.active <= res.ts_ms) n.status = 'failed';
       else if (!comp && res && c.ok && !bg && !r.noEvents && !r.inflight && r.active <= res.ts_ms) n.status = 'done';
+      // Stopped by an agent: Claude Code tells only in the next request's body (status "killed", seen
+      // in 2.1.358), Codex 0.180.0 in no log at all. The last events of its run can come a moment later.
+      else if (stop && !sent.some(t => t > stop.ts_ms)) { n.status = 'stopped'; n.stop = stop; }
       else n.status = sessionActive ? 'running' : 'stopped';
       n.label = n.type;
       const spawn = edge(r.parentKey, key, 'spawn'); spawn.n++;
       const back = edge(key, r.parentKey, 'join');
-      back.done = n.status === 'done'; back.failed = n.status === 'failed'; back.stopped = n.status === 'stopped';
+      back.done = n.status === 'done'; back.failed = n.status === 'failed'; back.stopped = n.status === 'stopped'; back.halted = !!n.stop;
       const ended = back.done || back.failed;
       back.dur = !ended ? null : (back.done && comp ? num(ca.duration_ms) : null) ?? num(res?.attrs?.duration_ms);
       back.toolUses = back.done && comp ? num(ca.total_tool_uses) : null;
@@ -1261,7 +1316,7 @@ const Graph = (() => {
         // subagent_completed says when more than one model served the subagent (e.g. a refusal fallback).
         const ca = n.rec?.completed?.attrs || {};
         n.swap = truthy(ca.model_swapped) ? `${ca.model || '?'} → ${ca.final_model || '?'}` : '';
-        n.sub2 = { running: '● running', done: '✓ done', failed: '✗ failed', stopped: 'no end event' }[n.status]
+        n.sub2 = { running: '● running', done: '✓ done', failed: '✗ failed', stopped: n.stop ? '■ stopped by an agent' : 'no end event' }[n.status]
           + (n.calls ? ` · ${plural(n.calls, 'call')}` : '') + (n.swap ? ' · ↪ switched model' : '');
         n.hue = hue(n.id || n.key);
         n.title = [`Subagent ${n.type}`, n.desc, `id: ${n.id}`, `status: ${n.status}`, `${plural(n.calls, 'model call')}, ${money(n.cost)}`, plural(toolCalls, 'tool call'), n.swap && `model switched: ${n.swap}`].filter(Boolean).join('\n');
@@ -1354,14 +1409,14 @@ const Graph = (() => {
           e.sig = `${e.n}:${e.msgs}`;
           break;
         case 'join':
-          e.l1 = e.done ? 'result' : e.failed ? 'failed' : e.stopped ? 'no result seen' : 'running…';
+          e.l1 = e.done ? 'result' : e.failed ? 'failed' : e.halted ? 'stopped' : e.stopped ? 'no result seen' : 'running…';
           e.l2 = [e.dur != null ? fmtDur(e.dur) : '', e.toolUses != null ? plural(e.toolUses, 'tool use') : ''].filter(Boolean).join(' · ');
-          e.title = e.done ? 'Subagent finished and returned its result' : e.failed ? 'The Agent tool call failed' : e.stopped ? 'No end event for this subagent' : 'Subagent still working';
+          e.title = e.done ? 'Subagent finished and returned its result' : e.failed ? 'The Agent tool call failed' : e.halted ? 'Stopped by an agent' : e.stopped ? 'No end event for this subagent' : 'Subagent still working';
           if (e.msgs) {   // SendMessage calls from the subagent to the agent that started it
             e.l2 = [e.l2, `+ ${plural(e.msgs, 'message')}`].filter(Boolean).join(' · ');
             e.title += `\nIt also sent this agent ${plural(e.msgs, 'message')} (SendMessage)`;
           }
-          e.live = !e.done && !e.failed && !e.stopped; e.sig = `${e.done}:${e.failed}:${e.msgs}`;
+          e.live = !e.done && !e.failed && !e.stopped; e.sig = `${e.done}:${e.failed}:${e.halted}:${e.msgs}`;
           break;
         case 'shell': {
           // Only a target named in the text: a branch that did not run or a failed command still names it.
@@ -2466,5 +2521,5 @@ const Graph = (() => {
   // arrange, layoutStats and placeNodes (the default layout) are exported for the tests too.
   // toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices and agentMessage are shared with the
   // flow view (flow.js).
-  return { ARR, render, select, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, fullAttrs, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, commandEffects, runText, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, userPromptTimes, yourPrompt, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, requestStatus, endUnknown, earlyEndBodies, refusedCalls, refusalText, finishedTools, sentAt, exitedAt, launchedInBackground, arrange, layoutStats, placeNodes, arrangeSig };
+  return { ARR, render, select, buildGraph, toolGroup, AGENT_TOOLS, HANDBACK_TOOLS, updateSessionSelect, headline, field, taskNotice, bodyNotices, bodyLaunches, agentMessage, callList, panelKey, modelCalls, modelCallList, fullAttrs, reconcile, modelShort, modelColor, modelMark, toolQuery, graphEvents, canonAgent, commandEffects, runText, convPos, supersededCalls, dismissedSuggestions, cancelledCalls, retriedCalls, agentStops, haltedCalls, userPromptTimes, yourPrompt, NO_RESPONSE, CANCELLED_WHY, discardedCalls, discardedBodies, requestStatus, endUnknown, earlyEndBodies, refusedCalls, refusalText, finishedTools, sentAt, exitedAt, launchedInBackground, arrange, layoutStats, placeNodes, arrangeSig };
 })();

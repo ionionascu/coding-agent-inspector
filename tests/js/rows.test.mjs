@@ -408,6 +408,34 @@ test('the session line counts your prompts: not task notifications, agents\' mes
   same([quiet.prompts, quiet.title], [0, null]);
 });
 
+test('a session is titled by its agent\'s own title request, else by your first prompt that asks for something', () => {
+  const you = (text, ts, a = {}) => log('user_prompt', { prompt: text, ...a }, { ts });
+  const model = you('/model', 5, { command_name: 'model', command_source: 'builtin' }), own = you('/triage 12', 8, { command_name: 'triage', command_source: 'custom' });
+  const title = (n, ts, text) => log('api_response_body', { request_id: 'q' + n, request_body_id: 'b' + n, query_source: 'generate_session_title' }, { ts, summary: { text } });
+  const of = (...events) => { const s = session(app, events); return [s.title, s.named]; };
+  same(of(model, you('fix the bug', 10), title(1, 20, '{"title": " Fix login bug "}')), ['Fix login bug', 'Fix login bug']);
+  // The latest stands (Claude Code can ask again), also when a later answer holds none.
+  same(of(you('fix the bug', 10), title(1, 20, '{"title": "One"}'), title(2, 30, '{"title": "Two"}'), title(3, 40, '{"tit')), ['Two', 'Two']);
+  // Telemetry that logs no bodies has the answer's text.
+  same(of(you('go', 10), log('assistant_response', { request_id: 'q1', query_source: 'generate_session_title', response: '{"title":"Named"}' }, { ts: 20 })), ['Named', 'Named']);
+  // None to read: a hidden answer, no text in it, or the same words from another call.
+  for (const text of ['<REDACTED>', '{"title": 3}', '{"title": " "}', 'null']) same(of(you('go', 10), title(1, 20, text)), ['go', null]);
+  same(of(you('go', 10), log('assistant_response', { request_id: 'q1', query_source: 'repl_main_thread', response: '{"title":"No"}' }, { ts: 20 })), ['go', null]);
+  // Your prompt: not a command the agent runs itself, unless there is nothing else.
+  same(of(model, you('fix the bug', 10)), ['fix the bug', null]);
+  same(of(model, own, you('fix the bug', 10)), ['/triage 12', null]);
+  same(of(model), ['/model', null]);
+});
+
+test('the session line says where its title is from, with the first prompt', () => {
+  const dom = fakeDom(), page = load({ now: 1_800_000_000_000, dom });
+  const tip = events => { const h = dom.document.createElement('div'), s = session(page, events.map(e => ({ ...e, resource: { 'service.name': 'claude-code' } }))); page.renderSessionHead(s, h); return h.findAll('t')[0].getAttribute('title'); };
+  const you = log('user_prompt', { prompt: 'fix the\nbug' }, { ts: 10 });
+  assert.equal(tip([you, log('assistant_response', { request_id: 'q1', query_source: 'generate_session_title', response: '{"title":"Named"}' }, { ts: 20 })]),
+    "Titled by Claude Code's own title request.\nFirst prompt: fix the bug");
+  assert.equal(tip([you]), null);
+});
+
 test('rows are oldest first and session stats cover the whole session', () => {
   const s = session(app, [
     log('user_prompt', { prompt: '<REDACTED>', prompt_length: 5 }, { ts: 50 }),

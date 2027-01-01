@@ -528,7 +528,10 @@ export function exportSession({ dataDir = defaultDataDir(), rawDir, sessionId, f
   if (bad) notes.push(`${bad} unreadable stored line(s) were skipped.`);
   if (provFailed) notes.push(`Provenance was not checked: ${provFailed}. Build the inspector (cargo build) or name it with --inspector.`);
   else notes.push('provenance (on tool calls) names the untrusted content (web pages, MCP results, other agents\' messages) that a call\'s URLs, domains, paths or long tokens also appear in, word for word, in what its model had when it asked for it: evidence of copying, not of cause. Matches also found in trusted content (your prompt, the system prompt, other tool results) list it under also_in.');
-  if (sid !== sessionId && app.rootThread(sessionId) === sid && sessionId !== sid) notes.push(`${sessionId} is a subagent thread of this session; the whole session is exported.`);
+  if (sid !== sessionId && app.rootThread(sessionId) === sid && sessionId !== sid) {
+    const titled = s.events.some(e => app.Codex.titleRequest(e)?.thread === sessionId);
+    notes.push(`${sessionId} is ${titled ? 'the thread that asked for the title' : 'a subagent thread'} of this session; the whole session is exported.`);
+  }
 
   const evs = s.cevents;
   const agent = app.agentOf(s.meta?.service);
@@ -826,7 +829,7 @@ export function exportSession({ dataDir = defaultDataDir(), rawDir, sessionId, f
     else {
       outcome = 'no_response';
       reason = r.dropped ? 'prompt suggestion dropped: the user sent the next prompt before it ended'
-        : r.interrupted ? 'interrupted: its thread sent a new request before a response arrived'
+        : r.interrupted ? (r.halted ? 'interrupted: its subagent was stopped before a response arrived' : 'interrupted: its thread sent a new request before a response arrived')
         : r.superseded ? 'no end was logged, and the same agent has since finished a later call from another point of the conversation, so this one was abandoned'
         : r.exited ? 'the session exited before a response was logged'
         : 'no response was logged: the call was still waiting when the capture ended, or its end was not captured';
