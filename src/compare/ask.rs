@@ -96,6 +96,7 @@ pub enum Outcome {
     Cancelled,
     Dropped,
     Interrupted,
+    Halted,
     Superseded,
     Exited,
     Waiting,
@@ -158,9 +159,8 @@ impl Outcome {
             Outcome::Retried => "no response logged: the same request was sent again",
             Outcome::Cancelled => "no response logged: likely cancelled by the user",
             Outcome::Dropped => "no response logged: suggestion dropped at the next prompt",
-            Outcome::Interrupted => {
-                "no response logged: interrupted by a new request, or by a stop of its subagent"
-            }
+            Outcome::Interrupted => "no response logged: interrupted by a new request",
+            Outcome::Halted => "no response logged: interrupted, its subagent was stopped",
             Outcome::Superseded => "no response logged: a later call has already ended",
             Outcome::Exited => "no end logged before the session exited",
             Outcome::Waiting => "no response logged yet",
@@ -987,6 +987,7 @@ mod tests {
             "cancelled",
             "dropped",
             "interrupted",
+            "halted",
             "superseded",
             "exited",
             "waiting",
@@ -1005,6 +1006,19 @@ mod tests {
             .map(|n| serde_json::from_value::<Outcome>(json!(n)).unwrap().words())
             .collect();
         assert_eq!(words.len(), names.len());
+    }
+
+    #[test]
+    fn only_a_request_its_subagents_stop_ended_is_said_to_be_stopped() {
+        let words = |n: &str| serde_json::from_value::<Outcome>(json!(n)).unwrap().words();
+        assert_eq!(
+            words("interrupted"),
+            "no response logged: interrupted by a new request"
+        );
+        assert_eq!(
+            words("halted"),
+            "no response logged: interrupted, its subagent was stopped"
+        );
     }
 
     #[test]

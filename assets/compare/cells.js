@@ -16,6 +16,7 @@ export const OUTCOMES = {
   completed: ['', ''], refused: ['refused', 'bad'], fallback: ['answered by fallback', 'warn'], error: ['API error', 'bad'],
   cut_off: ['cut off', 'bad'], stopped: ['stopped', 'warn'], discarded: ['discarded', 'warn'], retried: ['sent again', 'warn'],
   cancelled: ['likely cancelled', 'warn'], dropped: ['dropped', 'dim'], interrupted: ['interrupted', 'warn'],
+  halted: ['subagent stopped', 'warn'],
   superseded: ['no response logged', 'warn'], exited: ['ended by exit', 'dim'], waiting: ['waiting…', 'dim'],
   end_unknown: ['end unknown', 'warn'],
 };
@@ -35,7 +36,8 @@ function callOutcome(r) {
   if (v.refusal?.kind === 'fallback') return 'fallback';
   // Anything logged beside the request ends the call.
   if (r.events.some(e => e.name !== 'api_request_body')) return 'completed';
-  return ['dropped', 'interrupted', 'retried', 'cancelled', 'superseded', 'exited'].find(k => r[k]) ?? 'waiting';
+  // A halted one is marked interrupted too: its own reason goes first.
+  return ['dropped', 'halted', 'interrupted', 'retried', 'cancelled', 'superseded', 'exited'].find(k => r[k]) ?? 'waiting';
 }
 // `error`: whether a later request told the model that the call failed, if one gave it the result.
 // `output`: whether its own events hold what it returned.

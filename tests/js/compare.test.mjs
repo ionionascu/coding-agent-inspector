@@ -93,6 +93,23 @@ test('a call with no response is waiting, or was cancelled, or ended by the exit
   assert.equal(left.totals.prompts, 1, '/exit asks nothing');
 });
 
+test('regression: a request its subagent\'s stop ended is told apart from one a new request interrupted', () => {
+  reset();
+  const sub = { agent_id: 'a1b2c3', src: 'agent:builtin:Explore' };
+  const claudeCode = column([prompt(1, 'go'), ...call(1, 1), call(2, 3, sub)[0], ...tool('s1', 1, 5, { name: 'TaskStop', input: { task_id: 'a1b2c3' } })]);
+  assert.deepEqual(calls(claudeCode).map(c => [c.sub != null, c.outcome]), [[false, 'completed'], [true, 'halted']]);
+
+  const cx = (t, name, a, thread = 'cx') => ({ ...log('codex.' + name, { 'conversation.id': thread, ...a }, { ts: T(t), session: 'cx' }), resource: { 'service.name': 'codex_cli_rs' } });
+  const codex = column([
+    cx(1, 'user_prompt', { prompt: 'go' }), cx(2, 'websocket_request', { success: 'true' }), cx(3, 'websocket_request', { success: 'true' }),
+    cx(4, 'agent_communication', { kind: 'spawn', state: 'send', sender_thread_id: 'cx', receiver_thread_id: 'kid' }),
+    cx(5, 'websocket_request', { success: 'true' }, 'kid'),
+    cx(6, 'tool_result', { call_id: 'k1', tool_name: 'interrupt_agent', arguments: '{"target":"kid"}', output: '{"previous_status":"running"}', success: 'true' }),
+  ], 'cx');
+  assert.deepEqual(calls(codex).map(c => c.outcome), ['interrupted', 'waiting', 'halted']);
+  assert.notEqual(OUTCOMES.halted[0], OUTCOMES.interrupted[0]);
+});
+
 test('tool calls say how they ended', () => {
   reset();
   const c = column([prompt(1, 'go'), ...call(1, 1, { tools: ['ok', 'bad', 'no', 'run'].map(id => ({ id, name: 'Bash' })), stop: 'tool_use' }),
