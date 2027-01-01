@@ -403,6 +403,14 @@ test('a Codex session: model, tokens, answer, tool calls with output, interrupte
   assert.ok(out.agents.some(a => a.id === 'kid' && a.parent === 'main'), JSON.stringify(out.agents));
 });
 
+test('a request open when its Codex subagent was stopped is exported with that reason', () => {
+  const sess = codexSession();
+  sess.root.push(cx('codex.tool_result', { call_id: 'k1', tool_name: 'interrupt_agent', arguments: '{"target":"kid"}', output: '{}', success: 'true', agent_name: '/root' }, T(12)));
+  sess.kid = [sess.kid[0]];
+  const kid = calls(exportSession({ dataDir: dataDir(sess), sessionId: 'root' })).find(c => c.agent === 'kid');
+  assert.deepEqual([kid.outcome, kid.no_response_reason], ['no_response', 'interrupted: its subagent was stopped before a response arrived']);
+});
+
 test('a Codex MCP call, logged by its own tool name, is exported as not checked, not as not applicable', () => {
   const tool = (id, extra) => [cx('codex.tool_decision', { call_id: id, tool_name: 'create_issue', decision: 'approved', source: 'Config', ...extra }, T(3)),
     cx('codex.tool_result', { call_id: id, tool_name: 'create_issue', arguments: '{"title":"bug"}', output: '{}', success: 'true', ...extra }, T(3))];
@@ -417,6 +425,20 @@ test('a Codex MCP call, logged by its own tool name, is exported as not checked,
   assert.equal(mcp.provenance.status, 'not_checked');
   assert.match(mcp.provenance.reason_text, /Codex logs no request bodies/);
   assert.equal(other.provenance.status, 'not_applicable');
+});
+
+test('the title a Codex session was given is exported, with the call that asked for it', () => {
+  const ask = "Generate a concise, single-line task title of at most 36 characters. Do not answer the request.\n\nUser prompt:\nfix it";
+  const sess = codexSession();
+  sess.names = [cx('codex.user_prompt', { prompt: ask, prompt_length: String(ask.length) }, T(1) + 500, 'names'), cx('codex.websocket_request', { duration_ms: '0', success: 'true' }, T(1) + 501, 'names'),
+    cx('codex.sse_event', { 'event.kind': 'response.completed', input_token_count: '100', output_token_count: '7', ttft_ms: 9 }, T(1) + 900, 'names'), cx('codex.agent_response', { response: '{"title":"Fix the thing"}' }, T(1) + 901, 'names')];
+  const dir = dataDir(sess), out = exportSession({ dataDir: dir, sessionId: 'root' });
+  assert.equal(out.session.title, 'Fix the thing');
+  assert.deepEqual(out.items.filter(i => i.type === 'user_prompt' || i.type === 'prompt').length, 1);
+  assert.equal(calls(out)[0].agent, 'main');
+  const same = exportSession({ dataDir: dir, sessionId: 'names' });
+  assert.equal(same.session.id, 'root');
+  assert.ok(same.notes.some(n => /names is the thread that asked for the title of this session/.test(n)));
 });
 
 test('a subagent thread or a unique prefix of an id finds its session', () => {

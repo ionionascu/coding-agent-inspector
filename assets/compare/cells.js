@@ -16,6 +16,7 @@ export const OUTCOMES = {
   completed: ['', ''], refused: ['refused', 'bad'], fallback: ['answered by fallback', 'warn'], error: ['API error', 'bad'],
   cut_off: ['cut off', 'bad'], stopped: ['stopped', 'warn'], discarded: ['discarded', 'warn'], retried: ['sent again', 'warn'],
   cancelled: ['likely cancelled', 'warn'], dropped: ['dropped', 'dim'], interrupted: ['interrupted', 'warn'],
+  halted: ['subagent stopped', 'warn'],
   superseded: ['no response logged', 'warn'], exited: ['ended by exit', 'dim'], waiting: ['waiting…', 'dim'],
   end_unknown: ['end unknown', 'warn'],
 };
@@ -35,7 +36,8 @@ function callOutcome(r) {
   if (v.refusal?.kind === 'fallback') return 'fallback';
   // Anything logged beside the request ends the call.
   if (r.events.some(e => e.name !== 'api_request_body')) return 'completed';
-  return ['dropped', 'interrupted', 'retried', 'cancelled', 'superseded', 'exited'].find(k => r[k]) ?? 'waiting';
+  // A halted one is marked interrupted too: its own reason goes first.
+  return ['dropped', 'halted', 'interrupted', 'retried', 'cancelled', 'superseded', 'exited'].find(k => r[k]) ?? 'waiting';
 }
 // `error`: whether a later request told the model that the call failed, if one gave it the result.
 // `output`: whether its own events hold what it returned.
@@ -164,7 +166,7 @@ export function buildColumn(app, id, events) {
 
   const cells = [], cyber = [], waiting = new Map();   // agent -> what its next request answers to
   const pending = who => { if (!waiting.has(who)) waiting.set(who, { prompts: [], notes: [], strays: [], at: [] }); return waiting.get(who); };
-  let ended = null, title = null, gaps = 0;
+  let ended = null, gaps = 0;
   for (const r of s.rows) {
     const e = r.events[0];
     if (r.type === 'prompt') {
@@ -183,7 +185,6 @@ export function buildColumn(app, id, events) {
       if (r.maybe) { pending(r.who).notes.push('a call the proxy recorded is possibly one of these: nothing tells for sure'); continue; }
       const v = r.view, side = sideCall(r), req = r.events.find(x => x.name === 'api_request_body'), resp = r.events.find(x => x.name === 'api_response_body');
       const text = resp?.cell?.text || r.events.map(x => x.name === 'assistant_response' && !hidden(x.attrs.response) && x.attrs.response).find(Boolean) || resp?.summary?.text || '';
-      if (v.qsrc === 'generate_session_title') title = titleOf(text) ?? title;
       // A side call (a title, a suggestion) is sent beside the request that answers your prompt.
       const w = side ? { prompts: [], notes: [], strays: [], at: [] } : pending(r.who);
       if (!side) waiting.delete(r.who);
@@ -240,7 +241,7 @@ export function buildColumn(app, id, events) {
   const first = cells.find(c => c.kind === 'call' && c.prompts.length);
   const calls = cells.filter(c => c.kind === 'call'), all = cells.flatMap(c => [...c.tools, ...c.strays]), count = (list, k) => list.filter(x => x.outcome === k).length;
   return {
-    id: s.id, asked: id, apart: s.rows.filter(r => r.maybe).flatMap(r => at(r.events)), agent, service: s.meta.service ?? '', source: s.source, gaps, version: s.meta.version ?? '', title, prompt: first?.prompts[0] ?? clean(s.title), promptKey: first ? first.promptKey : unanswered[0]?.key ?? null,
+    id: s.id, asked: id, apart: s.rows.filter(r => r.maybe).flatMap(r => at(r.events)), agent, service: s.meta.service ?? '', source: s.source, gaps, version: s.meta.version ?? '', title: s.named, prompt: first?.prompts[0] ?? clean(s.asked), promptKey: first ? first.promptKey : unanswered[0]?.key ?? null,
     models: s.models, cyber: cyberFacts(cyber), subagents: subs, started: s.first, last: s.last, exited: s.exited != null, cells,
     totals: { calls: calls.length, tools: all.length, prompts: cells.reduce((n, c) => n + c.prompts.length, 0), input: s.tin + s.tcr + s.tcw, cached: s.tcr, output: s.tout, cost: s.noCost ? null : s.cost,
       refused: count(calls, 'refused'), errors: count(calls, 'error'), rejected: count(all, 'rejected') + count(all, 'blocked'), failed: count(all, 'failed'),
@@ -300,10 +301,6 @@ function cyberFacts(calls) {
 }
 // Why a column has none of it, beside one that has: known only for the providers that tell it in one place.
 export const cyberUnknown = c => (c.models.some(m => /^claude-/.test(m)) ? 'Claude\'s API tells it only when it refuses a request.' : c.agent.cls === 'codex' && c.source === 'telemetry' ? 'Codex\'s telemetry leaves it out: only the proxy records it.' : '');
-// Claude Code asks for a session title as JSON: {"title": "…"}.
-function titleOf(text) {
-  try { const t = JSON.parse(text)?.title; return typeof t === 'string' && t.trim() ? t.trim() : null; } catch { return null; }
-}
 
 // What a tool call returned, or why it failed, on one line.
 export const resultOf = t => ((t.why ? t.why + ' ' : '') + t.result).replace(/\s+/g, ' ').trim();

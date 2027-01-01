@@ -262,11 +262,18 @@ impl Event {
         let background = self.cut_input_background();
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         let mut truncated = false;
+        // The page matches a title request of Codex's by the whole prompt it quotes. It is short.
+        let asks_title = crate::codex::prompt(self).is_some_and(|p| p.is_title_request());
+        let most = if asks_title {
+            2 * PREVIEW_CHARS
+        } else {
+            PREVIEW_CHARS
+        };
         if let Value::Object(o) = &mut v {
             o.remove("payload");
             o.remove("summary");
             for (_, val) in o.iter_mut() {
-                truncate_strings(val, PREVIEW_CHARS, &mut truncated);
+                truncate_strings(val, most, &mut truncated);
             }
             o.insert("has_payload".into(), Value::Bool(has_payload));
             o.insert("truncated".into(), Value::Bool(truncated));

@@ -28,7 +28,7 @@ Set-Location "$HOME/coding-agent-inspector"
 
 In a [source build](install.md#build-from-source), `cargo build --release --locked` builds it beside the inspector: run `./target/release/session-compare` from the source folder.
 
-Open the link it prints, <http://127.0.0.1:7071>. Add sessions there by id, or by searching their first prompt, agent or model. The address names the sessions and the view, so a comparison can be bookmarked. Press **Ctrl+C** in its terminal to stop it.
+Open the link it prints, <http://127.0.0.1:7071>. Add sessions there by id, or by searching their title, agent or model. The title is the one its agent asked for, else the first prompt, as in the inspector. The address names the sessions and the view, so a comparison can be bookmarked. Press **Ctrl+C** in its terminal to stop it.
 
 You can also name the sessions when you start it. The start of an id is enough when no other session's id starts the same way:
 

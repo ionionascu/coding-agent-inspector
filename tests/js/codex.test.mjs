@@ -868,3 +868,163 @@ test('a session of nothing but minor events stays out of the list, whatever its 
   const real = build(app, [send(T(1))]);
   assert.equal(real.rows.filter(app.rowVisible).length, 1);
 });
+
+test('a stop ends the open request of the subagent it names, and of no other when which one that is can\'t be told', () => {
+  const app = load({ now: NOW });
+  const spawn = kid => cx('codex.agent_communication', { kind: 'spawn', state: 'send', sender_thread_id: 'root', receiver_thread_id: kid }, { ts: T(1) });
+  const started = (s, call, name) => result(T(s), call, 'spawn_agent', JSON.stringify({ task_name: name }), JSON.stringify({ task_name: `/root/${name}` }));
+  const stop = (attrs = {}) => result(T(9), 'k1', 'interrupt_agent', '{"target":"b"}', '{}', attrs);
+  const over = evs => app.Codex.canonical(evs, 'root').filter(app.Codex.halted).map(e => e.raw.attrs['conversation.id']);
+  const sent = [send(T(5), { thread: 'ka' }), send(T(5), { thread: 'kb' })];
+  // One after the other: each path is the thread spawned since the last.
+  eq(over([spawn('ka'), started(2, 's1', 'a'), spawn('kb'), started(3, 's2', 'b'), ...sent, stop()]), ['kb']);
+  eq(over([spawn('ka'), started(2, 's1', 'a'), spawn('kb'), started(3, 's2', 'b'), ...sent, stop({ success: 'false' })]), []);
+  // Both at once: neither is known, until a tool of one names its path.
+  const both = [spawn('ka'), spawn('kb'), started(2, 's1', 'a'), started(3, 's2', 'b')];
+  eq(over([...both, ...sent, stop()]), []);
+  eq(over([...both, result(T(4), 'c1', 'exec_command', '{"cmd":"ls"}', '', { agent_name: '/root/b' }, { thread: 'kb' }), ...sent, stop()]), ['kb']);
+});
+
+test('stopTarget reads the subagent a stop names, by thread or path, and nothing else', () => {
+  const { Codex } = load({ now: NOW });
+  const of = (args, a = {}) => plain(Codex.stopTarget({ tool_name: 'interrupt_agent', arguments: JSON.stringify(args), ...a }));
+  assert.deepEqual(of({ target: 'b' }, { agent_name: '/root/a' }), { id: 'b', path: '/root/a/b' });
+  assert.deepEqual(of({ target: '/root/b' }), { id: '/root/b', path: '/root/b' });
+  assert.deepEqual(of({ target: 'b' }), { id: 'b', path: null });   // relative to a path not logged
+  for (const args of [{}, { target: '' }, { target: 7 }, null]) assert.equal(of(args), null);
+  assert.equal(of({ target: 'b' }, { tool_name: 'wait_agent' }), null);
+  assert.equal(Codex.stopTarget({ tool_name: 'close_agent' }), null);
+  assert.equal(Codex.spawnedPath({ tool_name: 'spawn_agent', output: 'failed' }), null);
+  assert.equal(Codex.spawnedPath({ tool_name: 'exec_command', output: '{"task_name":"/root/b"}' }), null);
+});
+
+test('wasIdle tells from its output whether a stop found its subagent running', () => {
+  const { Codex } = load({ now: NOW });
+  const of = was => Codex.wasIdle({ output: JSON.stringify({ previous_status: was }) });
+  assert.deepEqual(['running', 'pending_init'].map(of), [false, false]);
+  assert.deepEqual(['interrupted', 'shutdown', 'not_found', { completed: null }, { errored: 'x' }].map(of), [true, true, true, true, true]);
+  assert.deepEqual([Codex.wasIdle({ output: '' }), Codex.wasIdle({})], [undefined, undefined]);
+});
+
+test('sessionOf reads the session a command goes on in from its output\'s header alone', () => {
+  const { Codex } = load({ now: NOW });
+  const out = (head, text) => `Chunk ID: 1a2b3c\nWall time: 1.0 seconds\n${head}\nOriginal token count: 9\nOutput:\n${text}`;
+  assert.equal(Codex.sessionOf(out('Process running with session ID 41', 'ok')), '41');
+  assert.equal(Codex.sessionOf(out('Process exited with code 0', 'Process running with session ID 41')), null);
+  assert.equal(Codex.sessionOf(null), null);
+});
+
+test('stdinOf tells Ctrl+C, other input and a check apart, and reads no other tool', () => {
+  const { Codex } = load({ now: NOW });
+  const of = (args, name = 'write_stdin') => plain(Codex.stdinOf(name, typeof args === 'string' ? args : JSON.stringify(args)));
+  assert.deepEqual(of({ session_id: 41, chars: '\u0003' }), { session: '41', how: 'interrupt' });
+  assert.deepEqual(of({ session_id: 41, chars: 'yes\n' }), { session: '41', how: 'input' });
+  assert.deepEqual(of({ session_id: 41, chars: '' }), { session: '41', how: 'check' });
+  assert.deepEqual(of({ session_id: 41 }), { session: '41', how: 'check' });
+  assert.deepEqual(of({ chars: '' }), { session: null, how: 'check' });
+  assert.equal(of('{"session_id": 4'), null);
+  assert.equal(of({ session_id: 41, chars: '\u0003' }, 'exec_command'), null);
+});
+
+// ------------------------------------------------------------------ session titles
+
+// The request Codex's terminal UI sends for a title, as its source writes it (0.174.0 to 0.180.0):
+// at most 960 bytes, your prompt cut to fit.
+const TITLE_ASK = "Generate a concise, single-line task title of at most 36 characters and under five words where possible. Start with an imperative verb. Capitalize only the first word unless the user's language, proper nouns, acronyms, or code terms require otherwise. Preserve ticket references exactly. Write in the user's language. Do not use quotes, markdown, or trailing punctuation. Do not answer the request.";
+const titleAsk = text => {
+  const head = `${TITLE_ASK}\n\nUser prompt:\n`;
+  let quote = '';
+  for (const ch of text.trim()) { if (Buffer.byteLength(head + quote + ch) > 960) break; quote += ch; }
+  return head + quote;
+};
+const titleThread = (ts, text, title, thread = 'names') => [cx('codex.conversation_starts', {}, { ts, thread }), prompt(ts + 1, titleAsk(text), { thread }),
+  send(ts + 2, { thread }), done(ts + 300, { output_token_count: '18' }, { thread }), ...(title ? [answer(ts + 301, JSON.stringify({ title }), {}, { thread })] : [])];
+const built = (app, id) => { const s = app.S.sessions.get(id); app.buildSession(s); app.linkRows(s); return s; };
+
+test('the thread Codex asks for a title in names the session whose prompt it quotes, and is a side call of it', () => {
+  const app = load({ now: NOW });
+  app.addEvents([prompt(T(0), ' count the lines\n'), send(T(1)), ...titleThread(T(5), 'count the lines', 'Count file lines'), done(T(20)), answer(T(21), '2')]);
+  eq([...app.S.sessions.keys()], ['root']);
+  assert.equal(app.rootThread('names'), 'root');
+  const s = built(app, 'root');
+  assert.deepEqual([s.title, s.named, s.asked], ['Count file lines', 'Count file lines', ' count the lines\n']);
+  // Codex's own request is no prompt of yours, and its thread no subagent.
+  assert.equal(s.prompts, 1);
+  const rows = visible(app, s);
+  eq(rows.map(r => r.type), ['prompt', 'api', 'api']);
+  eq(rows.map(r => r.view.qsrc ?? null), [null, null, 'generate_session_title']);
+  assert.equal(rows[0].link.calls[0], 1, 'your prompt goes with the call that answers it');
+  eq(rows.map(r => r.who), ['', '', '']);
+  assert.equal([...app.Graph.buildGraph(s).nodes.values()].some(n => n.kind === 'agent'), false);
+  // It counts, as Claude Code's own title call does.
+  assert.deepEqual([s.apis, s.tout], [2, 43 + 18]);
+  // Shown as a side call in the flow: only when asked for.
+  const models = side => [...app.Flow.steps(s, { side }).lanes.values()].flat().filter(i => i.kind === 'model').map(i => i.side);
+  eq([models(false), models(true)], [[false], [false, true]]);
+});
+
+test('a title is matched however late or cut its request is, and live as after a restart', () => {
+  const long = 'é'.repeat(100) + ' and then '.repeat(80);   // cut inside, by bytes
+  const events = [prompt(T(0), long), send(T(1)), ...titleThread(T(5), long, 'Long one')];
+  for (const order of [e => [e], e => e.map(x => [x]), e => [...e].reverse().map(x => [x])]) {
+    const app = load({ now: NOW });
+    for (const batch of order(events)) app.addEvents(batch);
+    eq([...app.S.sessions.keys()], ['root']);
+    assert.equal(built(app, 'root').title, 'Long one');
+  }
+  // As the server sends it: your prompt cut after 600 characters.
+  const app = load({ now: NOW });
+  app.addEvents([{ ...events[0], attrs: { ...events[0].attrs, prompt: long.slice(0, 600) + '…' } }, ...events.slice(1)]);
+  assert.equal(built(app, 'root').title, 'Long one');
+});
+
+test('a title request that does not tell its session stays apart', () => {
+  const apart = events => { const app = load({ now: NOW }); app.addEvents(events); return [...app.S.sessions.keys()].sort(); };
+  const ask = titleThread(T(5), 'go', 'Do it');
+  // Another prompt, also one that only starts alike; one sent later, or long before.
+  eq(apart([prompt(T(0), 'stop'), ...ask]), ['names', 'root']);
+  eq(apart([prompt(T(0), 'go on'), ...ask]), ['names', 'root']);
+  eq(apart([prompt(T(9), 'go'), ...ask]), ['names', 'root']);
+  eq(apart([prompt(T(5) - 60_001, 'go'), ...ask]), ['names', 'root']);
+  // The same prompt in two sessions at once.
+  eq(apart([prompt(T(0), 'go'), prompt(T(1), 'go', { thread: 'other' }), ...ask]), ['names', 'other', 'root']);
+  // Prompts logged without their text.
+  const hidden = e => (e.name === 'codex.user_prompt' ? { ...e, attrs: { ...e.attrs, prompt: '[REDACTED]' } } : e);
+  eq(apart([prompt(T(0), 'go'), ...ask].map(hidden)), ['names', 'root']);
+  // The name suggested on /rename, which quotes the conversation, is not the session's title.
+  const rename = prompt(T(5), `${TITLE_ASK}\nPrioritize the current task and latest substantive user request.\n\nRecent conversation messages:\ngo`, { thread: 'names' });
+  eq(apart([prompt(T(0), 'go'), rename]), ['names', 'root']);
+});
+
+test('one prompt sent in two sessions in turn gives each its own title', () => {
+  const app = load({ now: NOW });
+  app.addEvents([prompt(T(0), 'go'), ...titleThread(T(5), 'go', 'First', 'n1'), prompt(T(20), 'go', { thread: 'other' }), ...titleThread(T(25), 'go', 'Second', 'n2')]);
+  eq([...app.S.sessions.keys()].sort(), ['other', 'root']);
+  eq([built(app, 'root').title, built(app, 'other').title], ['First', 'Second']);
+});
+
+test('a title request whose answer was not logged leaves the session its first prompt', () => {
+  const app = load({ now: NOW });
+  app.addEvents([prompt(T(0), 'count the lines'), ...titleThread(T(5), 'count the lines', null)]);
+  const s = built(app, 'root');
+  assert.deepEqual([s.title, s.named], ['count the lines', null]);
+});
+
+test('a title request that starts while a tool runs is not where the tool\'s result went', () => {
+  const app = load({ now: NOW });
+  app.addEvents([prompt(T(0), 'go'), send(T(1)), decision(T(2), 'c1', 'exec_command'), done(T(3)), result(T(4), 'c1', 'exec_command', '{"cmd":"ls"}', 'ok'),
+    ...titleThread(T(5), 'go', 'Do it'), send(T(30)), done(T(40))]);
+  const s = built(app, 'root'), tool = s.rows.find(r => r.type === 'tool'), next = s.rows.filter(r => r.type === 'api').at(-1);
+  assert.equal(tool.link.to, next.link.tag);
+});
+
+test('a title call the proxy recorded too is one side call', () => {
+  const app = load({ now: NOW }), at = T(5) + 2;
+  const p = (name, ts, attrs, summary) => ({ ...cx(name, { 'inspector.source': 'proxy', 'inspector.api': 'responses', 'inspector.agent_start_ms': String(at), request_body_id: 'proxy:1',
+    ...(name === 'api_request_body' ? {} : { request_id: 'proxy:1' }), model: 'gpt-6.2-astra', ...attrs }, { ts, thread: 'names' }), summary });
+  app.addEvents([prompt(T(0), 'go'), ...titleThread(T(5), 'go', null), p('api_request_body', at + 1, {}, { n_tools: 2, last_user_text: titleAsk('go').slice(0, 300) }),
+    p('api_response_body', at + 297, {}, { text: '{"title":"From the body"}', tool_uses: [] }), p('api_request', at + 298, { 'inspector.ending': 'complete', input_tokens: 17712 - 7168, cache_read_tokens: 7168, output_tokens: 18 })]);
+  const s = built(app, 'root');
+  assert.deepEqual([s.title, s.prompts, s.apis], ['From the body', 1, 1]);
+  eq(visible(app, s).filter(r => r.type === 'api').map(r => [r.who, r.view.qsrc]), [['', 'generate_session_title']]);
+});

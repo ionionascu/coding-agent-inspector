@@ -1258,6 +1258,25 @@ async function postCodex(...records) {
   assert.equal(r.status, 200);
 }
 
+test('Codex: the thread that asks for a title names its session in the list, live and after a reload', { skip: !CHROME && 'Chrome not found' }, async () => {
+  const R = 'e2ec0de7-0000-4000-8000-000000000001', N = 'e2ec0de7-0000-4000-8000-000000000002', t = Date.now() + 240000;   // the newest, so shown
+  const head = "Generate a concise, single-line task title of at most 36 characters and under five words where possible. Start with an imperative verb. Capitalize only the first word unless the user's language, proper nouns, acronyms, or code terms require otherwise. Preserve ticket references exactly. Write in the user's language. Do not use quotes, markdown, or trailing punctuation. Do not answer the request.\n\nUser prompt:\n";
+  const text = 'count the words of every chapter, '.repeat(40).trim();   // longer than the page is sent of a prompt
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
+  await postCodex(crec(R, 'codex.user_prompt', t, { prompt: text, prompt_length: text.length }), crec(R, 'codex.websocket_request', t + 100, { success: 'true' }));
+  const title = `${rows(R)}?.querySelector('.s-title .t').firstChild.textContent`;
+  await waitFor(`${title}?.startsWith('count the words')`, 'the session by its prompt');
+  await postCodex(crec(N, 'codex.user_prompt', t + 500, { prompt: (head + text).slice(0, 960), prompt_length: 960 }), crec(N, 'codex.websocket_request', t + 510, { success: 'true' }),
+    crec(N, 'codex.sse_event', t + 900, { 'event.kind': 'response.completed', input_token_count: 100, output_token_count: 9, ttft_ms: 90 }), crec(N, 'codex.agent_response', t + 901, { response: '{"title":"Count chapter words"}' }));
+  await waitFor(`${title} === 'Count chapter words'`, 'the title');
+  const tip = await page.evaluate(`${rows(R)}.querySelector('.s-title .t').title`);
+  assert.match(tip, /^Titled by Codex's own title request\.\nFirst prompt: count the words/);
+  assert.equal(await page.evaluate(`!!${rows(N)}`), false, 'no session of its own');
+  await page.send('Page.reload');
+  await waitFor(`${title} === 'Count chapter words'`, 'the title after a reload');
+  assert.equal(await page.evaluate(`!!${rows(N)}`), false);
+});
+
 test('a Codex session shows like a Claude Code one: rows, details and diagram, with its subagent inside', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
   await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/` });
   await waitFor(`document.getElementById('conn')?.textContent === 'live'`, 'the websocket');
@@ -2274,5 +2293,59 @@ test('tool calls asked for together that run one after another are marked live i
   await post(...tool('rat3', -17990, -17000));
   await waitFor(`document.querySelector('.f-frame-t')?.textContent === '⇣ 3 asked for together · ran one at a time'`, 'the frame grown');
   assert.equal(await page.evaluate(`document.querySelector('.fb[data-id="t:rat1"]').classList.contains('open')`), true);
+  assert.deepEqual(page.errors, []);
+});
+
+test('a stop or a check in the flow has an arrow back to the block that started what it names, for Claude Code and Codex', { skip: !CHROME && 'Chrome not found (set CHROME)' }, async () => {
+  const back = kind => `[...document.querySelectorAll('#fCanvas path.f-${kind}')].map(p => [p.dataset.from, p.dataset.to].join(' > ')).join('|')`;
+  const raw = path.join(dataDir, 'raw-bodies'), sid = 'sess-stop', model = 'claude-opus-5-5', now = Date.now() + 700000;
+  const ran = (id, at, name, input) => [rec(sid, 'tool_decision', now + at, { tool_use_id: id, tool_name: name, decision: 'accept', source: 'config' }),
+    rec(sid, 'tool_result', now + at + 50, { tool_use_id: id, tool_name: name, success: 'true', duration_ms: 50, tool_input: JSON.stringify(input) })];
+  const started = [['stb1', 'serve a', 'bka'], ['stb2', 'serve b', 'bkb']];
+  const messages = [{ role: 'user', content: 'serve both' },
+    { role: 'assistant', content: started.map(([id, command]) => ({ type: 'tool_use', id, name: 'Bash', input: { command, run_in_background: true } })) },
+    { role: 'user', content: started.map(([tool_use_id, , task]) => ({ type: 'tool_result', tool_use_id, content: `Command running in background with ID: ${task}. Output is being written to: /tmp/${task}.output` })) }];
+  fs.writeFileSync(path.join(raw, 'stop1.request.json'), JSON.stringify({ model, system: 'sys', messages }));
+  await post(rec(sid, 'user_prompt', now - 30000, { prompt: 'serve both' }),
+    ...ran('stb1', -29000, 'Bash', { command: 'serve a', run_in_background: true }), ...ran('ste1', -28000, 'Edit', { file_path: '/src/a.rs' }),
+    ...ran('stb2', -27000, 'Bash', { command: 'serve b', run_in_background: true }),
+    rec(sid, 'api_request_body', now - 26000, { request_body_id: 'stop1', model, query_source: 'repl_main_thread', body_ref: path.join(raw, 'stop1.request.json') }));
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/flow/${sid}` });
+  await waitFor(`!!document.querySelector('#fCanvas .fb[data-id="t:stb2"]')`, 'the flow');
+  assert.equal(await page.evaluate(back('stop')), '');
+
+  // Live: the stop names the first of the two.
+  await post(...ran('sts1', -20000, 'TaskStop', { task_id: 'bka' }));
+  await waitFor(`${back('stop')} === 't:sts1 > t:stb1'`, 'the arrow back to the command it stopped');
+  const drawn = await page.evaluate(`(() => {
+    const p = document.querySelector('#fCanvas path.f-stop'), end = p.getPointAtLength(p.getTotalLength()), style = getComputedStyle(p);
+    const to = document.querySelector('#fCanvas .fb[data-id="t:stb1"]'), y = parseFloat(to.style.top);
+    return { dashed: style.strokeDasharray !== 'none', grey: style.stroke === getComputedStyle(document.querySelector('#fCanvas path.f-seq')).stroke,
+      atSide: Math.abs(end.x - parseFloat(to.style.left)) < 1 && end.y > y && end.y < y + parseFloat(to.style.height) };
+  })()`);
+  assert.deepEqual(drawn, { dashed: true, grey: true, atSide: true });
+  await page.evaluate(`document.querySelector('#fCanvas .fb[data-id="t:sts1"]').click()`);
+  await waitFor(`/■ stopped serve a/.test(document.querySelector('#fCanvas .fb[data-id="t:sts1"] .fb-d')?.textContent ?? '')`, 'its details name the command');
+
+  // A subagent runs in a lane of its own until it is stopped, live and with no request body to tell.
+  const agent = 'a7777777777777777', lane = `(document.querySelector('#fCanvas .fb.k-agent .fb-f')?.textContent ?? '')`;
+  await post(...ran('stag', -15000, 'Agent', { subagent_type: 'Explore', description: 'look', prompt: 'Look around the whole project', run_in_background: true }),
+    rec(sid, 'api_request', now - 13000, { request_id: 'stx1', agent_id: agent, model, query_source: 'agent:builtin:Explore', duration_ms: 900 }));
+  await waitFor(`${lane}.includes('● running')`, 'the subagent runs');
+  await post(...ran('sts2', -10000, 'TaskStop', { task_id: agent }));
+  await waitFor(`${lane}.includes('■ stopped by an agent') && ${back('stop')}.includes('t:sts2 > h:a:stag')`, 'its lane ended at the stop, with the arrow back to it');
+
+  // Codex: write_stdin checks on a command by its session, then sends it Ctrl+C.
+  const cid = 'sess-codex-stop', at = s => now + 60000 + s * 1000;
+  const cran = (s, call_id, tool_name, args, output) => crec(cid, 'codex.tool_result', at(s), { call_id, tool_name, arguments: JSON.stringify(args), output, success: 'true', duration_ms: '10' });
+  const head = state => `Chunk ID: 1a2b3c\nWall time: 1.0 seconds\nProcess ${state}\nOriginal token count: 1\nOutput:\n`;
+  const patch = (s, id) => cran(s, id, 'apply_patch', { input: '*** Begin Patch\n*** Update File: a.rs\n*** End Patch' }, 'ok');
+  await postCodex(crec(cid, 'codex.user_prompt', at(0), { prompt: 'test it', prompt_length: '7' }),
+    cran(1, 'cst1', 'exec_command', { cmd: 'npm test' }, head('running with session ID 71')), patch(2, 'csp1'),
+    cran(3, 'csw1', 'write_stdin', { session_id: 71, chars: '' }, head('running with session ID 71')), patch(4, 'csp2'),
+    cran(5, 'csw2', 'write_stdin', { session_id: 71, chars: '\u0003' }, head('exited with code 130')));
+  await page.send('Page.navigate', { url: `http://127.0.0.1:${ui}/#/flow/${cid}` });
+  await waitFor(`${back('stop')} === 't:csw2 > t:cst1' && ${back('check')} === 't:csw1 > t:cst1'`, 'a stop and a check, each back to the command');
+  assert.notEqual(...await page.evaluate(`['stop', 'check'].map(k => getComputedStyle(document.querySelector('#fCanvas path.f-' + k)).strokeDasharray)`));
   assert.deepEqual(page.errors, []);
 });

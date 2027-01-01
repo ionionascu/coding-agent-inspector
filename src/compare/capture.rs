@@ -7,6 +7,7 @@
 
 use crate::prices::Billed;
 use coding_agent_inspector::bodies::{Dirs, load_sent};
+use coding_agent_inspector::codex;
 use coding_agent_inspector::digest::{self, prompt_key, text_of, without_reminders};
 use coding_agent_inspector::explain::clip;
 use coding_agent_inspector::model::{Event, UNKNOWN_SESSION, is_codex};
@@ -49,8 +50,12 @@ pub struct Card {
     pub calls: usize,
     /// Which record it came from, as `Relay.sourceOf` in assets/proxy.js names it.
     pub source: &'static str,
-    /// The Codex thread that started this one, which shows it as its subagent.
+    /// The Codex thread this one is shown with: the one that started it as its subagent, or whose
+    /// title it asked for.
     pub parent: Option<String>,
+    /// The title its agent's own title request was answered with, and when.
+    #[serde(skip)]
+    named: Option<(i64, String)>,
 }
 
 struct Known {
@@ -61,6 +66,15 @@ struct Known {
     cards: Vec<Card>,
     /// Codex thread links its events tell: (child, parent).
     links: Vec<(String, String)>,
+    /// The prompts of its Codex threads, each with when it arrived.
+    prompts: Vec<((i64, u64), codex::Prompt)>,
+}
+
+/// The Codex threads that asked for a title, each with the thread it is for.
+fn title_links(index: &HashMap<String, Arc<Known>>) -> Vec<(String, String)> {
+    let mut prompts: Vec<_> = index.values().flat_map(|k| &k.prompts).collect();
+    prompts.sort_by_key(|(arrived, p)| (*arrived, p.ts_ms, &p.thread));
+    codex::title_links(prompts.into_iter().map(|(_, p)| p))
 }
 
 /// The longest name of an access program a cell gets, in characters.
@@ -199,6 +213,13 @@ pub fn source<'a>(events: impl Iterator<Item = &'a Event>) -> &'static str {
     }
 }
 
+/// The title in an answer to a title request, `{"title": "…"}`, as `titleOf` in assets/index.html
+/// reads it.
+fn title_in(answer: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(answer).ok()?;
+    v.get("title")?.as_str().and_then(title)
+}
+
 /// The text a request of the main agent adds, when it answers no tool result: a prompt of yours
 /// that was logged hidden or not at all. From the summary stored with the event, cut short.
 /// Not what Claude Code asks beside its work, which the proxy records without its name.
@@ -227,6 +248,12 @@ fn card(id: &str, events: &[&Event]) -> Card {
     // Where the agent has tools, a request the proxy saw without them (a title, say) is none of
     // yours (readPrompts in assets/proxy.js).
     let (mut armed, mut first_asked, mut toolless) = (false, None, None);
+    // Whose answer is a title: a Codex thread that asks for one, a call its telemetry names so, and
+    // a request without tools that Claude Code sent through the proxy (purposeOf in assets/proxy.js).
+    let titles = events
+        .iter()
+        .any(|e| codex::prompt(e).is_some_and(|p| p.is_title_request()));
+    let mut bare_ids = HashSet::new();
     for e in events {
         let from = usize::from(proxy::is_proxy(e));
         c.first = c.first.min(e.ts_ms);
@@ -254,6 +281,14 @@ fn card(id: &str, events: &[&Event]) -> Card {
                 let tools = e.summary.as_ref().and_then(|s| s.get("n_tools"));
                 let bare = tools.and_then(Value::as_i64) == Some(0);
                 armed |= tools.is_some() && !bare;
+                let claude = text(&e.resource, "service.name").is_some_and(|s| {
+                    s.to_lowercase()
+                        .replace(['-', '_', ' '], "")
+                        .starts_with("claudecode")
+                });
+                if from == 1 && bare && claude && text(&e.attrs, "agent_id").is_none() {
+                    bare_ids.extend(text(&e.attrs, "request_body_id"));
+                }
                 let first = if from == 1 && bare {
                     &mut toolless
                 } else {
@@ -261,6 +296,22 @@ fn card(id: &str, events: &[&Event]) -> Card {
                 };
                 if first.is_none() {
                     *first = asked(e);
+                }
+            }
+            "api_response_body" | "assistant_response" | "codex.agent_response" => {
+                let asked = titles
+                    || text(&e.attrs, "query_source") == Some("generate_session_title")
+                    || text(&e.attrs, "request_body_id").is_some_and(|id| bare_ids.contains(id));
+                let answer = match &e.summary {
+                    Some(s) => s.get("text").and_then(Value::as_str),
+                    None => text(&e.attrs, "response"),
+                };
+                let named = answer.filter(|_| asked).and_then(title_in);
+                // The latest one stands.
+                if let Some(t) = named
+                    && c.named.as_ref().is_none_or(|(at, _)| *at <= e.ts_ms)
+                {
+                    c.named = Some((e.ts_ms, t));
                 }
             }
             _ => {}
@@ -384,6 +435,10 @@ impl Capture {
                 modified: *modified,
                 cards: cards(&events),
                 links: events.iter().filter_map(|(_, e)| thread_link(e)).collect(),
+                prompts: events
+                    .iter()
+                    .filter_map(|(_, e)| Some(((e.received_ms, e.ingest_seq), codex::prompt(e)?)))
+                    .collect(),
             };
             Some((stem.clone(), Arc::new(known)))
         });
@@ -400,19 +455,38 @@ impl Capture {
     pub fn sessions(&self) -> std::io::Result<Vec<Card>> {
         let index = self.index()?;
         // A thread's parent can be told by the parent's events alone (its spawn message).
-        let parents: HashMap<&str, &str> = index
-            .values()
-            .flat_map(|k| &k.links)
+        let titles = title_links(&index);
+        let parents: HashMap<&str, &str> = titles
+            .iter()
+            .chain(index.values().flat_map(|k| &k.links))
             .map(|(child, parent)| (child.as_str(), parent.as_str()))
             .collect();
-        let mut cards: Vec<Card> = index
-            .values()
-            .flat_map(|k| k.cards.clone())
-            .map(|c| Card {
-                parent: parents.get(c.id.as_str()).map(|p| p.to_string()),
-                ..c
-            })
+        let mut cards: Vec<Card> = index.values().flat_map(|k| k.cards.clone()).collect();
+        // A title asked for in a Codex thread of its own is that of the session it quotes.
+        let titled: HashMap<&str, &str> = titles
+            .iter()
+            .map(|(child, parent)| (child.as_str(), parent.as_str()))
             .collect();
+        let asked: HashMap<&str, String> = cards
+            .iter()
+            .filter_map(|c| Some((*titled.get(c.id.as_str())?, c.named.clone()?.1)))
+            .collect();
+        let asking: HashSet<&str> = index
+            .values()
+            .flat_map(|k| &k.prompts)
+            .filter(|(_, p)| p.is_title_request())
+            .map(|(_, p)| p.thread.as_str())
+            .collect();
+        for c in &mut cards {
+            c.parent = parents.get(c.id.as_str()).map(|p| p.to_string());
+            let own = c.named.take().filter(|_| !asking.contains(c.id.as_str()));
+            let named = own
+                .map(|(_, t)| t)
+                .or_else(|| asked.get(c.id.as_str()).cloned());
+            if named.is_some() {
+                c.title = named;
+            }
+        }
         cards.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.id.cmp(&b.id)));
         Ok(cards)
     }
@@ -444,7 +518,8 @@ impl Capture {
     pub fn events(&self, id: &str) -> std::io::Result<Vec<Stored>> {
         let index = self.index()?;
         let mut near: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (a, b) in index.values().flat_map(|k| &k.links) {
+        let titles = title_links(&index);
+        for (a, b) in titles.iter().chain(index.values().flat_map(|k| &k.links)) {
             near.entry(a).or_default().push(b);
             near.entry(b).or_default().push(a);
         }
@@ -905,6 +980,92 @@ mod tests {
         };
         assert_eq!(title("s").as_deref(), Some("Fix it"));
         assert_eq!(title("t").as_deref(), Some("Logged"));
+    }
+
+    #[test]
+    fn a_session_is_listed_by_the_title_its_agent_was_given() {
+        let s = Scratch::new();
+        let title = json!({"query_source": "generate_session_title"});
+        let answer = |id: &str, seq, mut attrs: Value, text: &str| {
+            attrs["response"] = text.into();
+            event(id, "assistant_response", seq, attrs)
+        };
+        s.write(
+            "s",
+            &[
+                event("s", "user_prompt", 1, json!({"prompt": "Fix it"})),
+                answer("s", 5, title.clone(), r#"{"title": "The  latest"}"#),
+                answer("s", 3, title.clone(), r#"{"title": "The first"}"#),
+                answer("s", 6, title.clone(), "<REDACTED>"),
+                answer("s", 7, json!({}), r#"{"title": "No title of its own"}"#),
+            ],
+        );
+        // The proxy sees no name: what Claude Code asks without tools, answered so, is one.
+        let relayed_title = |id: &str, service: &str, tools: i64| {
+            let ids = json!({"request_body_id": "b"});
+            let mut ask = relayed(id, "api_request_body", 1, ids.clone());
+            ask["summary"] =
+                json!({"n_tools": tools, "last_user_text": "Hello", "last_user_tool_results": 0});
+            let mut said = relayed(id, "api_response_body", 2, ids);
+            said["summary"] = json!({"text": r#"{"title": "Relayed"}"#});
+            for e in [&mut ask, &mut said] {
+                e["resource"]["service.name"] = service.into();
+            }
+            s.write(id, &[ask, said]);
+        };
+        relayed_title("claude", "claude-code", 0);
+        relayed_title("tools", "claude-code", 3);
+        relayed_title("other", "my-agent", 0);
+        let list = s.capture.sessions().unwrap();
+        let of = |id: &str| list.iter().find(|c| c.id == id).unwrap().title.as_deref();
+        assert_eq!(of("s"), Some("The latest"));
+        assert_eq!(of("claude"), Some("Relayed"));
+        assert_eq!((of("tools"), of("other")), (Some("Hello"), Some("Hello")));
+    }
+
+    #[test]
+    fn a_codex_thread_that_asked_for_a_title_names_its_session_and_comes_with_it() {
+        let s = Scratch::new();
+        let codex = |id: &str, name: &str, ts: i64, mut attrs: Value| {
+            attrs["conversation.id"] = id.into();
+            json!({"kind": "log", "name": name, "ts_ms": ts, "time_ns": ts, "session_id": id, "received_ms": ts, "attrs": attrs, "resource": {"service.name": "codex_cli_rs"}})
+        };
+        let ask = |quoted: &str| json!({"prompt": format!("Generate a concise, single-line task title of at most 36 characters.\n\nUser prompt:\n{quoted}")});
+        let answer = json!({"response": r#"{"title":"Fix the bug"}"#});
+        s.write(
+            "main",
+            &[codex(
+                "main",
+                "codex.user_prompt",
+                1,
+                json!({"prompt": "go"}),
+            )],
+        );
+        s.write(
+            "names",
+            &[
+                codex("names", "codex.user_prompt", 2, ask("go")),
+                codex("names", "codex.agent_response", 3, answer.clone()),
+            ],
+        );
+        s.write(
+            "lost",
+            &[
+                codex("lost", "codex.user_prompt", 4, ask("something else")),
+                codex("lost", "codex.agent_response", 5, answer),
+            ],
+        );
+        let list = s.capture.sessions().unwrap();
+        let of = |id: &str| {
+            let c = list.iter().find(|c| c.id == id).unwrap();
+            (c.title.as_deref().unwrap_or(""), c.parent.as_deref())
+        };
+        assert_eq!(of("main"), ("Fix the bug", None));
+        assert_eq!(of("names").1, Some("main"));
+        // One that quotes no prompt captured is a session of its own, by what it was asked.
+        assert!(of("lost").0.starts_with("Generate a concise") && of("lost").1.is_none());
+        assert_eq!(s.names("main").len(), 3);
+        assert_eq!(s.names("lost").len(), 2);
     }
 
     #[test]

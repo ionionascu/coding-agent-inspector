@@ -1113,3 +1113,225 @@ test('a flow route names its session; the Visual link opens the view used last',
   assert.equal(app.visualHref('a b'), '#/graph/a%20b');
   assert.equal(app.visualHref('a b', 'flow'), '#/flow/a%20b');
 });
+
+// ------------------------------------------------------------------ stops and checks, back to where what they name started
+const launched = (s, ids) => log('api_request_body', { request_body_id: 'rb' + s, query_source: 'repl_main_thread', model: OPUS },
+  { ts: T(s), summary: { model: OPUS, n_messages: 1, task_launches: ids.map(([tu, id]) => ({ tool_use_id: tu, task_id: id })) } });
+const serve = (from, id, command) => tool(from, from + 1, id, 'Bash', { full_command: command }, { input: { command, run_in_background: true } });
+const stopTask = (from, id, task_id, o) => tool(from, from + 1, id, 'TaskStop', {}, { input: { task_id }, ...o });
+const edit = (from, id) => tool(from, from + 1, id, 'Edit', { file_path: '/src/a.rs' });
+const backLine = b => b.view.detail.filter(d => /^ {4}[■↩·]/.test(d));
+
+test('a TaskStop points back at the block of the command it stopped, and names it', () => {
+  const m = flow([prompt(0, 'go'), ...serve(1, 'b1', 'serve a'), ...edit(3, 'e1'), ...serve(5, 'b2', 'serve b'), launched(7, [['b1', 'k1'], ['b2', 'k2']]), ...stopTask(8, 's1', 'k1')]);
+  const s1 = find(m, 't:s1');
+  same(s1.view.back, [{ id: 't:b1', arrow: 'stop' }]);
+  same(backLine(s1), ['    ■ stopped serve a']);
+  assert.doesNotMatch(s1.view.foot, /inferred/);
+  const lay = Flow.layout(m.root), b1 = lay.blocks.find(b => b.id === 't:b1');
+  same(lay.backs.map(b => [b.from, b.to, b.arrow]), [['t:s1', 't:b1', 'stop']]);
+  assert.ok(lay.backs[0].d.endsWith(`L${b1.x} ${b1.y + Flow.COPY.IN + Flow.COPY.BACK_AT}`));
+  assert.equal(lay.copies, undefined);
+});
+
+test('a stop whose task was not logged says so: likely when only one ran, else not known', () => {
+  const one = flow([prompt(0, 'go'), ...serve(1, 'b1', 'serve a'), ...stopTask(8, 's1', 'k1')]);
+  same(find(one, 't:s1').view.back, [{ id: 't:b1', arrow: 'stop' }]);
+  same(backLine(find(one, 't:s1')), ['    ■ stopped (likely) serve a']);
+  assert.match(find(one, 't:s1').view.foot, /which task it stopped is inferred/);
+  const two = flow([prompt(0, 'go'), ...serve(1, 'b1', 'serve a'), ...serve(3, 'b2', 'serve b'), ...stopTask(8, 's1', 'k1')]);
+  assert.equal(find(two, 't:s1').view.back, undefined);
+  same(backLine(find(two, 't:s1')), ['    ■ stopped a task whose start is not known']);
+  // One that failed stopped nothing.
+  const failed = flow([prompt(0, 'go'), ...serve(1, 'b1', 'serve a'), launched(3, [['b1', 'k1']]), ...stopTask(8, 's1', 'k1', { ok: false })]);
+  assert.equal(find(failed, 't:s1').view.back, undefined);
+  same(backLine(find(failed, 't:s1')), []);
+});
+
+test('a TaskStop of a subagent points back at the start of its lane', () => {
+  const m = flow([prompt(0, 'go'), ...serve(1, 'b1', 'serve a'), ...agentCall(3, 4, 'ag1', { run_in_background: true }),
+    call(6, 'x1', { agent: X, q: 'agent:builtin:Explore' }), ...stopTask(8, 's1', X)]);
+  const stop = blocks(m.root).find(b => b.items.some(i => i.id === 't:s1'));
+  same(stop.view.back, [{ id: 'h:a:ag1', arrow: 'stop' }]);
+  assert.match(backLine(stop)[0], /■ stopped subagent Explore \(look around\)/);
+});
+
+// Codex: exec_command says which session its command goes on in, write_stdin names it.
+const codexCall = (s, id, name, args, output, thread = 'cx') => ({ ...log('codex.tool_result', { 'conversation.id': thread, call_id: id, tool_name: name,
+  arguments: JSON.stringify(args), output, success: 'true', duration_ms: '10' }, { ts: T(s), session: thread }), resource: { 'service.name': 'codex_exec' } });
+const runs = id => `Chunk ID: 1a\nWall time: 1.0 seconds\nProcess running with session ID ${id}\nOutput:\n`;
+const ENDED = 'Chunk ID: 1a\nWall time: 1.0 seconds\nProcess exited with code 0\nOutput:\n';
+const patch = (s, id) => codexCall(s, id, 'apply_patch', { input: '*** Begin Patch\n*** Update File: a.rs\n*** End Patch' }, 'ok');
+const codexFlow = evs => flow([{ ...log('codex.user_prompt', { 'conversation.id': 'cx', prompt: 'go' }, { ts: T(0), session: 'cx' }), resource: { 'service.name': 'codex_exec' } }, ...evs]);
+
+test('Codex\'s write_stdin points back at the command it stopped, typed into or checked on', () => {
+  const m = codexFlow([codexCall(1, 'c1', 'exec_command', { cmd: 'npm test' }, runs(41)), patch(2, 'p1'), codexCall(3, 'w1', 'write_stdin', { session_id: 41, chars: '' }, runs(41)),
+    patch(4, 'p2'), codexCall(5, 'w2', 'write_stdin', { session_id: 41, chars: 'y\n' }, runs(41)), patch(6, 'p3'), codexCall(7, 'w3', 'write_stdin', { session_id: 41, chars: '\x03' }, ENDED),
+    // The same number again names the command started last.
+    codexCall(8, 'c2', 'exec_command', { cmd: 'npm start' }, runs(41)), patch(9, 'p4'), codexCall(10, 'w4', 'write_stdin', { session_id: 41, chars: '' }, ENDED),
+    patch(11, 'p5'), codexCall(12, 'w5', 'write_stdin', { session_id: 99, chars: '' }, ENDED)]);
+  same(find(m, 't:w1').view.back, [{ id: 't:c1', arrow: 'check' }]);
+  same(find(m, 't:w2').view.back, [{ id: 't:c1', arrow: 'check' }]);
+  const w3 = find(m, 't:w3');   // merged with the command after it
+  same(w3.view.back, [{ id: 't:c1', arrow: 'stop' }]);
+  same(find(m, 't:w4').view.back, [{ id: 't:w3', arrow: 'check' }]);
+  assert.equal(find(m, 't:w5').view.back, undefined);
+  same(['w1', 'w2', 'w3', 'w4', 'w5'].flatMap(id => backLine(find(m, 't:' + id))), ['    ↩ checked on npm test', '    ↩ typed into npm test',
+    '    ■ sent Ctrl+C to npm test', '    ↩ checked on npm start', '    ↩ checked on a command whose start is not known']);
+});
+
+test('a block that checked on a command and stopped it has one arrow, the stop\'s', () => {
+  const m = codexFlow([codexCall(1, 'c1', 'exec_command', { cmd: 'npm test' }, runs(41)), patch(2, 'p1'),
+    codexCall(3, 'w1', 'write_stdin', { session_id: 41, chars: '\x03' }, runs(41)), codexCall(4, 'w2', 'write_stdin', { session_id: 41, chars: '' }, ENDED)]);
+  same(find(m, 't:w1').view.back, [{ id: 't:c1', arrow: 'stop' }]);
+});
+
+test('a stop does not merge into the block of what it stopped, a check does', () => {
+  // Without code mode, Codex's commands follow each other with nothing but thinking between them.
+  const start = codexCall(2, 'c1', 'exec_command', { cmd: 'npm run dev' }, runs(41)), ls = codexCall(4, 'c2', 'exec_command', { cmd: 'ls' }, ENDED);
+  const stdin = (s, id, chars) => codexCall(s, id, 'write_stdin', { session_id: 41, chars }, ENDED);
+  const m = codexFlow([start, ls, stdin(6, 'w1', '\x03'), codexCall(8, 'c3', 'exec_command', { cmd: 'pwd' }, ENDED)]);
+  assert.equal(shape(m.root), 'prompt > tool×2 > tool×2');
+  same(Flow.layout(m.root).backs.map(b => [b.from, b.to, b.arrow]), [['t:w1', 't:c1', 'stop']]);
+  // Nor in repeated turns of the loop.
+  const turn = (s, ev) => [log('codex.websocket_request', { 'conversation.id': 'cx', success: 'true' }, { ts: T(s), session: 'cx' }),
+    log('codex.sse_event', { 'conversation.id': 'cx', 'event.kind': 'response.completed', input_token_count: '1', output_token_count: '1', ttft_ms: 1 }, { ts: T(s + 0.5), session: 'cx' }), ev]
+    .map(e => ({ ...e, resource: { 'service.name': 'codex_exec' } }));
+  const loop = codexFlow([...turn(1, start), ...turn(3, ls), ...turn(5, stdin(6, 'w1', '\x03'))]);
+  assert.equal(shape(loop.root), 'prompt > model×2 > tool×2 > model > tool');
+  // A check merges, and the block's details name the command.
+  const check = codexFlow([start, stdin(6, 'w1', '')]);
+  assert.equal(shape(check.root), 'prompt > tool×2');
+  same(backLine(find(check, 't:c1')), ['    ↩ checked on npm run dev']);
+  assert.equal(Flow.layout(check.root).backs, undefined);
+});
+
+test('regression: a write_stdin that never reached its command says nothing of it; a non-zero exit code is no such failure', () => {
+  const run = (output, attrs) => { const w = codexCall(3, 'w1', 'write_stdin', { session_id: 41, chars: '\x03' }, output); Object.assign(w.attrs, attrs);
+    return find(codexFlow([codexCall(1, 'c1', 'exec_command', { cmd: 'npm test' }, runs(41)), patch(2, 'p1'), w]), 't:w1'); };
+  const lost = run('write_stdin failed: Unknown process id 41', { success: 'false' });   // seen in Codex 0.180.0
+  assert.equal(lost.view.back, undefined);
+  same(backLine(lost), []);
+  const ended = run(ENDED.replace('code 0', 'code 130'));
+  assert.equal(ended.items[0].failed, true);
+  same(ended.view.back, [{ id: 't:c1', arrow: 'stop' }]);
+});
+
+// A background subagent, stopped by the main session at 8 s; a request of its own is sent at 5 s.
+const stopped = (id, more = [], input = {}) => [prompt(0, 'go'), ...agentCall(1, 2, 'ag1', { run_in_background: true, ...input }), call(5, 'x1', { agent: X, q: 'agent:builtin:Explore' }),
+  ...stopTask(8, 's1', id), ...more, call(12, 'r9')];
+
+test('regression: a subagent stopped with TaskStop ends at the stop, as stopped: not running, and not failed', () => {
+  // Claude Code 2.1.358 tells of the stop only in the next request's body, as a notice "killed".
+  const notice = log('api_request_body', { request_body_id: 'rb9', query_source: 'repl_main_thread', model: OPUS },
+    { ts: T(10), summary: { model: OPUS, n_messages: 1, task_notices: [{ tool_use_id: 'ag1', task_id: X, status: 'killed' }] } });
+  for (const more of [[], [notice], tool(4, 9.001, 'xt', 'Bash', { full_command: 'sleep 9' }, { agent: X, ok: false })]) {
+    const m = flow(stopped(X, more)), head = find(m, 'h:a:ag1'), end = find(m, 'r:a:ag1');
+    assert.match(head.view.foot, /■ stopped by an agent$/);
+    assert.equal(head.view.status, 'done');
+    same([end.view.text, end.view.foot, end.view.status], ['■ Explore', '', 'done']);
+    assert.equal(end.items[0].join, T(more.length === 2 ? 9.001 : 9));
+  }
+  // One sent a message after the stop runs again.
+  const again = flow(stopped(X, [call(11, 'x2', { agent: X, q: 'agent:builtin:Explore' })]));
+  assert.equal(find(again, 'h:a:ag1').view.status, 'running');
+});
+
+test('a TaskStop that names a subagent as its Agent call did stops that one, not the only background command', () => {
+  const m = flow([...serve(0.2, 'b1', 'serve a'), ...stopped('helper', [], { name: 'helper' })]);
+  const by = blocks(m.root).find(b => b.items.some(i => i.id === 't:s1'));
+  same(by.view.back, [{ id: 'h:a:ag1', arrow: 'stop' }]);
+  assert.match(find(m, 'h:a:ag1').view.foot, /stopped by an agent/);
+  assert.equal(find(m, 't:b1').items[0].running, true);
+});
+
+test('regression: the request a stopped subagent had open is over, in the flow and the list, unless it was sent again since', () => {
+  // Claude Code before 2.1.349 logs no end for it, nor do later releases when the reply had not begun.
+  const body = (s, id, attrs = {}, summary = {}) => log('api_request_body', { request_body_id: id, model: OPUS, query_source: 'agent:builtin:Explore', agent_id: X, ...attrs }, { ts: T(s), summary: { model: OPUS, n_messages: 1, fingerprint: id, ...summary } });
+  const WHY = '∅ no response logged (interrupted: its subagent was stopped)';
+  const seen = evs => { const s = session(app, evs), m = Flow.build(s);
+    return [blocks(m.root).filter(b => b.kind === 'model' && b.lane !== 'main').flatMap(b => b.items).map(i => i.running), s.rows.filter(r => r.type === 'api' && r.who === X).map(r => r.view.l1)]; };
+  const start = [prompt(0, 'go'), ...agentCall(1, 2, 'ag1', { run_in_background: true, name: 'helper' }), body(5, 'x1')];
+  same(seen([...start, ...stopTask(8, 's1', X)]), [[false], [WHY]]);
+  // Stopped by its name: the notice in the next request names its id. A later request repeats it.
+  const told = (s, id) => body(s, id, { agent_id: undefined, query_source: 'repl_main_thread' }, { task_notices: [{ tool_use_id: 'ag1', task_id: X, status: 'killed' }] });
+  same(seen([...start, ...stopTask(8, 's1', 'helper'), told(10, 'm1')]), [[false], [WHY]]);
+  const [runs, texts] = seen([...start, ...stopTask(8, 's1', 'helper'), told(10, 'm1'), body(11, 'x2'), told(12, 'm2')]);
+  same([runs, texts[0], texts[1].startsWith('⏳')], [[false, true], WHY, true]);
+  // A stop that failed, and one of another agent, end nothing.
+  same(seen([...start, ...stopTask(8, 's1', X, { ok: false })])[0], [true]);
+  same(seen([...start, ...stopTask(8, 's1', Y)])[0], [true]);
+});
+
+// As Codex 0.180.0 logged it: a subagent named by its task alone, relative to its caller's path.
+const codexAgent = (target, name = 'interrupt_agent', output = '{"previous_status":"running"}', more = () => []) => { const cx = (s, n, a, thread = 'cx') => ({ ...log('codex.' + n, { 'conversation.id': thread, ...a }, { ts: T(s), session: 'cx' }), resource: { 'service.name': 'codex_exec' } });
+  const root = e => { e.attrs.agent_name = '/root'; return e; };
+  return [cx(1, 'agent_communication', { kind: 'spawn', state: 'send', sender_thread_id: 'cx', receiver_thread_id: 'kid' }),
+    root(codexCall(1, 'sp1', 'spawn_agent', { task_name: 'writer', message: 'x' }, '{"task_name":"/root/writer"}')),
+    cx(2, 'websocket_request', { success: 'true' }, 'kid'), ...more(cx), root(codexCall(8, 'k1', name, { target }, output))]; };
+
+test('a Codex subagent stopped by its name, path or thread ends there, and so does the request it had open', () => {
+  for (const [target, name] of [['writer'], ['/root/writer', 'stop_agent'], ['kid', 'close_agent']]) {
+    const s = session(app, [{ ...log('codex.user_prompt', { 'conversation.id': 'cx', prompt: 'go' }, { ts: T(0), session: 'cx' }), resource: { 'service.name': 'codex_exec' } }, ...codexAgent(target, name)]);
+    const m = Flow.build(s), by = blocks(m.root).find(b => b.items.some(i => i.id === 't:k1'));
+    same(by.view.back, [{ id: 'h:a:sp1', arrow: 'stop' }]);
+    same(backLine(by), ['    ■ stopped subagent writer']);
+    assert.match(find(m, 'h:a:sp1').view.foot, /■ stopped by an agent$/);
+    const open = blocks(m.root).find(b => b.kind === 'model' && b.lane !== 'main');
+    assert.equal(open.view.text, '∅ no response logged (interrupted: its subagent was stopped)');
+    assert.equal(s.rows.find(r => r.type === 'api').view.l1, '∅ no response logged (interrupted: its subagent was stopped)');
+  }
+  // Another name stops nothing the session shows.
+  const other = codexFlow(codexAgent('reader'));
+  same(backLine(blocks(other.root).find(b => b.items.some(i => i.id === 't:k1'))), ['    ■ stopped a task whose start is not known']);
+  assert.equal(find(other, 'h:a:sp1').view.status, 'running');
+});
+
+test('regression: a stop that matches no subagent does not mark one whose spawn call was not logged', () => {
+  const m = codexFlow(codexAgent('reader').filter(e => e.attrs.call_id !== 'sp1'));
+  const lane = blocks(m.root).find(b => b.kind === 'agent');
+  assert.equal(lane.view.status, 'running');
+  assert.doesNotMatch(lane.view.foot, /stopped/);
+});
+
+test('regression: closing a Codex subagent that had finished stops nothing', () => {
+  const done = cx => [cx(3, 'sse_event', { 'event.kind': 'response.completed', input_token_count: '1', output_token_count: '1', ttft_ms: 1 }, 'kid'),
+    cx(4, 'agent_communication', { kind: 'result', state: 'send', sender_thread_id: 'kid', receiver_thread_id: 'cx' }, 'kid')];
+  // Its status says so (as Codex's source has it), or, without one, that its result had been sent.
+  for (const [name, output] of [['close_agent', '{"previous_status":{"completed":"done"}}'], ['stop_agent', '']]) {
+    const m = codexFlow(codexAgent('kid', name, output, done)), by = blocks(m.root).find(b => b.items.some(i => i.id === 't:k1'));
+    same(backLine(by), ['    · asked to stop subagent writer, which was no longer running']);
+    assert.equal(by.view.back, undefined);
+    assert.match(find(m, 'h:a:sp1').view.foot, /✓ done$/);
+  }
+  // One interrupted, then closed: the first ended it.
+  const twice = codexFlow([...codexAgent('kid'), codexCall(9, 'k2', 'close_agent', { target: 'kid' }, '{"previous_status":"interrupted"}')]);
+  same(blocks(twice.root).filter(b => b.view.back).map(b => b.items[0].id), ['t:k1']);
+  assert.equal(find(twice, 'h:a:sp1').items[0].join, T(8));
+  // One sent on after its result, and stopped without a status given: that ended the new run.
+  const again = codexFlow(codexAgent('kid', 'stop_agent', '', cx => [...done(cx), cx(6, 'websocket_request', { success: 'true' }, 'kid')]));
+  assert.match(find(again, 'h:a:sp1').view.foot, /■ stopped by an agent$/);
+});
+
+test('arrows of stops and of copies between the same blocks run on tracks of their own and meet them apart', () => {
+  const S = blk('S'), B = blk('B', ['S']);
+  B.view.back = [{ id: 'S', arrow: 'stop' }];
+  const lay = Flow.layout(sq([S, blk('M'), B]));
+  same([lay.copies.length, lay.backs.length], [1, 1]);
+  assert.notEqual(lay.copies[0].track, lay.backs[0].track);
+  const ends = d => [d.match(/^M[\d.]+ ([\d.]+)/)[1], d.match(/ ([\d.]+)$/)[1]];
+  const [a, b] = [ends(lay.copies[0].d), ends(lay.backs[0].d)];
+  assert.ok(a[0] !== b[0] && a[1] !== b[1], `${a} and ${b}`);
+});
+
+test('stops and checks are drawn as arrows of their own, in the grey of the steps\' lines', () => {
+  const dom = fakeDom(), page = load({ now: NOW, dom, hash: '#/flow/cx' });
+  page.S.loaded = true;
+  page.addEvents([codexCall(1, 'c1', 'exec_command', { cmd: 'npm test' }, runs(41)), patch(2, 'p1'), codexCall(3, 'w1', 'write_stdin', { session_id: 41, chars: '' }, runs(41)),
+    patch(4, 'p2'), codexCall(5, 'w2', 'write_stdin', { session_id: 41, chars: '\x03' }, ENDED)]);
+  for (const s of page.S.sessions.values()) page.buildSession(s);
+  page.Flow.render([...page.S.sessions.values()], 'cx');
+  const svg = dom.document.getElementById('fCanvas').children[0];
+  same(svg.children.filter(c => c.getAttribute('data-from')).map(c => ['class', 'data-from', 'data-to', 'marker-end'].map(k => c.getAttribute(k))),
+    [['f-edge f-check', 't:w1', 't:c1', 'url(#fArrow)'], ['f-edge f-stop', 't:w2', 't:c1', 'url(#fArrow)']]);
+});

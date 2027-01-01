@@ -295,6 +295,8 @@ body.route-flow #gStage, body.route-flow .graph-only, body:not(.route-flow) #fSt
 .f-legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 14px; padding: 8px 24px 0; color: var(--muted); font-size: 11.5px; }
 .f-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; background: var(--k); }
 .f-legend .cl { width: 18px; height: 0; border-radius: 0; background: none; border-top: 2px dashed var(--yellow); vertical-align: 3px; }
+.f-legend .sl { width: 18px; height: 0; border-radius: 0; background: none; border-top: 2px dashed var(--muted); vertical-align: 3px; }
+.f-legend .sl.ck { border-top-style: dotted; }
 .f-legend .fr { background: none; border: 1.5px dashed var(--cyan); }
 .f-legend .jl { border-radius: 50%; background: var(--panel); border: 2px solid var(--muted); width: 11px; height: 11px; }
 #fCanvas { position: relative; margin: 0 auto; }   /* centred in the view; scrolls from its left edge when wider */
@@ -308,6 +310,8 @@ body.route-flow #gStage, body.route-flow .graph-only, body:not(.route-flow) #fSt
 .f-edge.f-wait { stroke-dasharray: 2 5; }
 .f-edge.f-copy { stroke: var(--yellow); stroke-width: 1.4; stroke-dasharray: 5 4; }
 .f-arrow.copy { fill: var(--yellow); }
+.f-edge.f-stop { stroke-width: 1.4; stroke-dasharray: 5 4; }
+.f-edge.f-check { stroke-width: 1.2; stroke-dasharray: 1 4; }
 .f-edge.live { stroke: var(--accent); stroke-dasharray: 7 6; animation: gdash .7s linear infinite; }
 .f-joint { fill: var(--panel); stroke: var(--muted); stroke-width: 2; }
 .f-joint.live { stroke: var(--accent); stroke-dasharray: 4 3; }
@@ -463,7 +467,7 @@ body.route-flow #gStage, body.route-flow .graph-only, body:not(.route-flow) #fSt
     <div class="f-legend">
       <span><i style="--k:var(--you)"></i>your prompt</span><span><i style="--k:var(--accent)"></i>thinking (model calls)</span>
       <span><i style="--k:var(--purple)"></i>action (tool calls)</span><span><i style="--k:var(--cyan)"></i>question to you</span>
-      <span><i style="--k:var(--yellow)"></i>subagent and its result</span><span><i class="jl"></i>parallel steps join</span><span><i class="fr"></i>⇣ asked for together, ran one at a time</span><span><i class="cl"></i>⧉ copied from</span>
+      <span><i style="--k:var(--yellow)"></i>subagent and its result</span><span><i class="jl"></i>parallel steps join</span><span><i class="fr"></i>⇣ asked for together, ran one at a time</span><span><i class="cl"></i>⧉ copied from</span><span><i class="sl"></i>a stop, back to what it was for</span><span><i class="sl ck"></i>a check or input, back to its command</span>
       <span>· click a block for its calls, a thinking or action block, or a question, also for what was sent and what came back · steps in a row that do the same are merged · new steps never scroll the view</span>
     </div>
     <div id="fCanvas"></div>
@@ -491,6 +495,9 @@ const S = {
   revealed: new Set(),        // sid|row key: rows a click on a tag showed though the filter hides them (see jumpToRow)
   limit: 20,                  // the list shows at most this many sessions (newest first); "Show more" raises it
   threadParent: new Map(),    // Codex subagent thread -> the thread that spawned it (see addEvents)
+  titleAsks: new Map(),       // start of a prompt -> Codex's title requests that quote it, not matched yet (see pairTitle)
+  titlePrompts: new Map(),    // start of a prompt -> the Codex prompts that start so
+  titled: new Set(),          // Codex threads whose title request was found
   msgThread: new Map(),       // Codex message (communication_id) -> the session its send was filed under
   strayReceives: new Map(),   // Codex message -> its receive, filed under no session before its send came
   explain: null,              // { model } when the server explains terminal commands (an API key was given), from /api/info
@@ -557,9 +564,10 @@ function addEvents(list) {
   // batches of the same millisecond), so a subagent keeps its parent across restarts. (Events
   // stored before ingest_seq was kept have none: the difference is NaN, and time decides.)
   const arrived = (a, b) => a.received_ms - b.received_ms || a.ingest_seq - b.ingest_seq || a.ts_ms - b.ts_ms || a.id - b.id;
-  for (const e of fresh.filter(Codex.threadLink).sort(arrived)) {
+  for (const e of fresh.filter(e => Codex.threadLink(e) || e.name === 'codex.user_prompt').sort(arrived)) {
     const link = Codex.threadLink(e);
-    linkThread(link.child, link.parent);
+    if (link) linkThread(link.child, link.parent);
+    pairTitle(e);
   }
   const news = new Map();   // session -> { body, ran } (see staleProv)
   const newsOf = s => { if (!news.has(s)) news.set(s, { body: false, ran: [] }); return news.get(s); };
@@ -620,6 +628,24 @@ function linkThread(child, parent) {
   const s = sessionFor(rootThread(child));
   s.events.push(...from.events); s.dirty = true;
   dropSession(child);
+}
+// Codex asks for a session's title in a thread of its own (Codex.titleRequest). It is shown with the
+// session whose prompt it quotes, when only one fits: a prompt sent in two sessions at once tells
+// neither. Prompts are looked up by how they start, which a request always quotes.
+function pairTitle(e) {
+  const ask = Codex.titleRequest(e), prompt = ask ? null : Codex.titledPrompt(e);
+  if (!ask && !prompt) return;
+  const start = (ask ? ask.quote : prompt.text).slice(0, 40).trim(), put = (map, x) => { if (!map.has(start)) map.set(start, []); map.get(start).push(x); };
+  put(ask ? S.titleAsks : S.titlePrompts, ask ?? prompt);
+  const asks = S.titleAsks.get(start) ?? [], left = [];
+  for (const a of asks) {
+    const fits = new Set((S.titlePrompts.get(start) ?? []).filter(p => !S.titled.has(p.thread) && Codex.quotes(a, p)).map(p => p.thread));
+    if (fits.size !== 1) { left.push(a); continue; }
+    const [thread] = fits;
+    S.titled.add(thread);
+    linkThread(a.thread, thread);
+  }
+  if (asks.length) S.titleAsks.set(start, left);
 }
 // Forgets a session whose events went to another, and takes its element out of the list.
 function dropSession(sid) {
@@ -775,6 +801,8 @@ function buildSession(s) {
   // itself after a failed stream, logging nothing for the attempt (Claude Code 2.1.340). This
   // wording goes before "likely cancelled" and "a later call has already ended".
   const retried = Graph.retriedCalls(judged, yours);
+  // A subagent's call with no end that was open when another agent stopped it.
+  const halted = Graph.haltedCalls(judged, Graph.agentStops(evs));
   // A tool call with no result whose agent has since sent its next model request is over too.
   const sends = sent.map(({ ts, a }) => ({ ts, who: whoOf(a), qsrc: a.query_source })), tools = [];
   for (const r of rows) {
@@ -804,8 +832,9 @@ function buildSession(s) {
     // The agent of the row ('' for the main session), as whoOf names it from its first event that tells.
     r.who = (r.proposal ? [r.proposal.resp] : r.events).map(e => whoOf(e.attrs || {})).find(Boolean) || '';
     r.bodyError = r.type === 'tool' && r.key.startsWith('tool:') ? bodyErrors.get(r.key.slice(5)) || null : null;
-    r.superseded = gone.has(r.key) || toolsOver.has(r.key) || dropped.has(r.key) || cancelled.has(r.key) || retried.has(r.key) || (r.type === 'api' && r.events.some(Codex.interrupted));
-    r.interrupted = r.type === 'api' && r.events.some(Codex.interrupted);
+    r.superseded = gone.has(r.key) || toolsOver.has(r.key) || dropped.has(r.key) || cancelled.has(r.key) || retried.has(r.key) || halted.has(r.key) || (r.type === 'api' && r.events.some(Codex.interrupted));
+    r.halted = r.type === 'api' && (r.events.some(Codex.halted) || (halted.has(r.key) && !retried.has(r.key)));
+    r.interrupted = r.halted || (r.type === 'api' && r.events.some(Codex.interrupted));
     r.dropped = dropped.has(r.key);
     r.retried = retried.has(r.key);
     r.cancelled = cancelled.has(r.key) && !r.retried;
@@ -841,7 +870,7 @@ function buildSession(s) {
   if (s.provNew.length > 2 * s.provPending.size + 64) { s.provNew = []; s.provWantedGen = null; }
 
   // session stats
-  let cost = 0, priced = false, codex = false, tin = 0, tout = 0, tcr = 0, tcw = 0, prompts = 0, apis = 0, title = null, last = 0, first = Infinity;
+  let cost = 0, priced = false, codex = false, tin = 0, tout = 0, tcr = 0, tcw = 0, prompts = 0, apis = 0, named = null, asked = null, command = null, last = 0, first = Infinity;
   // The models asked: those of ended calls, and of requests sent that never ended (a call you
   // cancelled, say), as the graph draws them.
   const models = new Set(); let meta = {};
@@ -863,8 +892,10 @@ function buildSession(s) {
     if (e.name === 'user_prompt' && e.kind === 'log' && Graph.yourPrompt(e)) {
       prompts++;
       const p = a.prompt ?? a.prompt_text;
-      if (!title && p && p !== '<REDACTED>') title = p;
+      // A command the agent runs itself (/model, /exit) says little of what the session is about.
+      if (p && p !== '<REDACTED>') { if (a.command_name && (a.command_source ?? 'builtin') === 'builtin') command ??= p; else asked ??= p; }
     }
+    if (a.query_source === 'generate_session_title') named = titleOf(e) ?? named;
     if (!meta.version && e.resource?.['service.version']) meta.version = e.resource['service.version'];
     if (!meta.client && e.resource?.['user_agent.original']) meta.client = e.resource['user_agent.original'];
     if (!meta.service && e.resource?.['service.name']) meta.service = e.resource['service.name'];
@@ -879,9 +910,16 @@ function buildSession(s) {
   // unknown from the first request on, also when none ended or all failed. With it, a session no call
   // of which ended reads as telemetry alone tells it.
   const noCost = (codex || agentOf(meta.service).cls === 'codex' || (!!s.capture && (!!apis || evs.every(e => e.src === 'proxy')))) && !priced;
-  Object.assign(s, { rows, cost, noCost, tin, tout, tcr, tcw, prompts, apis, title, last, first, exited, models: [...models], meta, refused, fellBack, discarded: nDiscarded, cutOff: nCutOff, stopped: nStopped, failed: nFailed, ranApart: nRanApart, linked: false, dirty: false });
+  Object.assign(s, { rows, cost, noCost, tin, tout, tcr, tcw, prompts, apis, named, title: named ?? asked ?? command, asked: asked ?? command, last, first, exited, models: [...models], meta, refused, fellBack, discarded: nDiscarded, cutOff: nCutOff, stopped: nStopped, failed: nFailed, ranApart: nRanApart, linked: false, dirty: false });
 }
 
+// The title a session's agent gave it: its answer to its own title request, {"title": "…"} (Claude Code's
+// generate_session_title, and the thread Codex asks in, see Codex.titleRequest). null for anything else.
+// `cell` is what session-compare's server read in the body.
+function titleOf(e) {
+  const text = e.name === 'api_response_body' ? e.cell?.text || e.summary?.text : e.name === 'assistant_response' ? e.attrs.response : null;
+  try { const t = JSON.parse(text)?.title; return typeof t === 'string' && t.trim() ? t.trim() : null; } catch { return null; /* cut off, hidden, or no title */ }
+}
 function first(row, name, kind = 'log') { return row.events.find(e => e.name === name && e.kind === kind); }
 // Whether a tool call was rejected: by its logged decision, else by the permission child of its
 // tool span (row.blocked, see buildSession), as the graph reads them.
@@ -927,7 +965,7 @@ function linkRows(s) {
       // asked for the tool can share its millisecond with the result.
       const res = r.events.filter(e => e.kind === 'log' && e.name === 'tool_result').at(-1);
       const at = res && evKey(res), after = k => (k[0] - at[0] || k[1] - at[1] || k[2] - at[2]) > 0;
-      const next = at && apis.find(c => c.req && c !== call && c.who === r.who && after(c.req.sent));
+      const next = at && apis.find(c => c.req && c !== call && c.who === r.who && c.req.qsrc !== 'generate_session_title' && after(c.req.sent));
       if (next) fed = [next];
     }
     // A request sent again carried the result too; the one that got an answer is the one to name.
@@ -1164,7 +1202,7 @@ function rowView(row) {
     if (tools.length) l1.push('→ ' + tools.join(', '));
     if (text) l1.push(oneLine(text, 300));
     if (!l1.length) l1.push(resp || ar || span ? (stop ? `(${stop})` : '(no text)')
-      : row.dropped ? noResponse('dropped') : row.interrupted ? noResponse('interrupted') : row.retried ? noResponse('retried') : row.cancelled ? noResponse('cancelled')
+      : row.dropped ? noResponse('dropped') : row.interrupted ? noResponse(row.halted ? 'halted' : 'interrupted') : row.retried ? noResponse('retried') : row.cancelled ? noResponse('cancelled')
       : row.superseded ? noResponse('superseded') : row.exited ? noResponse('exited') : '⏳ waiting for response…');
     v.l1 = l1.join('  ');
     v.stop = stop;
@@ -1465,7 +1503,7 @@ function renderSessionHead(s, head) {
     el('span', { class: 'caret', text: '▶' }),
     el('div', { class: 'who' }, agentBadge(s.meta), s.source ? sourceLabel(s.source) : null),
     el('div', { class: 's-title' },
-      el('div', { class: 't' }, s.title ? oneLine(s.title, 160) : (s.id === 'unknown' ? '(no session id)' : 'Session ' + s.id.slice(0, 8)),
+      el('div', { class: 't', title: s.named ? `Titled by ${agentOf(s.meta.service).name}'s own title request.${s.asked ? `\nFirst prompt: ${oneLine(s.asked, 400)}` : ''}` : null }, s.title ? oneLine(s.title, 160) : (s.id === 'unknown' ? '(no session id)' : 'Session ' + s.id.slice(0, 8)),
         recent ? el('span', { class: 'live', text: '● active' }) : null),
       el('div', { class: 'm', text: metaBits.join('  ·  ') })),
     el('div', { class: 's-totals' },
@@ -2586,7 +2624,7 @@ function connect() {
     const msg = JSON.parse(m.data);
     if (msg.type === 'snapshot') {
       S.live = false; S.loaded = true;
-      S.events.clear(); S.sessions.clear(); S.full.clear(); S.said.clear(); S.done.clear(); S.threadParent.clear(); S.msgThread.clear(); S.strayReceives.clear(); rowEls.clear();
+      S.events.clear(); S.sessions.clear(); S.full.clear(); S.said.clear(); S.done.clear(); S.threadParent.clear(); S.titleAsks.clear(); S.titlePrompts.clear(); S.titled.clear(); S.msgThread.clear(); S.strayReceives.clear(); rowEls.clear();
       S.toolSpans.clear(); S.blockedSpans.clear();
       forgetProv();
       for (const se of sessEls.values()) se.el.remove();
